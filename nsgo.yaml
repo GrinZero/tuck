@@ -1,0 +1,11 @@
+name: macOS Toolkit
+id: dev.macos-toolkit.app
+package: macos-toolkit
+version: 0.1.0
+
+dev:
+  target: native
+
+build:
+  targets:
+    - macos_arm64

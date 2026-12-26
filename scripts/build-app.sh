@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "==> Step 1: Building nativeext plugin (.dylib + SHA-256 manifest)"
+./scripts/build-plugins.sh
+
+echo "==> Step 2: Building macOS arm64 app bundle with nsgo"
+GOTOOLCHAIN=go1.27.5 nsgo build -target macos_arm64 -output "$ROOT_DIR/dist" "$ROOT_DIR"
+
+APP_BUNDLE="$(find "$ROOT_DIR/dist" -maxdepth 3 -name "*.app" -print -quit)"
+if [[ -z "$APP_BUNDLE" ]]; then
+  echo "ERROR: no .app bundle found under $ROOT_DIR/dist" >&2
+  exit 1
+fi
+
+echo "==> Step 3: Embedding built-in nativeext plugins into $APP_BUNDLE/Contents/Resources/plugins"
+DEST_PLUGIN="$APP_BUNDLE/Contents/Resources/plugins/side-chord"
+rm -rf "$DEST_PLUGIN"
+mkdir -p "$DEST_PLUGIN/lib/macos-arm64"
+cp "$ROOT_DIR/plugins/side-chord/nsgo-extension.yaml" "$DEST_PLUGIN/nsgo-extension.yaml"
+cp "$ROOT_DIR/plugins/side-chord/lib/macos-arm64/libside_chord.dylib" "$DEST_PLUGIN/lib/macos-arm64/libside_chord.dylib"
+
+echo "==> Step 4: Re-applying ad-hoc codesign after embedding plugins"
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+echo "==> Build complete: $APP_BUNDLE"
+ls -la "$APP_BUNDLE/Contents/MacOS" "$DEST_PLUGIN"

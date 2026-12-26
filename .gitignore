@@ -1,0 +1,6 @@
+.nsgo/
+dist/
+*.log
+.DS_Store
+/tmp/
+plugins/*/lib/

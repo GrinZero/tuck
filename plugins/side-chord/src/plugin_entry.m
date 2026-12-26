@@ -1,0 +1,376 @@
+#import <Foundation/Foundation.h>
+
+#include "chord_fsm.h"
+#include "nsgo_nativeext.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Forward declarations from hid_probe.m & event_tap.m */
+typedef struct sc_tap_engine sc_tap_engine_t;
+typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, void *ctx);
+
+extern NSData *sc_probe_hid_devices_json(void);
+extern sc_tap_engine_t *sc_tap_engine_create(sc_action_notify_fn notify_fn, void *notify_ctx);
+extern void sc_tap_engine_stop(sc_tap_engine_t *eng);
+extern void sc_tap_engine_destroy(sc_tap_engine_t *eng);
+extern bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bool enable_live);
+extern NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active);
+
+static nsgo_nativeext_bytes_v1 str_bytes(const char *s) {
+    nsgo_nativeext_bytes_v1 b;
+    b.ptr = (const uint8_t *)s;
+    b.len = s ? (uint64_t)strlen(s) : 0;
+    return b;
+}
+
+static nsgo_nativeext_status_t write_nsdata_out(NSData *data, nsgo_nativeext_buffer_v1 *output) {
+    uint64_t need = data ? (uint64_t)data.length : 0;
+    if (!output) {
+        return NSGO_NATIVEEXT_OK;
+    }
+    if (!output->ptr || output->cap < need) {
+        output->len = need;
+        return NSGO_NATIVEEXT_ERR_BUFFER_TOO_SMALL;
+    }
+    if (need > 0) {
+        memcpy(output->ptr, data.bytes, (size_t)need);
+    }
+    output->len = need;
+    return NSGO_NATIVEEXT_OK;
+}
+
+typedef struct side_chord_plugin {
+    nsgo_nativeext_host_v1 host;
+    nsgo_nativeext_handle_t meta_handle;
+    sc_tap_engine_t *engine;
+    sc_config_t current_cfg;
+    bool live_requested;
+    bool active;
+} side_chord_plugin_t;
+
+static side_chord_plugin_t g_plugin;
+
+static void on_live_action_notify(const char *slot_name, const char *expr, const char *action_kind, void *ctx) {
+    side_chord_plugin_t *p = (side_chord_plugin_t *)ctx;
+    if (!p || !p->active || !p->host.invoke_host) {
+        return;
+    }
+    @autoreleasepool {
+        NSDictionary *ev = @{
+            @"kind": @"action",
+            @"message": [NSString stringWithFormat:@"%s -> %s (%s)", slot_name, expr, action_kind],
+            @"payload": [NSString stringWithUTF8String:expr] ?: @""
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
+        if (!json) return;
+
+        nsgo_nativeext_invoke_v1 req;
+        memset(&req, 0, sizeof(req));
+        req.struct_size = (uint32_t)sizeof(req);
+        req.flags = NSGO_NATIVEEXT_INVOKE_ASYNC;
+        req.service = str_bytes("toolkit.events");
+        req.method = str_bytes("emit");
+        req.payload.ptr = (const uint8_t *)json.bytes;
+        req.payload.len = (uint64_t)json.length;
+        (void)p->host.invoke_host(p->host.host_handle, &req);
+    }
+}
+
+static void parse_config_dict(NSDictionary *dict, sc_config_t *cfg, bool *out_live) {
+    sc_config_default(cfg);
+    *out_live = false;
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    if ([dict[@"live_capture"] respondsToSelector:@selector(boolValue)]) {
+        *out_live = [dict[@"live_capture"] boolValue];
+    }
+    if ([dict[@"up_button"] respondsToSelector:@selector(intValue)]) {
+        cfg->up_button = [dict[@"up_button"] intValue];
+    }
+    if ([dict[@"down_button"] respondsToSelector:@selector(intValue)]) {
+        cfg->down_button = [dict[@"down_button"] intValue];
+    }
+    if ([dict[@"up_hold_ms"] respondsToSelector:@selector(unsignedLongLongValue)]) {
+        cfg->up_hold_ms = [dict[@"up_hold_ms"] unsignedLongLongValue];
+    }
+    if ([dict[@"down_hold_ms"] respondsToSelector:@selector(unsignedLongLongValue)]) {
+        cfg->down_hold_ms = [dict[@"down_hold_ms"] unsignedLongLongValue];
+    }
+    if ([dict[@"repeat_interval_ms"] respondsToSelector:@selector(unsignedLongLongValue)]) {
+        cfg->repeat_interval_ms = [dict[@"repeat_interval_ms"] unsignedLongLongValue];
+    }
+    if ([dict[@"chord_hold_ms"] respondsToSelector:@selector(unsignedLongLongValue)]) {
+        cfg->chord_hold_ms = [dict[@"chord_hold_ms"] unsignedLongLongValue];
+    }
+    NSDictionary *slots = dict[@"slots"];
+    if ([slots isKindOfClass:[NSDictionary class]]) {
+        if ([slots[@"up_tap"] isKindOfClass:[NSString class]]) sc_parse_slot([slots[@"up_tap"] UTF8String], &cfg->up_tap);
+        if ([slots[@"up_hold"] isKindOfClass:[NSString class]]) sc_parse_slot([slots[@"up_hold"] UTF8String], &cfg->up_hold);
+        if ([slots[@"down_tap"] isKindOfClass:[NSString class]]) sc_parse_slot([slots[@"down_tap"] UTF8String], &cfg->down_tap);
+        if ([slots[@"down_hold"] isKindOfClass:[NSString class]]) sc_parse_slot([slots[@"down_hold"] UTF8String], &cfg->down_hold);
+        if ([slots[@"chord_tap"] isKindOfClass:[NSString class]]) sc_parse_slot([slots[@"chord_tap"] UTF8String], &cfg->chord_tap);
+        if ([slots[@"chord_hold"] isKindOfClass:[NSString class]]) sc_parse_slot([slots[@"chord_hold"] UTF8String], &cfg->chord_hold);
+    }
+    sc_config_normalize(cfg);
+}
+
+typedef struct sim_collect_ctx {
+    NSMutableArray<NSDictionary *> *actions;
+} sim_collect_ctx_t;
+
+static void sim_action_cb(const sc_action_event_t *ev, void *user_data) {
+    sim_collect_ctx_t *ctx = (sim_collect_ctx_t *)user_data;
+    const char *kind = "tap";
+    switch (ev->type) {
+    case SC_ACT_KEY_TAP: kind = ev->is_autorepeat ? "repeat" : "tap"; break;
+    case SC_ACT_HOLD_DOWN: kind = "hold_down"; break;
+    case SC_ACT_HOLD_UP: kind = "hold_up"; break;
+    case SC_ACT_PASSTHROUGH: kind = "passthrough"; break;
+    }
+    [ctx->actions addObject:@{
+        @"slot": [NSString stringWithUTF8String:ev->slot_name ?: "slot"] ?: @"slot",
+        @"expr": [NSString stringWithUTF8String:ev->binding.expr] ?: @"",
+        @"key": [NSString stringWithUTF8String:ev->binding.key_name] ?: @"",
+        @"kind": [NSString stringWithUTF8String:kind],
+        @"autorepeat": @(ev->is_autorepeat),
+        @"at_ms": @((unsigned long long)ev->at_ms)
+    }];
+}
+
+/*
+ * Safe dry-run simulator: runs the real C 3x2 FSM in isolation without posting
+ * any system CGEvent (zero interference with live processes and never broadcasts ESC).
+ */
+static NSData *handle_simulate_event(NSDictionary *req) {
+    sc_config_t cfg = g_plugin.current_cfg;
+    if ([req[@"config"] isKindOfClass:[NSDictionary class]]) {
+        bool ignored_live = false;
+        parse_config_dict(req[@"config"], &cfg, &ignored_live);
+    }
+
+    sim_collect_ctx_t ctx;
+    ctx.actions = [NSMutableArray array];
+
+    sc_fsm_t sim;
+    sc_fsm_init(&sim, &cfg, sim_action_cb, &ctx);
+
+    BOOL middlePassthrough = !sc_fsm_should_intercept(&cfg, 2);
+
+    NSString *scenario = [req[@"scenario"] isKindOfClass:[NSString class]] ? req[@"scenario"] : nil;
+    NSArray *events = [req[@"events"] isKindOfClass:[NSArray class]] ? req[@"events"] : nil;
+
+    if (scenario.length > 0) {
+        if ([scenario isEqualToString:@"up_tap"]) {
+            sc_fsm_on_button_down(&sim, cfg.up_button, 0);
+            sc_fsm_tick(&sim, 80);
+            sc_fsm_on_button_up(&sim, cfg.up_button, 80);
+        } else if ([scenario isEqualToString:@"up_hold"]) {
+            sc_fsm_on_button_down(&sim, cfg.up_button, 0);
+            sc_fsm_tick(&sim, cfg.up_hold_ms + 30);
+            sc_fsm_on_button_up(&sim, cfg.up_button, cfg.up_hold_ms + 120);
+        } else if ([scenario isEqualToString:@"down_tap"]) {
+            sc_fsm_on_button_down(&sim, cfg.down_button, 0);
+            sc_fsm_tick(&sim, 90);
+            sc_fsm_on_button_up(&sim, cfg.down_button, 90);
+        } else if ([scenario isEqualToString:@"down_hold"]) {
+            sc_fsm_on_button_down(&sim, cfg.down_button, 0);
+            sc_fsm_tick(&sim, cfg.down_hold_ms + cfg.repeat_interval_ms * 3 + 5);
+            sc_fsm_on_button_up(&sim, cfg.down_button, cfg.down_hold_ms + cfg.repeat_interval_ms * 3 + 10);
+        } else if ([scenario isEqualToString:@"chord_tap"]) {
+            sc_fsm_on_button_down(&sim, cfg.up_button, 0);
+            sc_fsm_on_button_down(&sim, cfg.down_button, 20);
+            sc_fsm_tick(&sim, 100);
+            sc_fsm_on_button_up(&sim, cfg.up_button, 100);
+            sc_fsm_on_button_up(&sim, cfg.down_button, 120);
+        } else if ([scenario isEqualToString:@"chord_hold"]) {
+            sc_fsm_on_button_down(&sim, cfg.up_button, 0);
+            sc_fsm_on_button_down(&sim, cfg.down_button, 20);
+            sc_fsm_tick(&sim, 20 + cfg.chord_hold_ms + 20);
+            sc_fsm_on_button_up(&sim, cfg.up_button, 20 + cfg.chord_hold_ms + 60);
+            sc_fsm_on_button_up(&sim, cfg.down_button, 20 + cfg.chord_hold_ms + 80);
+        } else if ([scenario isEqualToString:@"middle_click"]) {
+            sc_fsm_on_button_down(&sim, 2, 0);
+            sc_fsm_on_button_up(&sim, 2, 50);
+        }
+    } else if (events.count > 0) {
+        for (NSDictionary *ev in events) {
+            if (![ev isKindOfClass:[NSDictionary class]]) continue;
+            NSString *type = [ev[@"type"] isKindOfClass:[NSString class]] ? ev[@"type"] : @"";
+            uint64_t atMs = [ev[@"at_ms"] respondsToSelector:@selector(unsignedLongLongValue)]
+                                ? [ev[@"at_ms"] unsignedLongLongValue] : 0;
+            int64_t btn = [ev[@"button"] respondsToSelector:@selector(longLongValue)]
+                              ? [ev[@"button"] longLongValue] : 0;
+            sc_fsm_tick(&sim, atMs);
+            if ([type isEqualToString:@"down"]) {
+                sc_fsm_on_button_down(&sim, btn, atMs);
+            } else if ([type isEqualToString:@"up"]) {
+                sc_fsm_on_button_up(&sim, btn, atMs);
+            } else if ([type isEqualToString:@"reset"]) {
+                sc_fsm_reset(&sim, atMs);
+            }
+        }
+    }
+
+    NSDictionary *resp = @{
+        @"dry_run": @YES,
+        @"middle_button_passthrough": @(middlePassthrough),
+        @"actions": ctx.actions
+    };
+    return [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil]
+               ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static nsgo_nativeext_status_t side_chord_init(
+    const nsgo_nativeext_host_v1 *host,
+    const nsgo_nativeext_bytes_v1 *config,
+    nsgo_nativeext_handle_t *out_instance
+) {
+    (void)config;
+    if (!host || !out_instance) {
+        return NSGO_NATIVEEXT_ERR_INVALID_ARG;
+    }
+    memset(&g_plugin, 0, sizeof(g_plugin));
+    g_plugin.host = *host;
+    sc_config_default(&g_plugin.current_cfg);
+    g_plugin.live_requested = false;
+    g_plugin.active = false;
+    g_plugin.engine = sc_tap_engine_create(on_live_action_notify, &g_plugin);
+    if (!g_plugin.engine) {
+        return NSGO_NATIVEEXT_ERR_INTERNAL;
+    }
+    *out_instance = 1;
+    return NSGO_NATIVEEXT_OK;
+}
+
+static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t instance) {
+    (void)instance;
+    g_plugin.active = true;
+
+    const char *meta_json =
+        "{"
+        "\"id\":\"com.macos-toolkit.side-chord\","
+        "\"name\":\"双侧键 3×2 和弦引擎\","
+        "\"version\":\"0.1.0\","
+        "\"description\":\"鼠标双侧键 6 槽自定义和弦改键与只读 IOKit HID 探测（中键 btn2 100% 物理直通）\","
+        "\"settings_kind\":\"side-chord\","
+        "\"capabilities\":[\"cgeventtap\",\"iokit-readonly\",\"dry-run-sim\"]"
+        "}";
+
+    nsgo_nativeext_invoke_v1 reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.struct_size = (uint32_t)sizeof(reg);
+    reg.service = str_bytes("toolkit.plugins");
+    reg.method = str_bytes("register_meta");
+    reg.payload = str_bytes(meta_json);
+
+    nsgo_nativeext_status_t st = g_plugin.host.invoke_host(g_plugin.host.host_handle, &reg);
+    if (st != NSGO_NATIVEEXT_OK) {
+        g_plugin.active = false;
+        return st;
+    }
+    g_plugin.meta_handle = reg.out_handle;
+    (void)sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg, g_plugin.live_requested);
+    return NSGO_NATIVEEXT_OK;
+}
+
+static nsgo_nativeext_status_t side_chord_deactivate(nsgo_nativeext_handle_t instance) {
+    (void)instance;
+    g_plugin.active = false;
+    sc_tap_engine_stop(g_plugin.engine);
+    g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
+    return NSGO_NATIVEEXT_OK;
+}
+
+static nsgo_nativeext_status_t side_chord_destroy(nsgo_nativeext_handle_t instance) {
+    (void)instance;
+    g_plugin.active = false;
+    sc_tap_engine_destroy(g_plugin.engine);
+    g_plugin.engine = NULL;
+    return NSGO_NATIVEEXT_OK;
+}
+
+static nsgo_nativeext_status_t side_chord_invoke(
+    nsgo_nativeext_handle_t instance,
+    const nsgo_nativeext_bytes_v1 *method,
+    const nsgo_nativeext_bytes_v1 *input,
+    nsgo_nativeext_buffer_v1 *output
+) {
+    (void)instance;
+    if (!method || !method->ptr || method->len == 0) {
+        return NSGO_NATIVEEXT_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        NSString *m = [[NSString alloc] initWithBytes:method->ptr length:(NSUInteger)method->len encoding:NSUTF8StringEncoding];
+        if ([m isEqualToString:@"apply_config"]) {
+            if (input && input->ptr && input->len > 0) {
+                NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([obj isKindOfClass:[NSDictionary class]]) {
+                    parse_config_dict((NSDictionary *)obj, &g_plugin.current_cfg, &g_plugin.live_requested);
+                }
+            }
+            bool ok = sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg,
+                                                 g_plugin.active && g_plugin.live_requested);
+            NSMutableDictionary *st = [sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active) mutableCopy];
+            st[@"applied"] = @(ok);
+            NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
+            return write_nsdata_out(resp, output);
+        }
+
+        if ([m isEqualToString:@"get_status"]) {
+            NSDictionary *st = sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active);
+            NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
+            return write_nsdata_out(resp, output);
+        }
+
+        if ([m isEqualToString:@"probe_devices"]) {
+            NSData *resp = sc_probe_hid_devices_json();
+            return write_nsdata_out(resp, output);
+        }
+
+        if ([m isEqualToString:@"simulate_event"]) {
+            NSDictionary *req = @{};
+            if (input && input->ptr && input->len > 0) {
+                NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([obj isKindOfClass:[NSDictionary class]]) {
+                    req = (NSDictionary *)obj;
+                }
+            }
+            NSData *resp = handle_simulate_event(req);
+            return write_nsdata_out(resp, output);
+        }
+
+        return NSGO_NATIVEEXT_ERR_NOT_FOUND;
+    }
+}
+
+NSGO_NATIVEEXT_EXPORT nsgo_nativeext_status_t nsgo_nativeext_entry_v1(
+    const nsgo_nativeext_handshake_v1 *handshake,
+    nsgo_nativeext_descriptor_v1 *out
+) {
+    if (!handshake || !out ||
+        handshake->struct_size < sizeof(*handshake) ||
+        out->struct_size < sizeof(*out)) {
+        return NSGO_NATIVEEXT_ERR_ABI_MISMATCH;
+    }
+    out->struct_size = (uint32_t)sizeof(*out);
+    out->abi_major = NSGO_NATIVEEXT_ABI_MAJOR;
+    out->abi_minor = NSGO_NATIVEEXT_ABI_MINOR;
+    out->flags = 0;
+    out->required_capabilities = NSGO_NATIVEEXT_CAP_HOST_SERVICE;
+    out->optional_capabilities = NSGO_NATIVEEXT_CAP_LOG | NSGO_NATIVEEXT_CAP_ENGINE_POST | NSGO_NATIVEEXT_CAP_RESOURCES;
+    out->id = str_bytes("com.macos-toolkit.side-chord");
+    out->name = str_bytes("双侧键 3×2 和弦引擎");
+    out->version = str_bytes("0.1.0");
+    out->initialize = side_chord_init;
+    out->activate = side_chord_activate;
+    out->deactivate = side_chord_deactivate;
+    out->destroy = side_chord_destroy;
+    out->invoke = side_chord_invoke;
+    return NSGO_NATIVEEXT_OK;
+}

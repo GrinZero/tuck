@@ -1,0 +1,20 @@
+schema_version: 1
+id: com.macos-toolkit.side-chord
+name: 双侧键 3×2 和弦引擎
+version: 0.1.0
+abi:
+  major: 1
+  minor: 0
+unload_policy: resident
+capabilities:
+  required:
+    - host_service
+  optional:
+    - log
+    - engine_post
+    - resources
+targets:
+  macos_arm64:
+    path: lib/macos-arm64/libside_chord.dylib
+    format: dylib
+    sha256: "38b5e81924fefd14f21366e260f3e61612f3f7464ca54ff11172edda72eae278"

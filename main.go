@@ -1,0 +1,75 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/nsgo-dev/nsgo"
+	"github.com/nsgo-dev/nsgo/core"
+
+	"macos-toolkit/internal/brand"
+	"macos-toolkit/internal/plugin"
+	"macos-toolkit/internal/safety"
+	"macos-toolkit/internal/uiapp"
+)
+
+func main() {
+	var (
+		showWindow     = flag.Bool("show-window", false, "open the settings window immediately on launch (default starts hidden in menu bar)")
+		showTrayPanel  = flag.Bool("show-tray-panel", false, "open the menu bar tray status panel immediately on launch")
+		configPath     = flag.String("config", "", "override config.json path")
+		pluginsDir     = flag.String("plugins-dir", "", "override plugins directory")
+		lockPath       = flag.String("lock-file", brand.LockFilePath, "isolated single-instance lock path (never touches legacy helper lock)")
+		enableLiveHook = flag.Bool("enable-live-hook", false, "explicitly enable live CGEventTap interception on startup (default false for safe isolation)")
+		windowHeight   = flag.Float64("window-height", 760, "initial settings window height in points")
+	)
+	flag.Parse()
+
+	if os.Getenv("MACOS_TOOLKIT_SHOW_WINDOW") == "1" {
+		*showWindow = true
+	}
+
+	lock, err := safety.AcquireInstanceLock(*lockPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[%s] single-instance lock error: %v\n", brand.Slug, err)
+		os.Exit(1)
+	}
+	defer func() { _ = lock.Release() }()
+
+	legacyStatus := safety.DetectLegacyHelper()
+	if legacyStatus.Detected {
+		fmt.Fprintf(os.Stderr, "[%s] detected active legacy mouse helper PID %d (%s); running in isolated safe mode unless live capture is explicitly enabled.\n",
+			brand.Slug, legacyStatus.PID, legacyStatus.LockPath)
+	}
+
+	var dirs []string
+	if *pluginsDir != "" {
+		dirs = []string{*pluginsDir}
+	} else {
+		dirs = plugin.DefaultPluginSearchDirs()
+	}
+
+	launchOpts := uiapp.LaunchOptions{
+		ConfigPath:     *configPath,
+		PluginDirs:     dirs,
+		ShowWindow:     *showWindow,
+		ShowTrayPanel:  *showTrayPanel,
+		EnableLiveHook: *enableLiveHook,
+		LegacyStatus:   legacyStatus,
+	}
+
+	nsgoOpts := []nsgo.Option{
+		nsgo.WindowSize(980, core.Points(*windowHeight)),
+		nsgo.WindowConstraints(core.WindowConstraints{
+			MinWidth:  820,
+			MinHeight: 580,
+		}),
+		nsgo.HideDock(),
+	}
+	if !*showWindow {
+		nsgoOpts = append(nsgoOpts, nsgo.StartHidden())
+	}
+
+	nsgo.Run(uiapp.StartApp(launchOpts), nsgoOpts...)
+}
