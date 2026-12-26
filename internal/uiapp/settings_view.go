@@ -152,12 +152,10 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 		vstackDyn(
 			func() core.Style {
 				return core.Style{
-					Padding:      core.All(10),
-					CornerRadius: 9,
+					Padding:      core.All(12),
+					CornerRadius: 10,
 					Background:   colors.Inset(),
-					BorderWidth:  1,
-					BorderColor:  colors.Border(),
-					Gap:          8,
+					Gap:          10,
 				}
 			},
 			hstack(
@@ -177,7 +175,7 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 			hstack(
 				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
 				core.Text{
-					Content: "实时侧键拦截 (CGEventTap)",
+					Content: "实时侧键拦截（CGEventTap）",
 					StyleFunc: func() core.Style {
 						return core.Style{FontSize: 12, Color: colors.Muted()}
 					},
@@ -186,16 +184,16 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 					Checked:  func() bool { return ctrl.SideConfig.Get().LiveCapture },
 					Disabled: func() bool { return !ctrl.SideConfig.Get().Enabled },
 					OnChange: ctrl.ToggleLiveCapture,
-					Label:    "实时拦截",
+					Label:    "实时侧键拦截",
 				},
 			),
 		),
 		core.Text{
 			ContentFunc: func() string {
-				if ctrl.opts.LegacyStatus.Detected {
-					return fmt.Sprintf("检测到线上守护 PID %d · 已自动避让", ctrl.opts.LegacyStatus.PID)
+				if ctrl.opts.ConflictStatus.Detected {
+					return "检测到已有同类输入守护运行 · 已自动进入安全隔离模式"
 				}
-				return "滚轮中键 btn2 100% 物理直通 · HID 只读"
+				return "默认安全隔离就绪 · 中键 btn2 100% 物理直通"
 			},
 			StyleFunc: func() core.Style {
 				return core.Style{FontSize: 11, Color: colors.Muted()}
@@ -325,21 +323,19 @@ func renderSidebar(cx *core.Scope, ctrl *Controller) core.Node {
 						TestID: "sidebar-plugin-" + p.ID,
 						StyleFunc: func() core.Style {
 							selected := ctrl.SelectedPluginID.Get() == p.ID
-							bg := colors.Inset()
-							border := colors.Border()
-							if selected {
-								bg = colors.Raised()
-								border = colors.Accent()
-							}
-							return core.Style{
+							s := core.Style{
 								Direction:    core.Column,
-								Padding:      core.All(10),
+								Padding:      core.All(11),
 								CornerRadius: 10,
-								Background:   bg,
-								BorderWidth:  1,
-								BorderColor:  border,
+								Background:   colors.Inset(),
 								Gap:          4,
 							}
+							if selected {
+								s.Background = colors.Raised()
+								s.BorderWidth = 1
+								s.BorderColor = colors.Accent()
+							}
+							return s
 						},
 						OnPress: func(core.PressEvent) {
 							ctrl.SelectedPluginID.Set(p.ID)
@@ -388,11 +384,9 @@ func renderSidebar(cx *core.Scope, ctrl *Controller) core.Node {
 				StyleFunc: func() core.Style {
 					return core.Style{
 						Direction:    core.Column,
-						Padding:      core.All(10),
+						Padding:      core.All(11),
 						CornerRadius: 10,
 						Background:   colors.Inset(),
-						BorderWidth:  1,
-						BorderColor:  colors.Line(),
 						Gap:          4,
 					}
 				},
@@ -421,11 +415,9 @@ func renderSidebar(cx *core.Scope, ctrl *Controller) core.Node {
 		vstackDyn(
 			func() core.Style {
 				return core.Style{
-					Padding:      core.All(10),
+					Padding:      core.All(12),
 					CornerRadius: 10,
 					Background:   colors.Inset(),
-					BorderWidth:  1,
-					BorderColor:  colors.Border(),
 					Gap:          8,
 				}
 			},
@@ -498,12 +490,12 @@ func renderMainContent(cx *core.Scope, ctrl *Controller) core.Node {
 	return ui.ScrollView{
 		Style: core.Style{FlexGrow: 1, Height: core.Pct(100)},
 		ContentStyle: core.Style{
-			Padding: core.All(20),
-			Gap:     16,
+			Padding: core.All(16),
+			Gap:     12,
 		},
 		Children: []core.Node{
 			renderHeaderCard(cx, ctrl, colors),
-			renderLegacyIsolationBanner(cx, ctrl, colors),
+			renderConflictIsolationBanner(cx, ctrl, colors),
 			renderSlotMatrixCard(cx, ctrl, colors),
 			renderSimulatorCard(cx, ctrl, colors),
 			renderHardwareProbeCard(cx, ctrl, colors),
@@ -519,8 +511,6 @@ func renderHeaderCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.No
 				Padding:      core.All(16),
 				CornerRadius: 12,
 				Background:   colors.Surface(),
-				BorderWidth:  1,
-				BorderColor:  colors.Border(),
 				Gap:          12,
 			}
 		},
@@ -584,21 +574,36 @@ func renderHeaderCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.No
 							return !ctrl.SideConfig.Get().Enabled
 						},
 						OnChange: ctrl.ToggleLiveCapture,
-						Label:    "实时侧键拦截",
+						Label:    "实时侧键拦截（CGEventTap）",
 					},
 					core.Text{
-						ContentFunc: func() string {
+						TestID:  "live-capture-label",
+						Content: "实时侧键拦截（CGEventTap）",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: colors.Text()}
+						},
+					},
+					ui.Badge{
+						TestID: "live-capture-status-badge",
+						TextFunc: func() string {
 							st := ctrl.SideStatus.Get()
 							if st.LiveTapActive {
-								return "实时拦截 (CGEventTap 生效中)"
+								return "已生效"
 							}
 							if ctrl.SideConfig.Get().LiveCapture {
-								return "实时拦截 (待权限/未挂载)"
+								return "待授权"
 							}
-							return "安全隔离模式 (不抢占线上鼠标)"
+							return "安全隔离"
 						},
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 13, Color: colors.Text()}
+						VariantFunc: func() ui.BadgeVariant {
+							st := ctrl.SideStatus.Get()
+							if st.LiveTapActive {
+								return ui.BadgeSuccess
+							}
+							if ctrl.SideConfig.Get().LiveCapture {
+								return ui.BadgeWarn
+							}
+							return ui.BadgeNeutral
 						},
 					},
 				),
@@ -641,29 +646,26 @@ func renderHeaderCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.No
 	)
 }
 
-func renderLegacyIsolationBanner(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
+func renderConflictIsolationBanner(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
 	return core.Show{
-		When: func() bool { return ctrl.opts.LegacyStatus.Detected },
+		When: func() bool { return ctrl.opts.ConflictStatus.Detected },
 		Then: func(*core.Scope) core.Node {
 			return hstackDyn(
 				func() core.Style {
 					return core.Style{
 						Padding:      core.Symmetric(10, 14),
 						CornerRadius: 10,
-						Background:   colors.Inset(),
+						Background:   colors.Surface(),
 						BorderWidth:  1,
 						BorderColor:  colors.Warn(),
 						AlignItems:   core.AlignCenter,
 						Gap:          10,
 					}
 				},
-				ui.Badge{Text: "线上守护避让", Variant: ui.BadgeWarn},
+				ui.Badge{Text: "冲突安全避让", Variant: ui.BadgeWarn},
 				core.Text{
-					TestID: "legacy-helper-notice",
-					Content: fmt.Sprintf(
-						"检测到现有侧键进程 PID %d（%s）正在服役。本工具箱使用独立锁 %s，默认处于安全隔离模式，绝不抢占或中断线上使用。",
-						ctrl.opts.LegacyStatus.PID, brand.LegacyHelperLockPath, brand.LockFilePath,
-					),
+					TestID:  "conflict-daemon-notice",
+					Content: "检测到已有同类输入守护运行，已自动进入安全隔离模式（默认不抢占系统鼠标事件）。",
 					StyleFunc: func() core.Style {
 						return core.Style{FontSize: 12, Color: colors.Text(), FlexGrow: 1}
 					},
@@ -713,8 +715,6 @@ func renderSlotMatrixCard(cx *core.Scope, ctrl *Controller, colors ui.Colors) co
 					Padding:      core.All(12),
 					CornerRadius: 10,
 					Background:   colors.Inset(),
-					BorderWidth:  1,
-					BorderColor:  colors.Border(),
 					Gap:          8,
 				}
 			},
@@ -741,8 +741,6 @@ func renderSlotMatrixCard(cx *core.Scope, ctrl *Controller, colors ui.Colors) co
 							Padding:      core.Symmetric(3, 8),
 							CornerRadius: 6,
 							Background:   colors.Surface(),
-							BorderWidth:  1,
-							BorderColor:  colors.Border(),
 						}
 					},
 					Children: []core.Node{
@@ -802,8 +800,6 @@ func renderSlotMatrixCard(cx *core.Scope, ctrl *Controller, colors ui.Colors) co
 				Padding:      core.All(16),
 				CornerRadius: 12,
 				Background:   colors.Surface(),
-				BorderWidth:  1,
-				BorderColor:  colors.Border(),
 				Gap:          12,
 			}
 		},
@@ -914,8 +910,6 @@ func renderSimulatorCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core
 				Padding:      core.All(16),
 				CornerRadius: 12,
 				Background:   colors.Surface(),
-				BorderWidth:  1,
-				BorderColor:  colors.Border(),
 				Gap:          10,
 			}
 		},
@@ -933,11 +927,9 @@ func renderSimulatorCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core
 		core.View{
 			StyleFunc: func() core.Style {
 				return core.Style{
-					Padding:      core.Symmetric(8, 12),
+					Padding:      core.Symmetric(9, 12),
 					CornerRadius: 8,
 					Background:   colors.Inset(),
-					BorderWidth:  1,
-					BorderColor:  colors.Line(),
 				}
 			},
 			Children: []core.Node{
@@ -960,8 +952,6 @@ func renderHardwareProbeCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) 
 				Padding:      core.All(16),
 				CornerRadius: 12,
 				Background:   colors.Surface(),
-				BorderWidth:  1,
-				BorderColor:  colors.Border(),
 				Gap:          10,
 			}
 		},
@@ -1009,11 +999,9 @@ func renderHardwareProbeCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) 
 							return hstackDyn(
 								func() core.Style {
 									return core.Style{
-										Padding:        core.Symmetric(8, 12),
+										Padding:        core.Symmetric(9, 12),
 										CornerRadius:   8,
 										Background:     colors.Inset(),
-										BorderWidth:    1,
-										BorderColor:    colors.Line(),
 										AlignItems:     core.AlignCenter,
 										JustifyContent: core.JustifySpaceBetween,
 									}
@@ -1059,8 +1047,6 @@ func renderActivityCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.
 				Padding:      core.All(14),
 				CornerRadius: 12,
 				Background:   colors.Surface(),
-				BorderWidth:  1,
-				BorderColor:  colors.Border(),
 				Gap:          8,
 			}
 		},

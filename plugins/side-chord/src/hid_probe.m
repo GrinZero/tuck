@@ -5,7 +5,7 @@
 
 /*
  * Strictly READ-ONLY IORegistry HID mouse probe.
- * NEVER opens HID devices for write, NEVER modifies hardware DPI, and NEVER touches legacy daemons.
+ * NEVER opens HID devices for write, NEVER modifies hardware DPI, and NEVER touches other daemons.
  */
 
 static NSString *registry_string(io_service_t service, CFStringRef key) {

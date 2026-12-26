@@ -20,7 +20,7 @@ func main() {
 		showTrayPanel  = flag.Bool("show-tray-panel", false, "open the menu bar tray status panel immediately on launch")
 		configPath     = flag.String("config", "", "override config.json path")
 		pluginsDir     = flag.String("plugins-dir", "", "override plugins directory")
-		lockPath       = flag.String("lock-file", brand.LockFilePath, "isolated single-instance lock path (never touches legacy helper lock)")
+		lockPath       = flag.String("lock-file", brand.LockFilePath, "isolated single-instance lock path")
 		enableLiveHook = flag.Bool("enable-live-hook", false, "explicitly enable live CGEventTap interception on startup (default false for safe isolation)")
 		windowHeight   = flag.Float64("window-height", 760, "initial settings window height in points")
 	)
@@ -30,17 +30,18 @@ func main() {
 		*showWindow = true
 	}
 
-	lock, err := safety.AcquireInstanceLock(*lockPath)
+	conflictLocks := safety.ConflictLockPathsFromEnv()
+	lock, err := safety.AcquireInstanceLock(*lockPath, conflictLocks...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[%s] single-instance lock error: %v\n", brand.Slug, err)
 		os.Exit(1)
 	}
 	defer func() { _ = lock.Release() }()
 
-	legacyStatus := safety.DetectLegacyHelper()
-	if legacyStatus.Detected {
-		fmt.Fprintf(os.Stderr, "[%s] detected active legacy mouse helper PID %d (%s); running in isolated safe mode unless live capture is explicitly enabled.\n",
-			brand.Slug, legacyStatus.PID, legacyStatus.LockPath)
+	conflictStatus := safety.DetectConflictDaemon(conflictLocks)
+	if conflictStatus.Detected {
+		fmt.Fprintf(os.Stderr, "[%s] detected another active input daemon; staying in isolated safe mode unless live capture is explicitly enabled.\n",
+			brand.Slug)
 	}
 
 	var dirs []string
@@ -56,7 +57,7 @@ func main() {
 		ShowWindow:     *showWindow,
 		ShowTrayPanel:  *showTrayPanel,
 		EnableLiveHook: *enableLiveHook,
-		LegacyStatus:   legacyStatus,
+		ConflictStatus: conflictStatus,
 	}
 
 	nsgoOpts := []nsgo.Option{

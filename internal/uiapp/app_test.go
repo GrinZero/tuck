@@ -35,10 +35,8 @@ func TestSettingsUIEndToEndAndHotReload(t *testing.T) {
 			ConfigPath: cfgPath,
 			PluginDirs: []string{pluginsDir},
 			SkipTray:   true,
-			LegacyStatus: safety.LegacyHelperStatus{
+			ConflictStatus: safety.ConflictDaemonStatus{
 				Detected: true,
-				PID:      49284,
-				LockPath: brand.LegacyHelperLockPath,
 			},
 		})
 		return uiapp.SettingsRootView(cx, ctrl)
@@ -47,8 +45,14 @@ func TestSettingsUIEndToEndAndHotReload(t *testing.T) {
 	if got := app.Find("id:brand-title").Text; got != brand.AppName {
 		t.Fatalf("brand title = %q, want %q", got, brand.AppName)
 	}
-	if !strings.Contains(app.Find("id:legacy-helper-notice").Text, "49284") {
-		t.Fatalf("expected legacy PID 49284 notice in banner, got %q", app.Find("id:legacy-helper-notice").Text)
+	if got := app.Find("id:live-capture-label").Text; got != "实时侧键拦截（CGEventTap）" {
+		t.Fatalf("live capture label = %q, want 实时侧键拦截（CGEventTap）", got)
+	}
+	if !strings.Contains(app.Find("id:sim-output").Text, "点击上方手势按钮") {
+		t.Fatalf("expected Dry-Run hint to reference buttons above, got %q", app.Find("id:sim-output").Text)
+	}
+	if !strings.Contains(app.Find("id:conflict-daemon-notice").Text, "检测到已有同类输入守护运行") {
+		t.Fatalf("expected generic conflict notice in banner, got %q", app.Find("id:conflict-daemon-notice").Text)
 	}
 	if got := app.Find("id:slot-preview-up_tap").Text; got != "return" {
 		t.Fatalf("default up_tap preview = %q, want return", got)

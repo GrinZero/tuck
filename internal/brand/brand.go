@@ -17,13 +17,12 @@ const (
 	ConfigDirName  = "macos-toolkit"
 	ConfigFileName = "config.json"
 
-	// LockFilePath is strictly isolated from any legacy helper locks.
+	// LockFilePath is this toolkit's own isolated single-instance lock file.
 	LockFilePath = "/tmp/macos-toolkit-nsgo.lock"
 
-	// LegacyHelperLockPath is inspected READ-ONLY so the UI can warn the user
-	// and keep safe dry-run isolation active whenever a legacy mouse helper
-	// (such as PID 49284) is already serving side buttons.
-	LegacyHelperLockPath = "/tmp/m575-voice-helper.lock"
+	// ConflictLocksEnv accepts a comma-separated list of external input daemon
+	// lock file paths for strictly READ-ONLY conflict detection & safe avoidance.
+	ConflictLocksEnv = "MACOS_TOOLKIT_CONFLICT_LOCKS"
 
 	// Built-in plugin IDs.
 	SideChordPluginID = "com.macos-toolkit.side-chord"

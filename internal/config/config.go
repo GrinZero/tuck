@@ -120,7 +120,7 @@ type SideChordConfig struct {
 }
 
 // DefaultSideChordConfig returns the safe default configuration:
-// plugin enabled, live CGEventTap OFF by default so active legacy daemons
+// plugin enabled, live CGEventTap OFF by default so existing input daemons
 // are never preempted unless explicitly enabled by the user.
 func DefaultSideChordConfig() SideChordConfig {
 	return SideChordConfig{

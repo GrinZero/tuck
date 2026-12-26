@@ -53,7 +53,7 @@ Every slot can be customized in the settings window or directly in `~/Library/Ap
 
 - **Middle wheel click (`buttonNumber == 2`)**: hard-wired 100% physical passthrough on the first line of the `CGEventTap` callback (protects Unity / Blender viewport controls).
 - **Read-only HID probe**: enumerates `IOHIDDevice` metadata only; never opens HID devices for write and never changes mouse hardware DPI.
-- **Zero interference with existing daemons**: uses `/tmp/macos-toolkit-nsgo.lock`, never touches `/tmp/m575-voice-helper.lock`, and defaults `live_capture` to `false`.
+- **Zero interference with existing daemons**: uses its own lock file (`/tmp/macos-toolkit-nsgo.lock`), defaults `live_capture` to `false` (safe dry-run isolation), and supports optional read-only conflict avoidance via `MACOS_TOOLKIT_CONFLICT_LOCKS`.
 
 ## Architecture & Testing
 

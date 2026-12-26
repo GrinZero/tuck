@@ -89,7 +89,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		Accessibility:    core.NewSignal(cx, core.PermissionUnknown),
 		Frontmost:        core.NewSignal(cx, plugin.FrontmostSnapshot{}),
 		BannerNotice:     core.NewSignal(cx, ""),
-		SimOutput:        core.NewSignal(cx, "点击下方手势按钮，在安全隔离模式下直接调用 .dylib 真实 C 状态机（零系统按键副作用）"),
+		SimOutput:        core.NewSignal(cx, "点击上方手势按钮，在安全隔离模式下直接调用 .dylib 真实 C 状态机（零系统按键副作用）"),
 		ActivityLog:      core.NewSignalFunc(cx, []string(nil), slices.Equal),
 		ConfigReloadNote: core.NewSignal(cx, fmt.Sprintf("配置已加载：%s", opts.ConfigPath)),
 		SlotKindSignals:  make(map[string]*core.Signal[config.SlotKind], 6),
@@ -289,17 +289,17 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 	} else if sc.LiveCapture {
 		modeLabel = "运行模式：等待辅助功能权限后生效"
 	}
-	legacyLabel := ""
-	if c.opts.LegacyStatus.Detected {
-		legacyLabel = fmt.Sprintf("检测到线上守护进程 PID %d（已自动避让）", c.opts.LegacyStatus.PID)
+	conflictLabel := ""
+	if c.opts.ConflictStatus.Detected {
+		conflictLabel = "检测到已有同类输入守护运行（已自动安全隔离）"
 	}
 
 	items := []desktop.MenuItem{
 		{Label: fmt.Sprintf("%s %s", brand.AppName, brand.Version), Disabled: true},
 		{Label: modeLabel, Disabled: true},
 	}
-	if legacyLabel != "" {
-		items = append(items, desktop.MenuItem{Label: legacyLabel, Disabled: true})
+	if conflictLabel != "" {
+		items = append(items, desktop.MenuItem{Label: conflictLabel, Disabled: true})
 	}
 	items = append(items,
 		desktop.MenuItem{Separator: true},

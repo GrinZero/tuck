@@ -10,7 +10,7 @@ type LaunchOptions struct {
 	ShowTrayPanel  bool
 	EnableLiveHook bool
 	SkipTray       bool
-	LegacyStatus   safety.LegacyHelperStatus
+	ConflictStatus safety.ConflictDaemonStatus
 }
 
 // SideChordStatus mirrors the JSON returned by plugin #1's get_status / apply_config.
