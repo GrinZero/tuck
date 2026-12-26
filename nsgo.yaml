@@ -1,7 +1,11 @@
-name: macOS Toolkit
-id: dev.macos-toolkit.app
-package: macos-toolkit
+name: Tuck
+id: dev.grinzero.tuck
+package: tuck
 version: 0.1.0
+
+icon:
+  apple: assets/icons/AppIcon.icns
+  png: assets/icons/AppIcon.png
 
 dev:
   target: native

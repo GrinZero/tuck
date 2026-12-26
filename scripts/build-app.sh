@@ -7,7 +7,8 @@ cd "$ROOT_DIR"
 echo "==> Step 1: Building nativeext plugin (.dylib + SHA-256 manifest)"
 ./scripts/build-plugins.sh
 
-echo "==> Step 2: Building macOS arm64 app bundle with nsgo"
+echo "==> Step 2: Building macOS arm64 Tuck.app bundle with nsgo"
+rm -rf "$ROOT_DIR/dist"
 GOTOOLCHAIN=go1.27.5 nsgo build -target macos_arm64 -output "$ROOT_DIR/dist" "$ROOT_DIR"
 
 APP_BUNDLE="$(find "$ROOT_DIR/dist" -maxdepth 3 -name "*.app" -print -quit)"

@@ -7,9 +7,10 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/ui"
 
-	"macos-toolkit/internal/brand"
-	"macos-toolkit/internal/config"
-	"macos-toolkit/internal/plugin"
+	"github.com/GrinZero/tuck/assets"
+	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/GrinZero/tuck/internal/config"
+	"github.com/GrinZero/tuck/internal/plugin"
 )
 
 func vstack(style core.Style, children ...core.Node) core.Node {
@@ -46,45 +47,14 @@ func hstackDyn(styleFunc func() core.Style, children ...core.Node) core.Node {
 	}
 }
 
-// TrayIconView draws a crisp minimal geometric icon in the macOS menu bar
-// that adapts automatically to light/dark menu bar appearance.
-func TrayIconView(cx *core.Scope, ctrl *Controller) core.Node {
-	return core.View{
-		StyleFunc: func() core.Style {
-			fg := core.RGB(0x1C1C1E)
-			if cx.Dark() {
-				fg = core.RGB(0xF5F5F7)
-			}
-			st := ctrl.SideStatus.Get()
-			border := fg
-			if st.LiveTapActive {
-				border = core.RGB(0x34C759)
-			}
-			return core.Style{
-				Width:          core.Pt(18),
-				Height:         core.Pt(18),
-				CornerRadius:   5,
-				BorderWidth:    1.5,
-				BorderColor:    border,
-				AlignItems:     core.AlignCenter,
-				JustifyContent: core.JustifyCenter,
-			}
-		},
-		Children: []core.Node{
-			core.Text{
-				Content: "⌘",
-				StyleFunc: func() core.Style {
-					fg := core.RGB(0x1C1C1E)
-					if cx.Dark() {
-						fg = core.RGB(0xF5F5F7)
-					}
-					return core.Style{
-						FontSize:   11,
-						FontWeight: core.FontWeightSemibold,
-						Color:      fg,
-					}
-				},
-			},
+func brandIconNode(size core.Points, testID string) core.Node {
+	return core.Image{
+		TestID:     testID,
+		Source:     core.ImageSource{Data: assets.AppIconPNG},
+		ResizeMode: core.Contain,
+		Style: core.Style{
+			Width:  core.Pt(size),
+			Height: core.Pt(size),
 		},
 	}
 }
@@ -107,30 +77,11 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
 			hstack(
 				core.Style{Gap: 8, AlignItems: core.AlignCenter},
-				core.View{
-					StyleFunc: func() core.Style {
-						return core.Style{
-							Width:          core.Pt(24),
-							Height:         core.Pt(24),
-							CornerRadius:   6,
-							Background:     colors.AccentFill(),
-							AlignItems:     core.AlignCenter,
-							JustifyContent: core.JustifyCenter,
-						}
-					},
-					Children: []core.Node{
-						core.Text{
-							Content: "TK",
-							StyleFunc: func() core.Style {
-								return core.Style{FontSize: 10, FontWeight: core.FontWeightBold, Color: colors.OnAccent()}
-							},
-						},
-					},
-				},
+				brandIconNode(26, "tray-brand-icon"),
 				core.Text{
 					Content: brand.AppName,
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
+						return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
 					},
 				},
 			),
@@ -220,7 +171,7 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 	)
 }
 
-// SettingsRootView renders the complete macOS Toolkit settings window.
+// SettingsRootView renders the complete Tuck settings window.
 func SettingsRootView(cx *core.Scope, ctrl *Controller) core.Node {
 	colors := ui.ColorsOf(cx)
 	return hstackDyn(
@@ -258,33 +209,10 @@ func renderSidebar(cx *core.Scope, ctrl *Controller) core.Node {
 				Background: colors.Surface(),
 			}
 		},
-		// Placeholder brand header
+		// Brand header with C-Tide whale icon
 		hstack(
 			core.Style{Gap: 10, AlignItems: core.AlignCenter},
-			core.View{
-				StyleFunc: func() core.Style {
-					return core.Style{
-						Width:          core.Pt(32),
-						Height:         core.Pt(32),
-						CornerRadius:   8,
-						Background:     colors.AccentFill(),
-						AlignItems:     core.AlignCenter,
-						JustifyContent: core.JustifyCenter,
-					}
-				},
-				Children: []core.Node{
-					core.Text{
-						Content: "TK",
-						StyleFunc: func() core.Style {
-							return core.Style{
-								FontSize:   13,
-								FontWeight: core.FontWeightBold,
-								Color:      colors.OnAccent(),
-							}
-						},
-					},
-				},
-			},
+			brandIconNode(36, "sidebar-brand-icon"),
 			vstack(
 				core.Style{Gap: 2, FlexGrow: 1},
 				hstack(
@@ -293,10 +221,10 @@ func renderSidebar(cx *core.Scope, ctrl *Controller) core.Node {
 						TestID:  "brand-title",
 						Content: brand.AppName,
 						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
+							return core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
 						},
 					},
-					ui.Badge{Text: "MVP", Variant: ui.BadgeAccent},
+					ui.Badge{Text: "v" + brand.Version, Variant: ui.BadgeAccent},
 				),
 				core.Text{
 					Content: "NSGo 插件制菜单栏工具箱 · MIT",

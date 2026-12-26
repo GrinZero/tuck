@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"macos-toolkit/internal/brand"
+	"github.com/GrinZero/tuck/internal/brand"
 )
 
 // SlotKind represents the four supported mapping behaviors for each of the 6 slots.

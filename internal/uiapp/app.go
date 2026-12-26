@@ -1,13 +1,9 @@
 package uiapp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -19,9 +15,10 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
 
-	"macos-toolkit/internal/brand"
-	"macos-toolkit/internal/config"
-	"macos-toolkit/internal/plugin"
+	"github.com/GrinZero/tuck/assets"
+	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/GrinZero/tuck/internal/config"
+	"github.com/GrinZero/tuck/internal/plugin"
 )
 
 // Controller holds all reactive state, the plugin manager, config watcher,
@@ -221,9 +218,8 @@ func (c *Controller) setupTray(app *core.Scope) {
 		})
 	})
 	c.tray = desktop.NewTray(app, desktop.TrayOptions{
-		Icon:     buildTrayTemplatePNG(),
+		Icon:     assets.TrayTemplatePNG,
 		Template: true,
-		Title:    "TK",
 		Tooltip:  brand.AppName + " · 插件制 macOS 极简工具箱",
 		Panel:    panel,
 		Menu: func() []desktop.MenuItem {
@@ -234,50 +230,6 @@ func (c *Controller) setupTray(app *core.Scope) {
 		panel.Show()
 		panel.Focus()
 	}
-}
-
-// buildTrayTemplatePNG generates a crisp 36x36 (@2x 18pt) monochrome template
-// icon depicting a minimal 2x2 toolkit grid for the macOS menu bar.
-func buildTrayTemplatePNG() []byte {
-	const size = 36
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	black := color.NRGBA{0, 0, 0, 255}
-	drawRoundedBox := func(x0, y0, x1, y1 int) {
-		for y := y0; y < y1; y++ {
-			for x := x0; x < x1; x++ {
-				// Trim 1px outer corners for soft macOS glyph geometry.
-				if (x == x0 || x == x1-1) && (y == y0 || y == y1-1) {
-					continue
-				}
-				img.SetNRGBA(x, y, black)
-			}
-		}
-	}
-	// Outer rounded frame (2px stroke)
-	for y := 4; y < 32; y++ {
-		for x := 4; x < 32; x++ {
-			onEdge := x < 7 || x >= 29 || y < 7 || y >= 29
-			if !onEdge {
-				continue
-			}
-			// Cut 2px rounded corners
-			dx := min(x-4, 31-x)
-			dy := min(y-4, 31-y)
-			if dx+dy < 2 {
-				continue
-			}
-			img.SetNRGBA(x, y, black)
-		}
-	}
-	// Inner 2x2 modular plugin dots
-	drawRoundedBox(10, 10, 16, 16)
-	drawRoundedBox(20, 10, 26, 16)
-	drawRoundedBox(10, 20, 16, 26)
-	drawRoundedBox(20, 20, 26, 26)
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
 }
 
 func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {

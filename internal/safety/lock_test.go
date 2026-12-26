@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"macos-toolkit/internal/brand"
+	"github.com/GrinZero/tuck/internal/brand"
 )
 
 func TestAcquireInstanceLockIsolationAndExclusion(t *testing.T) {

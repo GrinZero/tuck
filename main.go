@@ -8,10 +8,10 @@ import (
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
 
-	"macos-toolkit/internal/brand"
-	"macos-toolkit/internal/plugin"
-	"macos-toolkit/internal/safety"
-	"macos-toolkit/internal/uiapp"
+	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/GrinZero/tuck/internal/safety"
+	"github.com/GrinZero/tuck/internal/uiapp"
 )
 
 func main() {
@@ -26,7 +26,7 @@ func main() {
 	)
 	flag.Parse()
 
-	if os.Getenv("MACOS_TOOLKIT_SHOW_WINDOW") == "1" {
+	if os.Getenv("TUCK_SHOW_WINDOW") == "1" {
 		*showWindow = true
 	}
 

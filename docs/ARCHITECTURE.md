@@ -21,20 +21,15 @@ Native plugins interact with the host solely through `nsgo_nativeext_host_v1`:
 
 ## Plugin #1: Side-Button 3×2 Chord Engine (`plugins/side-chord`)
 
+- Plugin ID: `dev.grinzero.tuck.side-chord`
 - `src/chord_fsm.c`: pure C11 deterministic 3×2 state machine with virtual clock deadlines, overlap consumption guards, and 6-slot expression parsing (`key`, `hold:`, `repeat:`, `passthrough`).
 - `src/event_tap.m`: macOS `CGEventTap` + `CGEventKeyboard` synthesizer running on a dedicated `CFRunLoop` thread. **Hard invariant:** `buttonNumber == 2` (middle wheel click) returns immediately on the first line of the callback untouched.
 - `src/hid_probe.m`: strictly read-only `IOServiceMatching("IOHIDDevice")` property enumeration via `IORegistryEntryCreateCFProperty`. Never opens HID devices for write and never alters hardware DPI.
 - `src/plugin_entry.m`: exports `nsgo_nativeext_entry_v1` and handles `apply_config`, `get_status`, `probe_devices`, and `simulate_event` (zero-side-effect dry-run simulation).
 
-## Rebranding & Renaming
+## Brand & Assets
 
-Placeholder identifiers (`macOS Toolkit`, `macos-toolkit`, `dev.macos-toolkit.app`, lock path `/tmp/macos-toolkit-nsgo.lock`) are centralized in:
-
-- `internal/brand/brand.go`
-- `nsgo.yaml`
-- `go.mod`
-
-Updating these three files rebrands the app, bundle ID, config directory, and lock prefix without chasing scattered strings.
+Brand metadata (`Tuck`, `dev.grinzero.tuck`, `~/.config/tuck/config.json`, `/tmp/tuck.lock`) lives in `internal/brand/brand.go` and `nsgo.yaml`. Icon sources and generated `.icns` assets live under `assets/icons/` and are embedded via `assets/embed.go`.
 
 ## Build & Verification Commands
 
@@ -45,6 +40,6 @@ Updating these three files rebrands the app, bundle ID, config directory, and lo
 # 2. Run all unit & nsgotest UI integration tests
 go test -v -count=1 ./...
 
-# 3. Package macOS arm64 .app bundle with embedded plugins
+# 3. Package macOS arm64 Tuck.app bundle with embedded plugins
 ./scripts/build-app.sh
 ```

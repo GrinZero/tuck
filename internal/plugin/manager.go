@@ -10,15 +10,15 @@ import (
 	"slices"
 	"sync"
 
-	"macos-toolkit/internal/brand"
-	"macos-toolkit/internal/config"
+	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/GrinZero/tuck/internal/config"
 )
 
 // DefaultPluginSearchDirs returns plugin directories ordered by precedence:
 // explicit env override -> workspace ./plugins -> app bundle Resources/plugins -> user config plugins.
 func DefaultPluginSearchDirs() []string {
 	var dirs []string
-	if envDir := os.Getenv("MACOS_TOOLKIT_PLUGINS_DIR"); envDir != "" {
+	if envDir := os.Getenv("TUCK_PLUGINS_DIR"); envDir != "" {
 		dirs = append(dirs, envDir)
 	}
 	if wd, err := os.Getwd(); err == nil {

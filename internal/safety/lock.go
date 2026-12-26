@@ -9,12 +9,12 @@ import (
 	"strings"
 	"syscall"
 
-	"macos-toolkit/internal/brand"
+	"github.com/GrinZero/tuck/internal/brand"
 )
 
 var (
-	// ErrAlreadyRunning indicates another instance of this toolkit holds the lock.
-	ErrAlreadyRunning = errors.New("another macos-toolkit instance is already running")
+	// ErrAlreadyRunning indicates another Tuck instance already holds the lock.
+	ErrAlreadyRunning = errors.New("another tuck instance is already running")
 	// ErrForbiddenLockPath guards against acquiring an external daemon's lock file.
 	ErrForbiddenLockPath = errors.New("refusing to touch external conflict lock file")
 )
@@ -26,7 +26,7 @@ type InstanceLock struct {
 }
 
 // ConflictLockPathsFromEnv parses comma-separated external lock paths from
-// MACOS_TOOLKIT_CONFLICT_LOCKS for read-only conflict avoidance.
+// TUCK_CONFLICT_LOCKS for read-only conflict avoidance.
 func ConflictLockPathsFromEnv() []string {
 	raw := strings.TrimSpace(os.Getenv(brand.ConflictLocksEnv))
 	if raw == "" {

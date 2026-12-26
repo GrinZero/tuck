@@ -46,7 +46,7 @@ SHA256="$(shasum -a 256 "$OUT_PATH" | awk '{print $1}')"
 
 cat > "$PLUGIN_DIR/nsgo-extension.yaml" <<EOF
 schema_version: 1
-id: com.macos-toolkit.side-chord
+id: dev.grinzero.tuck.side-chord
 name: 双侧键 3×2 和弦引擎
 version: 0.1.0
 abi:

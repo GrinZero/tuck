@@ -1,4 +1,4 @@
-module macos-toolkit
+module github.com/GrinZero/tuck
 
 go 1.27.5
 

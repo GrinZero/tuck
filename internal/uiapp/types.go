@@ -1,6 +1,6 @@
 package uiapp
 
-import "macos-toolkit/internal/safety"
+import "github.com/GrinZero/tuck/internal/safety"
 
 // LaunchOptions configures how the toolkit starts (used by main.go and tests).
 type LaunchOptions struct {

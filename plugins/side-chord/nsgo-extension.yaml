@@ -1,5 +1,5 @@
 schema_version: 1
-id: com.macos-toolkit.side-chord
+id: dev.grinzero.tuck.side-chord
 name: 双侧键 3×2 和弦引擎
 version: 0.1.0
 abi:
@@ -17,4 +17,4 @@ targets:
   macos_arm64:
     path: lib/macos-arm64/libside_chord.dylib
     format: dylib
-    sha256: "38b5e81924fefd14f21366e260f3e61612f3f7464ca54ff11172edda72eae278"
+    sha256: "39e536584876d77026c74b11af5ee3c8f6fd2229fd32edaa647829b1de968b56"

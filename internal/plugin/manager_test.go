@@ -11,9 +11,9 @@ import (
 	"github.com/nsgo-dev/nsgo/nativeext"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 
-	"macos-toolkit/internal/brand"
-	"macos-toolkit/internal/config"
-	"macos-toolkit/internal/plugin"
+	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/GrinZero/tuck/internal/config"
+	"github.com/GrinZero/tuck/internal/plugin"
 )
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }
