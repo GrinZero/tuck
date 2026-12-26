@@ -110,6 +110,10 @@ static void synth_key_tap(sc_tap_engine_t *eng, const sc_slot_binding_t *binding
     if (!lookup_keycode(binding->key_name, &code, &is_fn)) {
         return;
     }
+    /* Safety invariant: never broadcast a bare ESC (keyCode 53 with no modifiers) to the system. */
+    if (code == 53 && binding->modifiers == 0) {
+        return;
+    }
     CGEventRef down = CGEventCreateKeyboardEvent(eng->event_source, code, true);
     CGEventRef up = CGEventCreateKeyboardEvent(eng->event_source, code, false);
     if (!down || !up) {

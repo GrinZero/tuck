@@ -1,16 +1,22 @@
 package uiapp
 
-import "github.com/GrinZero/tuck/internal/safety"
+import (
+	"github.com/nsgo-dev/nsgo/core"
 
-// LaunchOptions configures how the toolkit starts (used by main.go and tests).
+	"github.com/GrinZero/tuck/internal/safety"
+)
+
+// LaunchOptions configures how Tuck starts (used by main.go and tests).
 type LaunchOptions struct {
-	ConfigPath     string
-	PluginDirs     []string
-	ShowWindow     bool
-	ShowTrayPanel  bool
-	EnableLiveHook bool
-	SkipTray       bool
-	ConflictStatus safety.ConflictDaemonStatus
+	ConfigPath        string
+	PluginDirs        []string
+	ShowWindow        bool
+	ShowTrayPanel     bool
+	EnableLiveHook    bool
+	SkipTray          bool
+	InitialAppearance core.Appearance // core.AppearanceSystem / Dark / Light
+	InitialExpand     GroupID         // Optional initial expanded drawer group
+	ConflictStatus    safety.ConflictDaemonStatus
 }
 
 // SideChordStatus mirrors the JSON returned by plugin #1's get_status / apply_config.

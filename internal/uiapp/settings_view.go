@@ -5,12 +5,14 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/desktop"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
 
 	"github.com/GrinZero/tuck/assets"
 	"github.com/GrinZero/tuck/internal/brand"
 	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/GrinZero/tuck/internal/whale3d"
 )
 
 func vstack(style core.Style, children ...core.Node) core.Node {
@@ -59,955 +61,1613 @@ func brandIconNode(size core.Points, testID string) core.Node {
 	}
 }
 
-// TrayPanelView renders the lightweight menu bar popover shown on primary tray click.
+func lucideIcon(svg *core.SVG, size core.Points, colorFn func() core.Color) core.Node {
+	return core.Icon{
+		SVG: svg,
+		StyleFunc: func() core.Style {
+			return core.Style{
+				Width:  core.Pt(size),
+				Height: core.Pt(size),
+				Color:  colorFn(),
+			}
+		},
+	}
+}
+
+// sideButtonsGlyph renders the signature stacked dual-pill icon (20x12 each, 3pt gap):
+// active buttons fill with cyan (up) or lavender (down) and an inverted chevron;
+// inactive buttons stay outlined.
+func sideButtonsGlyph(ctrl *Controller, upActive, downActive bool) core.Node {
+	pill := func(active bool, isUp bool) core.Node {
+		svg := lucide.ChevronDown()
+		if isUp {
+			svg = lucide.ChevronUp()
+		}
+		var children []core.Node
+		if active {
+			children = []core.Node{
+				core.Icon{
+					SVG: svg,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						return core.Style{
+							Width:  core.Pt(12),
+							Height: core.Pt(12),
+							Color:  p.WindowBg,
+						}
+					},
+				},
+			}
+		}
+		return core.View{
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				s := core.Style{
+					Width:          core.Pt(20),
+					Height:         core.Pt(12),
+					CornerRadius:   4,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				}
+				if active {
+					if isUp {
+						s.Background = p.UpIcon
+					} else {
+						s.Background = p.DownIcon
+					}
+				} else {
+					s.BorderWidth = 1
+					s.BorderColor = p.Edge
+				}
+				return s
+			},
+			Children: children,
+		}
+	}
+	return vstack(
+		core.Style{Width: core.Pt(22), AlignItems: core.AlignCenter, Gap: 3},
+		pill(upActive, true),
+		pill(downActive, false),
+	)
+}
+
+// keycapBadge renders the tactile rounded keycap chip (min 36x26, bottom 2pt bevel).
+func keycapBadge(ctrl *Controller, info KeycapBadgeInfo) core.Node {
+	var inner core.Node
+	switch info.IconKind {
+	case "return":
+		inner = lucideIcon(lucide.CornerDownLeft(), 14, func() core.Color {
+			return paletteFor(ctrl.IsDark.Get()).Mid
+		})
+	case "delete":
+		inner = lucideIcon(lucide.Delete(), 14, func() core.Color {
+			return paletteFor(ctrl.IsDark.Get()).Mid
+		})
+	default:
+		inner = core.Text{
+			Content: info.CapText,
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				return core.Style{
+					FontSize:   13,
+					FontWeight: core.FontWeightMedium,
+					Color:      p.Mid,
+				}
+			},
+		}
+	}
+	return core.View{
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			return core.Style{
+				MinWidth:       core.Pt(36),
+				Height:         core.Pt(26),
+				Padding:        core.Symmetric(0, 8),
+				CornerRadius:   7,
+				Background:     p.KeyBg,
+				Borders:        core.Edges{Top: 1, Right: 1, Bottom: 2, Left: 1},
+				BorderColor:    p.Edge,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifyCenter,
+			}
+		},
+		Children: []core.Node{inner},
+	}
+}
+
+// modeSegmentedControl renders the pill segmented switch ("仅预览" / "接管侧键").
+func modeSegmentedControl(ctrl *Controller, fullWidth bool, testPrefix string) core.Node {
+	segment := func(isLive bool, label string, icon *core.SVG) core.Node {
+		return core.View{
+			TestID: testPrefix + boolText(isLive, "live", "preview"),
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				active := ctrl.SideConfig.Get().LiveCapture == isLive
+				s := core.Style{
+					Direction:      core.Row,
+					Height:         core.Pt(28),
+					Padding:        core.Symmetric(0, 12),
+					CornerRadius:   7,
+					Gap:            6,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				}
+				if fullWidth {
+					s.FlexGrow = 1
+					s.FlexBasis = core.Pt(0)
+				}
+				if active {
+					s.Background = p.TabSelBg
+				}
+				return s
+			},
+			OnPress: func(core.PressEvent) {
+				ctrl.ToggleLiveCapture(isLive)
+			},
+			Children: []core.Node{
+				core.Icon{
+					SVG: icon,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						active := ctrl.SideConfig.Get().LiveCapture == isLive
+						col := p.Hint
+						if active {
+							if !isLive {
+								col = p.Blue
+							} else {
+								col = p.Connected
+							}
+						}
+						return core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: col}
+					},
+				},
+				core.Text{
+					Content: label,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						active := ctrl.SideConfig.Get().LiveCapture == isLive
+						col := p.Hint
+						weight := core.FontWeightMedium
+						if active {
+							col = p.Text
+							weight = core.FontWeightSemibold
+						}
+						return core.Style{FontSize: 13, FontWeight: weight, Color: col}
+					},
+				},
+			},
+		}
+	}
+
+	return core.View{
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			s := core.Style{
+				Direction:    core.Row,
+				Padding:      core.All(3),
+				CornerRadius: 10,
+				Background:   p.WellBg,
+				BorderWidth:  1,
+				BorderColor:  p.Line,
+				Gap:          2,
+				AlignItems:   core.AlignCenter,
+			}
+			if fullWidth {
+				s.Width = core.Pct(100)
+			}
+			return s
+		},
+		Children: []core.Node{
+			segment(false, "仅预览", lucide.Eye()),
+			segment(true, "接管侧键", lucide.MousePointer2()),
+		},
+	}
+}
+
+// TrayPanelView renders the v2 320x246 dark/light menu bar popover (no GPU).
 func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.Node {
-	colors := ui.ColorsOf(cx)
 	return vstackDyn(
 		func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
 			return core.Style{
 				FlexGrow:   1,
 				Width:      core.Pct(100),
 				Height:     core.Pct(100),
-				Padding:    core.All(14),
-				Gap:        10,
-				Background: colors.Surface(),
+				Padding:    core.Symmetric(0, 18),
+				Background: p.BarBg,
 			}
 		},
-		hstack(
-			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+		// 1. Brand & connected mouse row (58pt)
+		hstackDyn(
+			func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				return core.Style{
+					Height:         core.Pt(58),
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Borders:        core.Edges{Bottom: 1},
+					BorderColor:    p.Line,
+				}
+			},
 			hstack(
 				core.Style{Gap: 8, AlignItems: core.AlignCenter},
 				brandIconNode(26, "tray-brand-icon"),
 				core.Text{
+					TestID:  "tray-brand-title",
 					Content: brand.AppName,
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
+						return core.Style{FontSize: 17, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 					},
-				},
-			),
-			ui.Badge{
-				TextFunc: func() string {
-					if ctrl.SideStatus.Get().LiveTapActive {
-						return "实时生效"
-					}
-					return "安全隔离"
-				},
-				VariantFunc: func() ui.BadgeVariant {
-					if ctrl.SideStatus.Get().LiveTapActive {
-						return ui.BadgeSuccess
-					}
-					return ui.BadgeWarn
-				},
-			},
-		),
-		vstackDyn(
-			func() core.Style {
-				return core.Style{
-					Padding:      core.All(12),
-					CornerRadius: 10,
-					Background:   colors.Inset(),
-					Gap:          10,
-				}
-			},
-			hstack(
-				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-				core.Text{
-					Content: "1 号插件 · 双侧键 3×2",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: colors.Text()}
-					},
-				},
-				ui.Switch{
-					Checked:  func() bool { return ctrl.SideConfig.Get().Enabled },
-					OnChange: ctrl.ToggleSideChordEnabled,
-					Label:    "启用 1 号插件",
 				},
 			),
 			hstack(
-				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-				core.Text{
-					Content: "实时侧键拦截（CGEventTap）",
+				core.Style{Gap: 6, AlignItems: core.AlignCenter},
+				core.View{
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors.Muted()}
+						p := paletteFor(ctrl.IsDark.Get())
+						_, ok := ctrl.PrimaryDevice()
+						col := p.Hint
+						if ok {
+							col = p.Connected
+						}
+						return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: col}
 					},
 				},
-				ui.Switch{
-					Checked:  func() bool { return ctrl.SideConfig.Get().LiveCapture },
-					Disabled: func() bool { return !ctrl.SideConfig.Get().Enabled },
-					OnChange: ctrl.ToggleLiveCapture,
-					Label:    "实时侧键拦截",
+				core.Text{
+					TestID: "tray-device-name",
+					ContentFunc: func() string {
+						if d, ok := ctrl.PrimaryDevice(); ok {
+							return d.Product
+						}
+						return "未检测到鼠标"
+					},
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+					},
 				},
 			),
 		),
-		core.Text{
-			ContentFunc: func() string {
-				if ctrl.opts.ConflictStatus.Detected {
-					return "检测到已有同类输入守护运行 · 已自动进入安全隔离模式"
-				}
-				return "默认安全隔离就绪 · 中键 btn2 100% 物理直通"
+		// 2. Side-button plugin toggle row (54pt)
+		hstack(
+			core.Style{Height: core.Pt(54), AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+			hstack(
+				core.Style{Gap: 10, AlignItems: core.AlignCenter},
+				sideButtonsGlyph(ctrl, true, true),
+				core.Text{
+					Content: "鼠标侧键",
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+					},
+				},
+			),
+			ui.Switch{
+				TestID:   "tray-switch-enabled",
+				Checked:  func() bool { return ctrl.SideConfig.Get().Enabled },
+				OnChange: ctrl.ToggleSideChordEnabled,
+				Label:    "启用鼠标侧键",
 			},
-			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 11, Color: colors.Muted()}
+		),
+		// 3. Preview / Takeover segmented control (34pt)
+		modeSegmentedControl(ctrl, true, "tray-mode-"),
+		// 4. Plain status description (50pt)
+		core.View{
+			Style: core.Style{Height: core.Pt(50), JustifyContent: core.JustifyCenter},
+			Children: []core.Node{
+				core.Text{
+					TestID: "tray-status-desc",
+					ContentFunc: func() string {
+						if ctrl.opts.ConflictStatus.Detected {
+							return "检测到已有同类输入工具运行，已保持仅预览。"
+						}
+						if ctrl.SideStatus.Get().LiveTapActive {
+							return "已接管鼠标侧键，随时可切回仅预览。"
+						}
+						if ctrl.SideConfig.Get().LiveCapture {
+							return "需要开启辅助功能权限后才能接管侧键。"
+						}
+						return "仅预览时，Tuck 不会改变鼠标操作。"
+					},
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+					},
+				},
 			},
 		},
-		hstack(
-			core.Style{Gap: 8},
-			core.View{
-				Style: core.Style{FlexGrow: 1},
-				Children: []core.Node{
-					ui.Button{
-						Text:    "打开工具箱设置…",
-						Variant: ui.ButtonPrimary,
-						OnPress: openSettings,
+		// 5. Open settings footer row (48pt)
+		core.View{
+			TestID: "tray-open-settings",
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				return core.Style{
+					Direction:      core.Row,
+					Height:         core.Pt(48),
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Borders:        core.Edges{Top: 1},
+					BorderColor:    p.Line,
+				}
+			},
+			OnPress: func(core.PressEvent) {
+				if openSettings != nil {
+					openSettings()
+				}
+			},
+			Children: []core.Node{
+				hstack(
+					core.Style{Gap: 10, AlignItems: core.AlignCenter},
+					lucideIcon(lucide.Settings(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+					core.Text{
+						Content: "打开设置",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+						},
 					},
-				},
+				),
+				lucideIcon(lucide.ChevronRight(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Hint }),
 			},
-			ui.Button{
-				Text:    "权限引导",
-				Variant: ui.ButtonSecondary,
-				OnPress: ctrl.StartAccessibilityGuide,
-			},
-		),
+		},
 	)
 }
 
-// SettingsRootView renders the complete Tuck settings window.
+// SettingsRootView renders the complete Tuck v2 980x650 spatial main window.
 func SettingsRootView(cx *core.Scope, ctrl *Controller) core.Node {
-	colors := ui.ColorsOf(cx)
-	return hstackDyn(
-		func() core.Style {
+	return core.View{
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
 			return core.Style{
+				Direction:  core.Column,
 				FlexGrow:   1,
 				Width:      core.Pct(100),
 				Height:     core.Pct(100),
-				Background: colors.Background(),
+				Background: p.WindowBg,
 			}
 		},
-		renderSidebar(cx, ctrl),
-		core.View{
-			StyleFunc: func() core.Style {
-				return core.Style{
-					Width:      core.Pt(1),
-					Height:     core.Pct(100),
-					Background: colors.Border(),
-				}
-			},
+		Children: []core.Node{
+			renderTopBar(cx, ctrl),
+			hstack(
+				core.Style{FlexGrow: 1, Width: core.Pct(100)},
+				renderLeftWhaleStage(cx, ctrl),
+				renderRightWorkspace(cx, ctrl),
+			),
+			renderToolboxPopover(cx, ctrl),
+			renderAdvancedSettingsSheet(cx, ctrl),
 		},
-		renderMainContent(cx, ctrl),
-	)
+	}
 }
 
-func renderSidebar(cx *core.Scope, ctrl *Controller) core.Node {
-	colors := ui.ColorsOf(cx)
-	return vstackDyn(
-		func() core.Style {
+func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
+	return core.View{
+		Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			tb := desktop.TitleBar(cx)
+			leftPad := tb.Left
+			if leftPad < 74 {
+				leftPad = 78
+			}
 			return core.Style{
-				Width:      core.Pt(256),
-				Height:     core.Pct(100),
-				Padding:    core.All(16),
-				Gap:        16,
-				Background: colors.Surface(),
+				Direction:   core.Row,
+				Height:      core.Pt(58),
+				Width:       core.Pct(100),
+				Padding:     core.Edges{Left: leftPad, Right: 22},
+				AlignItems:  core.AlignCenter,
+				Background:  p.BarBg,
+				Borders:     core.Edges{Bottom: 1},
+				BorderColor: p.Line,
 			}
 		},
-		// Brand header with C-Tide whale icon
-		hstack(
-			core.Style{Gap: 10, AlignItems: core.AlignCenter},
-			brandIconNode(36, "sidebar-brand-icon"),
-			vstack(
-				core.Style{Gap: 2, FlexGrow: 1},
-				hstack(
-					core.Style{Gap: 6, AlignItems: core.AlignCenter},
-					core.Text{
-						TestID:  "brand-title",
-						Content: brand.AppName,
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
+		Children: []core.Node{
+			// Separator after macOS traffic lights
+			core.View{
+				StyleFunc: func() core.Style {
+					return core.Style{
+						Width:      core.Pt(1),
+						Height:     core.Pt(18),
+						Background: paletteFor(ctrl.IsDark.Get()).Line,
+						Margin:     core.Edges{Right: 18},
+					}
+				},
+			},
+			// Brand icon + wordmark
+			hstack(
+				core.Style{Gap: 8, AlignItems: core.AlignCenter},
+				brandIconNode(34, "topbar-brand-icon"),
+				core.Text{
+					TestID:  "brand-title",
+					Content: brand.AppName,
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 19, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+					},
+				},
+			),
+			// Flexible drag spacer
+			core.View{
+				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
+				Style:   core.Style{FlexGrow: 1, Height: core.Pct(100)},
+			},
+			// Right utility actions: Toolbox menu | Theme toggle | Settings gear
+			hstack(
+				core.Style{Gap: 14, AlignItems: core.AlignCenter},
+				core.View{
+					TestID: "btn-toolbox-menu",
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						s := core.Style{
+							Direction:    core.Row,
+							Gap:          7,
+							Padding:      core.Symmetric(6, 10),
+							CornerRadius: 8,
+							AlignItems:   core.AlignCenter,
+						}
+						if ctrl.ShowToolbox.Get() {
+							s.Background = p.FieldBg
+						}
+						return s
+					},
+					OnPress: func(core.PressEvent) {
+						next := !ctrl.ShowToolbox.Get()
+						ctrl.ShowToolbox.Set(next)
+						if next {
+							ctrl.ShowSettings.Set(false)
+						}
+					},
+					Children: []core.Node{
+						lucideIcon(lucide.LayoutGrid(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+						core.Text{
+							Content: "工具箱",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+							},
+						},
+						lucideIcon(lucide.ChevronDown(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Hint }),
+					},
+				},
+				core.View{
+					StyleFunc: func() core.Style {
+						return core.Style{Width: core.Pt(1), Height: core.Pt(18), Background: paletteFor(ctrl.IsDark.Get()).Line}
+					},
+				},
+				core.View{
+					TestID: "btn-toggle-appearance",
+					Label:  "切换深浅外观",
+					StyleFunc: func() core.Style {
+						return core.Style{
+							Width:          core.Pt(30),
+							Height:         core.Pt(30),
+							CornerRadius:   8,
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyCenter,
+						}
+					},
+					OnPress: func(core.PressEvent) {
+						ctrl.ToggleAppearance()
+					},
+					Children: []core.Node{
+						core.Show{
+							When: ctrl.IsDark.Get,
+							Then: func(*core.Scope) core.Node {
+								return lucideIcon(lucide.Sun(), 17, func() core.Color { return paletteFor(true).Mid })
+							},
+							Else: func(*core.Scope) core.Node {
+								return lucideIcon(lucide.Moon(), 17, func() core.Color { return paletteFor(false).Mid })
+							},
 						},
 					},
-					ui.Badge{Text: "v" + brand.Version, Variant: ui.BadgeAccent},
-				),
-				core.Text{
-					Content: "NSGo 插件制菜单栏工具箱 · MIT",
+				},
+				core.View{
+					TestID: "btn-open-advanced-settings",
+					Label:  "打开设置与高级诊断",
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 11, Color: colors.Muted()}
+						p := paletteFor(ctrl.IsDark.Get())
+						s := core.Style{
+							Width:          core.Pt(30),
+							Height:         core.Pt(30),
+							CornerRadius:   8,
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyCenter,
+						}
+						if ctrl.ShowSettings.Get() {
+							s.Background = p.FieldBg
+						}
+						return s
+					},
+					OnPress: func(core.PressEvent) {
+						next := !ctrl.ShowSettings.Get()
+						ctrl.ShowSettings.Set(next)
+						if next {
+							ctrl.ShowToolbox.Set(false)
+						}
+					},
+					Children: []core.Node{
+						lucideIcon(lucide.Settings(), 17, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+					},
+				},
+			),
+		},
+	}
+}
+
+func renderLeftWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
+	// Overlay interactive UI placed over the seamless full-column Metal 3D surface.
+	keyHotspot := func(g GroupID, label string, leftPct core.Length, isUp bool) core.Node {
+		bit := GroupMask(g)
+		return core.View{
+			TestID: "stage-key-" + string(g),
+			Label:  label,
+			Style: core.Style{
+				Position:       core.Absolute,
+				Left:           leftPct,
+				Top:            core.Pct(59.0),
+				Width:          core.Pct(29.8),
+				Height:         core.Pct(24.5),
+				Direction:      core.Column,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifyEnd,
+				Padding:        core.Edges{Bottom: 2},
+			},
+			OnMouseEnter: func(core.MouseEvent) { ctrl.HoverMask.Set(bit) },
+			OnMouseLeave: func(core.MouseEvent) {
+				if ctrl.HoverMask.Get() == bit {
+					ctrl.HoverMask.Set(0)
+				}
+			},
+			OnPress: func(core.PressEvent) { ctrl.ToggleExpandGroup(g) },
+			Children: []core.Node{
+				hstack(
+					core.Style{Gap: 5, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+					core.Show{
+						When: func() bool {
+							return (ctrl.Active3DMask() & bit) != 0
+						},
+						Then: func(*core.Scope) core.Node {
+							return lucideIcon(lucide.Check(), 14, func() core.Color {
+								p := paletteFor(ctrl.IsDark.Get())
+								if isUp {
+									return p.Blue
+								}
+								return p.Purple
+							})
+						},
+					},
+					core.Text{
+						TestID:  "stage-label-" + string(g),
+						Content: label,
+						StyleFunc: func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							active := (ctrl.Active3DMask()&bit) != 0 || (ctrl.HoverMask.Get()&bit) != 0
+							col := p.Mid
+							if active {
+								if isUp {
+									col = p.Blue
+								} else {
+									col = p.Purple
+								}
+							}
+							return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: col}
+						},
+					},
+				),
+			},
+		}
+	}
+
+	return core.View{
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			return core.Style{
+				Width:      core.Pt(388),
+				Height:     core.Pct(100),
+				Background: p.StageFallbackBg,
+				Overflow:   core.Hidden,
+			}
+		},
+		Children: []core.Node{
+			whale3d.StageView(cx, whale3d.StageProps{
+				TestID:       "whale-3d-stage",
+				IsDark:       ctrl.IsDark.Get,
+				HoverMask:    ctrl.HoverMask.Get,
+				SelectedMask: ctrl.Active3DMask,
+				Style: core.Style{
+					Width:  core.Pct(100),
+					Height: core.Pct(100),
+				},
+				Children: []core.Node{
+					// Device name & connection indicator at top (y=36)
+					core.View{
+						Style: core.Style{
+							Position:   core.Absolute,
+							Top:        core.Pt(34),
+							Left:       core.Pt(0),
+							Width:      core.Pct(100),
+							Direction:  core.Column,
+							AlignItems: core.AlignCenter,
+							Gap:        6,
+						},
+						Children: []core.Node{
+							core.Text{
+								TestID: "stage-device-name",
+								ContentFunc: func() string {
+									if d, ok := ctrl.PrimaryDevice(); ok {
+										return d.Product
+									}
+									return "未检测到鼠标"
+								},
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 21, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+								},
+							},
+							hstack(
+								core.Style{Gap: 7, AlignItems: core.AlignCenter},
+								core.View{
+									StyleFunc: func() core.Style {
+										p := paletteFor(ctrl.IsDark.Get())
+										_, ok := ctrl.PrimaryDevice()
+										col := p.Hint
+										if ok {
+											col = p.Connected
+										}
+										return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: col}
+									},
+								},
+								core.Text{
+									TestID: "stage-device-status",
+									ContentFunc: func() string {
+										if d, ok := ctrl.PrimaryDevice(); ok {
+											return FriendlyTransport(d.Transport)
+										}
+										return "仍可预览与试按手势"
+									},
+									StyleFunc: func() core.Style {
+										return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+									},
+								},
+							),
+						},
+					},
+					// Clickable hotspots aligned over the 3D keycaps + bottom labels
+					keyHotspot(GroupUp, "上侧键", core.Pct(18.5), true),
+					keyHotspot(GroupDown, "下侧键", core.Pct(51.7), false),
+					// Bottom guide caption (bottom: 34)
+					core.View{
+						Style: core.Style{
+							Position:       core.Absolute,
+							Bottom:         core.Pt(32),
+							Left:           core.Pt(0),
+							Width:          core.Pct(100),
+							Direction:      core.Row,
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyCenter,
+							Gap:            6,
+						},
+						Children: []core.Node{
+							lucideIcon(lucide.MousePointerClick(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+							core.Text{
+								TestID: "stage-guide-text",
+								ContentFunc: func() string {
+									if g := ctrl.ExpandedGroup.Get(); g != GroupNone {
+										return "正在编辑" + GroupTitle(g)
+									}
+									return "点选一枚侧键，查看它的动作"
+								},
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+								},
+							},
+						},
+					},
+				},
+			}),
+		},
+	}
+}
+
+func renderRightWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
+	return ui.ScrollView{
+		Style: core.Style{FlexGrow: 1, Height: core.Pct(100)},
+		ContentStyle: core.Style{
+			Padding: core.Edges{Left: 36, Right: 36, Top: 28, Bottom: 24},
+		},
+		Children: []core.Node{
+			// Header: Title + Preview/Takeover segmented control + subtitle
+			vstack(
+				core.Style{Gap: 10, Margin: core.Edges{Bottom: 18}},
+				hstack(
+					core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+					core.Text{
+						TestID:  "workspace-title",
+						Content: "鼠标侧键",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 24, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+						},
+					},
+					modeSegmentedControl(ctrl, false, "main-mode-"),
+				),
+				hstack(
+					core.Style{Gap: 10, AlignItems: core.AlignCenter},
+					core.Text{
+						TestID: "workspace-subtitle",
+						ContentFunc: func() string {
+							if g := ctrl.ExpandedGroup.Get(); g != GroupNone {
+								ms := int(ctrl.DraftHoldMs.Get() + 0.5)
+								return fmt.Sprintf("按住%s满 %d 毫秒后触发长按动作。", GroupTitle(g), ms)
+							}
+							if ctrl.opts.ConflictStatus.Detected {
+								return "检测到已有同类输入工具运行，已自动保持仅预览模式。"
+							}
+							if ctrl.SideStatus.Get().LiveTapActive {
+								return "已接管鼠标侧键，修改并保存后将立即生效。"
+							}
+							if ctrl.SideConfig.Get().LiveCapture {
+								return "需要开启辅助功能权限后才能接管侧键。"
+							}
+							return "仅预览时，Tuck 不会改变鼠标操作。"
+						},
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+						},
+					},
+					core.Show{
+						When: func() bool {
+							return ctrl.SideConfig.Get().LiveCapture && ctrl.Accessibility.Get() != core.PermissionGranted
+						},
+						Then: func(*core.Scope) core.Node {
+							return core.View{
+								TestID:  "link-open-accessibility",
+								OnPress: func(core.PressEvent) { ctrl.StartAccessibilityGuide() },
+								Children: []core.Node{
+									core.Text{
+										Content: "打开辅助功能设置",
+										StyleFunc: func() core.Style {
+											return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Blue}
+										},
+									},
+								},
+							}
+						},
+					},
+				),
+			),
+
+			// Table column headers (39pt)
+			hstackDyn(
+				func() core.Style {
+					p := paletteFor(ctrl.IsDark.Get())
+					return core.Style{
+						Height:      core.Pt(38),
+						Padding:     core.Symmetric(0, 16),
+						AlignItems:  core.AlignCenter,
+						Borders:     core.Edges{Bottom: 1},
+						BorderColor: p.Line,
+					}
+				},
+				core.Text{
+					Content: "按键",
+					StyleFunc: func() core.Style {
+						return core.Style{Width: core.Pt(155), FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+					},
+				},
+				core.Text{
+					Content: "轻点",
+					StyleFunc: func() core.Style {
+						return core.Style{Width: core.Pt(148), FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+					},
+				},
+				core.Text{
+					Content: "长按",
+					StyleFunc: func() core.Style {
+						return core.Style{FlexGrow: 1, FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+					},
+				},
+			),
+
+			// 3 gesture group rows with inline expandable spatial drawer
+			renderGestureRow(cx, ctrl, GroupUp),
+			renderGestureRow(cx, ctrl, GroupDown),
+			renderGestureRow(cx, ctrl, GroupChord),
+
+			// Middle button locked row + Trial bar (hidden while editing a group to preserve spatial focus)
+			core.Show{
+				When: func() bool { return ctrl.ExpandedGroup.Get() == GroupNone },
+				Then: func(*core.Scope) core.Node {
+					return vstack(
+						core.Style{Width: core.Pct(100)},
+						renderMiddleLockedRow(ctrl),
+						renderTrialBar(cx, ctrl),
+					)
+				},
+			},
+		},
+	}
+}
+
+func renderGestureRow(cx *core.Scope, ctrl *Controller, g GroupID) core.Node {
+	upLit := g == GroupUp || g == GroupChord
+	downLit := g == GroupDown || g == GroupChord
+	mask := GroupMask(g)
+
+	getSlotExprs := func() (string, string) {
+		sc := ctrl.SideConfig.Get()
+		switch g {
+		case GroupUp:
+			return sc.Slots.UpTap, sc.Slots.UpHold
+		case GroupDown:
+			return sc.Slots.DownTap, sc.Slots.DownHold
+		default:
+			return sc.Slots.ChordTap, sc.Slots.ChordHold
+		}
+	}
+
+	accentColor := func(p Palette) core.Color {
+		if g == GroupDown {
+			return p.Purple
+		}
+		return p.Blue
+	}
+
+	return core.View{
+		TestID: "gesture-group-" + string(g),
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			expanded := ctrl.ExpandedGroup.Get() == g
+			if expanded {
+				return core.Style{
+					Direction:    core.Column,
+					Background:   p.TintBg,
+					CornerRadius: 14,
+					BorderWidth:  1,
+					BorderColor:  p.Ring,
+					Margin:       core.Edges{Top: 6, Bottom: 6},
+				}
+			}
+			return core.Style{
+				Direction:   core.Column,
+				Borders:     core.Edges{Bottom: 1},
+				BorderColor: p.Line,
+			}
+		},
+		Children: []core.Node{
+			// Summary row (74pt)
+			core.View{
+				TestID: "gesture-row-" + string(g),
+				Style: core.Style{
+					Direction:  core.Row,
+					Height:     core.Pt(74),
+					Padding:    core.Symmetric(0, 16),
+					AlignItems: core.AlignCenter,
+				},
+				OnMouseEnter: func(core.MouseEvent) { ctrl.HoverMask.Set(mask) },
+				OnMouseLeave: func(core.MouseEvent) {
+					if ctrl.HoverMask.Get() == mask {
+						ctrl.HoverMask.Set(0)
+					}
+				},
+				OnPress: func(core.PressEvent) { ctrl.ToggleExpandGroup(g) },
+				Children: []core.Node{
+					// Col 1: dual-pill icon + group title (155pt)
+					hstack(
+						core.Style{Width: core.Pt(155), Gap: 13, AlignItems: core.AlignCenter},
+						sideButtonsGlyph(ctrl, upLit, downLit),
+						core.Text{
+							Content: GroupTitle(g),
+							StyleFunc: func() core.Style {
+								p := paletteFor(ctrl.IsDark.Get())
+								col := p.Text
+								if ctrl.ExpandedGroup.Get() == g {
+									col = accentColor(p)
+								}
+								return core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: col}
+							},
+						},
+					),
+					// Col 2: Tap action keycap + label (148pt)
+					core.View{
+						Style: core.Style{Direction: core.Row, Width: core.Pt(148), Gap: 10, AlignItems: core.AlignCenter},
+						Children: []core.Node{
+							core.Show{
+								When: func() bool { return true },
+								Then: func(*core.Scope) core.Node {
+									return renderDynamicActionCell(ctrl, func() string {
+										tap, _ := getSlotExprs()
+										return tap
+									}, func() bool { return ctrl.ExpandedGroup.Get() == g }, accentColor, "row-tap-"+string(g))
+								},
+							},
+						},
+					},
+					// Col 3: Hold action keycap + label (flex)
+					core.View{
+						Style: core.Style{Direction: core.Row, FlexGrow: 1, Gap: 10, AlignItems: core.AlignCenter},
+						Children: []core.Node{
+							renderDynamicActionCell(ctrl, func() string {
+								_, hold := getSlotExprs()
+								return hold
+							}, func() bool { return ctrl.ExpandedGroup.Get() == g }, accentColor, "row-hold-"+string(g)),
+						},
+					},
+					// Col 4: Chevron indicator (20pt)
+					core.View{
+						Style: core.Style{Width: core.Pt(20), AlignItems: core.AlignEnd, JustifyContent: core.JustifyCenter},
+						Children: []core.Node{
+							core.Show{
+								When: func() bool { return ctrl.ExpandedGroup.Get() == g },
+								Then: func(*core.Scope) core.Node {
+									return lucideIcon(lucide.ChevronDown(), 16, func() core.Color { return accentColor(paletteFor(ctrl.IsDark.Get())) })
+								},
+								Else: func(*core.Scope) core.Node {
+									return lucideIcon(lucide.ChevronRight(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Hint })
+								},
+							},
+						},
+					},
+				},
+			},
+			// Inline L2 editor drawer (renders only when this group is expanded)
+			core.Show{
+				When: func() bool { return ctrl.ExpandedGroup.Get() == g },
+				Then: func(dcx *core.Scope) core.Node {
+					return renderInlineEditorDrawer(dcx, ctrl, g)
+				},
+			},
+		},
+	}
+}
+
+func renderDynamicActionCell(ctrl *Controller, exprFn func() string, isExpanded func() bool, accent func(Palette) core.Color, testID string) core.Node {
+	return core.View{
+		Style: core.Style{Direction: core.Row, Gap: 10, AlignItems: core.AlignCenter},
+		Children: []core.Node{
+			core.Show{
+				When: func() bool { return DescribeSlotAction(exprFn()).IconKind == "return" },
+				Then: func(*core.Scope) core.Node { return keycapBadge(ctrl, KeycapBadgeInfo{IconKind: "return"}) },
+				Else: func(*core.Scope) core.Node {
+					return core.Show{
+						When: func() bool { return DescribeSlotAction(exprFn()).IconKind == "delete" },
+						Then: func(*core.Scope) core.Node { return keycapBadge(ctrl, KeycapBadgeInfo{IconKind: "delete"}) },
+						Else: func(*core.Scope) core.Node {
+							return core.View{
+								StyleFunc: func() core.Style {
+									p := paletteFor(ctrl.IsDark.Get())
+									return core.Style{
+										MinWidth:       core.Pt(36),
+										Height:         core.Pt(26),
+										Padding:        core.Symmetric(0, 8),
+										CornerRadius:   7,
+										Background:     p.KeyBg,
+										Borders:        core.Edges{Top: 1, Right: 1, Bottom: 2, Left: 1},
+										BorderColor:    p.Edge,
+										AlignItems:     core.AlignCenter,
+										JustifyContent: core.JustifyCenter,
+									}
+								},
+								Children: []core.Node{
+									core.Text{
+										TestID: testID + "-cap",
+										ContentFunc: func() string {
+											return DescribeSlotAction(exprFn()).CapText
+										},
+										StyleFunc: func() core.Style {
+											return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+										},
+									},
+								},
+							}
+						},
+					}
+				},
+			},
+			core.Show{
+				When: func() bool { return DescribeSlotAction(exprFn()).Label != "" },
+				Then: func(*core.Scope) core.Node {
+					return core.Text{
+						TestID: testID,
+						ContentFunc: func() string {
+							return DescribeSlotAction(exprFn()).Label
+						},
+						StyleFunc: func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							col := p.Text
+							if isExpanded() {
+								col = accent(p)
+							}
+							return core.Style{FontSize: 14, Color: col}
+						},
+					}
+				},
+			},
+		},
+	}
+}
+
+func renderInlineEditorDrawer(_ *core.Scope, ctrl *Controller, g GroupID) core.Node {
+	presets := HoldPresetsFor(g)
+
+	tapKindOpts := []ui.Option[config.SlotKind]{
+		{Value: config.SlotKindKey, Label: "单键或组合键"},
+		{Value: config.SlotKindPassthrough, Label: "不发送按键"},
+	}
+	holdKindOpts := []ui.Option[config.SlotKind]{
+		{Value: config.SlotKindKey, Label: "单键或组合键"},
+		{Value: config.SlotKindHold, Label: "按住修饰键"},
+		{Value: config.SlotKindRepeat, Label: "连续按键"},
+		{Value: config.SlotKindPassthrough, Label: "不发送按键"},
+	}
+
+	presetBtn := func(label string, ms int, idSuffix string) core.Node {
+		return core.View{
+			TestID: "preset-" + idSuffix,
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				cur := int(ctrl.DraftHoldMs.Get() + 0.5)
+				active := cur == ms
+				s := core.Style{
+					FlexGrow:       1,
+					FlexBasis:      core.Pt(0),
+					Height:         core.Pt(26),
+					CornerRadius:   6,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				}
+				if active {
+					s.Background = p.TabSelBg
+				}
+				return s
+			},
+			OnPress: func(core.PressEvent) {
+				ctrl.DraftHoldMs.Set(float64(ms))
+			},
+			Children: []core.Node{
+				core.Text{
+					Content: label,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						cur := int(ctrl.DraftHoldMs.Get() + 0.5)
+						col := p.Hint
+						w := core.FontWeightMedium
+						if cur == ms {
+							col = p.Text
+							w = core.FontWeightSemibold
+						}
+						return core.Style{FontSize: 13, FontWeight: w, Color: col}
+					},
+				},
+			},
+		}
+	}
+
+	fieldLabel := func(text string) core.Node {
+		return core.Text{
+			Content: text,
+			StyleFunc: func() core.Style {
+				return core.Style{Width: core.Pt(66), FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+			},
+		}
+	}
+
+	return vstackDyn(
+		func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			return core.Style{
+				Margin:      core.Symmetric(0, 17),
+				Padding:     core.Edges{Top: 13, Bottom: 15},
+				Borders:     core.Edges{Top: 1},
+				BorderColor: p.Line,
+				Gap:         10,
+			}
+		},
+		// Row 1: Tap binding
+		hstack(
+			core.Style{Gap: 10, AlignItems: core.AlignCenter},
+			fieldLabel("轻点"),
+			ui.Select[config.SlotKind]{
+				TestID:     "drawer-tap-kind",
+				Options:    tapKindOpts,
+				Value:      ctrl.DraftTapKind.Get,
+				OnChange:   ctrl.DraftTapKind.Set,
+				Style:      core.Style{Width: core.Pt(156), FlexShrink: core.Shrink(0)},
+				PopupStyle: core.Style{Width: core.Pt(164)},
+			},
+			core.View{
+				Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+				Children: []core.Node{
+					ui.Input{
+						TestID:      "drawer-tap-key",
+						Placeholder: "return / delete / f1 / cmd+c",
+						Value:       ctrl.DraftTapKey.Get,
+						OnChange:    ctrl.DraftTapKey.Set,
+						Style:       core.Style{Width: core.Pct(100)},
+						Disabled: func() bool {
+							return ctrl.DraftTapKind.Get() == config.SlotKindPassthrough
+						},
+					},
+				},
+			},
+		),
+		// Row 2: Hold binding
+		hstack(
+			core.Style{Gap: 10, AlignItems: core.AlignCenter},
+			fieldLabel("长按"),
+			ui.Select[config.SlotKind]{
+				TestID:     "drawer-hold-kind",
+				Options:    holdKindOpts,
+				Value:      ctrl.DraftHoldKind.Get,
+				OnChange:   ctrl.DraftHoldKind.Set,
+				Style:      core.Style{Width: core.Pt(156), FlexShrink: core.Shrink(0)},
+				PopupStyle: core.Style{Width: core.Pt(164)},
+			},
+			core.View{
+				Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+				Children: []core.Node{
+					ui.Input{
+						TestID:      "drawer-hold-key",
+						Placeholder: "fn / delete / escape / shift",
+						Value:       ctrl.DraftHoldKey.Get,
+						OnChange:    ctrl.DraftHoldKey.Set,
+						Style:       core.Style{Width: core.Pct(100)},
+						Disabled: func() bool {
+							return ctrl.DraftHoldKind.Get() == config.SlotKindPassthrough
+						},
+					},
+				},
+			},
+		),
+		// Row 3: Hold tactile preset + ms fine-tune
+		hstack(
+			core.Style{Gap: 10, AlignItems: core.AlignCenter},
+			fieldLabel("长按手感"),
+			hstackDyn(
+				func() core.Style {
+					p := paletteFor(ctrl.IsDark.Get())
+					return core.Style{
+						FlexGrow:     1,
+						FlexShrink:   core.Shrink(1),
+						MinWidth:     core.Pt(0),
+						Padding:      core.All(3),
+						CornerRadius: 8,
+						Background:   p.WellBg,
+						BorderWidth:  1,
+						BorderColor:  p.Line,
+						Gap:          2,
+					}
+				},
+				presetBtn("轻快", presets.Fast, "fast"),
+				presetBtn("标准", presets.Standard, "standard"),
+				presetBtn("防误触", presets.Safe, "safe"),
+			),
+			ui.NumberInput{
+				TestID:   "drawer-hold-ms",
+				Value:    ctrl.DraftHoldMs.Get,
+				OnChange: ctrl.DraftHoldMs.Set,
+				Min:      float64(presets.Min),
+				Max:      float64(presets.Max),
+				Step:     5,
+				Format:   func(v float64) string { return fmt.Sprintf("%.0f ms", v) },
+				Style:    core.Style{Width: core.Pt(108), FlexShrink: core.Shrink(0)},
+			},
+		),
+		// Optional Row 4: Repeat interval (only shown when hold kind == repeat)
+		core.Show{
+			When: func() bool { return ctrl.DraftHoldKind.Get() == config.SlotKindRepeat },
+			Then: func(*core.Scope) core.Node {
+				return hstack(
+					core.Style{Gap: 10, AlignItems: core.AlignCenter},
+					fieldLabel("连发间隔"),
+					ui.NumberInput{
+						TestID:   "drawer-repeat-ms",
+						Value:    ctrl.DraftRepeatMs.Get,
+						OnChange: ctrl.DraftRepeatMs.Set,
+						Min:      20,
+						Max:      500,
+						Step:     5,
+						Format:   func(v float64) string { return fmt.Sprintf("%.0f ms", v) },
+						Style:    core.Style{Width: core.Pt(112), FlexShrink: core.Shrink(0)},
+					},
+					core.Text{
+						ContentFunc: func() string {
+							ms := ctrl.DraftRepeatMs.Get()
+							if ms < 20 {
+								ms = 20
+							}
+							return fmt.Sprintf("约 %.0f 次 / 秒", 1000.0/ms)
+						},
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+						},
+					},
+				)
+			},
+		},
+		// Footer actions: Restore default | Cancel | Save
+		hstack(
+			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Margin: core.Edges{Top: 6}},
+			core.View{
+				TestID: "btn-reset-group",
+				Style:  core.Style{Direction: core.Row, Gap: 6, AlignItems: core.AlignCenter, Padding: core.Symmetric(4, 2)},
+				OnPress: func(core.PressEvent) {
+					ctrl.ResetCurrentGroupDraft()
+				},
+				Children: []core.Node{
+					lucideIcon(lucide.RotateCcw(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+					core.Text{
+						Content: "恢复本组默认",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+						},
+					},
+				},
+			},
+			hstack(
+				core.Style{Gap: 14, AlignItems: core.AlignCenter},
+				core.View{
+					TestID:  "btn-cancel-edit",
+					Style:   core.Style{Padding: core.Symmetric(6, 6)},
+					OnPress: func(core.PressEvent) { ctrl.CancelEdit() },
+					Children: []core.Node{
+						core.Text{
+							Content: "取消",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+							},
+						},
+					},
+				},
+				core.View{
+					TestID: "btn-save-group",
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						return core.Style{
+							Height:         core.Pt(31),
+							Padding:        core.Symmetric(0, 18),
+							CornerRadius:   8,
+							Background:     p.SaveBg,
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyCenter,
+						}
+					},
+					OnPress: func(core.PressEvent) { ctrl.SaveCurrentGroupDraft() },
+					Children: []core.Node{
+						core.Text{
+							Content: "保存",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).SaveText}
+							},
+						},
 					},
 				},
 			),
 		),
+	)
+}
 
-		// Plugin list section
-		vstack(
-			core.Style{Gap: 8, FlexGrow: 1},
-			core.Text{
-				Content: "已发现插件",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: colors.Muted()}
+func renderMiddleLockedRow(ctrl *Controller) core.Node {
+	return hstack(
+		core.Style{Height: core.Pt(62), Padding: core.Symmetric(0, 16), AlignItems: core.AlignCenter},
+		hstack(
+			core.Style{Width: core.Pt(155), Gap: 13, AlignItems: core.AlignCenter},
+			core.View{
+				Style: core.Style{Width: core.Pt(22), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+				Children: []core.Node{
+					lucideIcon(lucide.Mouse(), 17, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Hint }),
 				},
 			},
-			core.Each(ctrl.Plugins.Get, func(p plugin.Snapshot) string { return p.ID },
-				func(_ *core.Scope, item func() plugin.Snapshot, _ func() int) core.Node {
-					p := item()
-					return core.View{
-						TestID: "sidebar-plugin-" + p.ID,
-						StyleFunc: func() core.Style {
-							selected := ctrl.SelectedPluginID.Get() == p.ID
-							s := core.Style{
-								Direction:    core.Column,
-								Padding:      core.All(11),
-								CornerRadius: 10,
-								Background:   colors.Inset(),
-								Gap:          4,
-							}
-							if selected {
-								s.Background = colors.Raised()
-								s.BorderWidth = 1
-								s.BorderColor = colors.Accent()
-							}
-							return s
-						},
-						OnPress: func(core.PressEvent) {
-							ctrl.SelectedPluginID.Set(p.ID)
-						},
-						Children: []core.Node{
-							hstack(
-								core.Style{Gap: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-								core.Text{
-									ContentFunc: func() string { return item().Name },
-									StyleFunc: func() core.Style {
-										return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
-									},
-								},
-								ui.Badge{
-									TextFunc: func() string {
-										if item().Enabled {
-											return "已启用"
-										}
-										return "已停用"
-									},
-									VariantFunc: func() ui.BadgeVariant {
-										if item().Enabled {
-											return ui.BadgeSuccess
-										}
-										return ui.BadgeNeutral
-									},
-								},
-							),
-							hstack(
-								core.Style{Gap: 6, AlignItems: core.AlignCenter},
-								ui.Badge{Text: string(p.Track), Variant: ui.BadgeAccent},
-								core.Text{
-									Content: "v" + p.Version,
-									StyleFunc: func() core.Style {
-										return core.Style{FontSize: 11, Color: colors.Muted()}
-									},
-								},
-							),
-						},
-					}
+			core.Text{
+				Content: "滚轮中键",
+				StyleFunc: func() core.Style {
+					return core.Style{FontSize: 14, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+				},
+			},
+		),
+		core.Text{
+			TestID:  "middle-locked-text",
+			Content: "保留系统默认操作",
+			StyleFunc: func() core.Style {
+				return core.Style{FlexGrow: 1, FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+			},
+		},
+		core.View{
+			Style: core.Style{Width: core.Pt(20), AlignItems: core.AlignEnd, JustifyContent: core.JustifyCenter},
+			Children: []core.Node{
+				lucideIcon(lucide.LockKeyhole(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Hint }),
+			},
+		},
+	)
+}
+
+func renderTrialBar(_ *core.Scope, ctrl *Controller) core.Node {
+	trialOpts := []ui.Option[string]{
+		{Value: "up_tap", Label: "上侧键轻点"},
+		{Value: "up_hold", Label: "上侧键长按"},
+		{Value: "down_tap", Label: "下侧键轻点"},
+		{Value: "down_hold", Label: "下侧键长按"},
+		{Value: "chord_tap", Label: "双键同点"},
+		{Value: "chord_hold", Label: "双键同按"},
+		{Value: "middle_click", Label: "滚轮中键"},
+	}
+
+	return hstackDyn(
+		func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			return core.Style{
+				Margin:         core.Edges{Top: 26},
+				Height:         core.Pt(83),
+				Padding:        core.Symmetric(0, 18),
+				CornerRadius:   14,
+				Background:     p.TintBg,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifySpaceBetween,
+				Gap:            13,
+			}
+		},
+		hstack(
+			core.Style{Gap: 13, AlignItems: core.AlignCenter, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+			lucideIcon(lucide.CirclePlay(), 24, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Blue }),
+			vstack(
+				core.Style{Gap: 3, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+				core.Text{
+					Content: "试按手势",
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+					},
+				},
+				core.Text{
+					TestID:      "sim-output",
+					ContentFunc: ctrl.SimResultText.Get,
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+					},
 				},
 			),
-			// Phase-2 nsgo-tsx track slot preview
-			core.View{
-				TestID: "sidebar-track-tsx",
+		),
+		ui.Select[string]{
+			TestID:      "trial-gesture-select",
+			Placeholder: "选择手势",
+			Options:     trialOpts,
+			Value:       ctrl.SimScenario.Get,
+			OnChange: func(sc string) {
+				ctrl.RunSimulation(sc)
+			},
+			Style:      core.Style{Width: core.Pt(140), FlexShrink: core.Shrink(0)},
+			PopupStyle: core.Style{Width: core.Pt(156)},
+		},
+	)
+}
+
+func renderToolboxPopover(_ *core.Scope, ctrl *Controller) core.Node {
+	return core.Show{
+		When: ctrl.ShowToolbox.Get,
+		Then: func(*core.Scope) core.Node {
+			return core.View{
+				TestID: "toolbox-popover",
 				StyleFunc: func() core.Style {
+					p := paletteFor(ctrl.IsDark.Get())
 					return core.Style{
+						Position:     core.Absolute,
+						Top:          core.Pt(52),
+						Right:        core.Pt(96),
+						Width:        core.Pt(236),
+						Padding:      core.All(12),
+						CornerRadius: 12,
+						Background:   p.BarBg,
+						BorderWidth:  1,
+						BorderColor:  p.Edge,
 						Direction:    core.Column,
-						Padding:      core.All(11),
-						CornerRadius: 10,
-						Background:   colors.Inset(),
-						Gap:          4,
+						Gap:          10,
+					}
+				},
+				Children: []core.Node{
+					core.Text{
+						Content: "已安装工具",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+						},
+					},
+					hstack(
+						core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+						hstack(
+							core.Style{Gap: 8, AlignItems: core.AlignCenter},
+							sideButtonsGlyph(ctrl, true, true),
+							core.Text{
+								Content: "鼠标侧键",
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+								},
+							},
+						),
+						ui.Switch{
+							TestID:   "toolbox-switch-side",
+							Checked:  func() bool { return ctrl.SideConfig.Get().Enabled },
+							OnChange: ctrl.ToggleSideChordEnabled,
+							Label:    "启用鼠标侧键",
+						},
+					),
+					core.View{
+						StyleFunc: func() core.Style {
+							return core.Style{Height: core.Pt(1), Background: paletteFor(ctrl.IsDark.Get()).Line}
+						},
+					},
+					hstack(
+						core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+						core.Text{
+							Content: "扩展工具（TSX）",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+							},
+						},
+						ui.Badge{Text: "即将支持", Variant: ui.BadgeNeutral},
+					),
+				},
+			}
+		},
+	}
+}
+
+// renderAdvancedSettingsSheet houses L3 diagnostics (Accessibility guide,
+// appearance choice, read-only HID refresh, config file reveal/reload, activity log).
+func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
+	appearanceBtn := func(label string, a core.Appearance, id string) core.Node {
+		return core.View{
+			TestID: "appearance-" + id,
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				active := ctrl.Appearance.Get() == a
+				s := core.Style{
+					FlexGrow:       1,
+					FlexBasis:      core.Pt(0),
+					Height:         core.Pt(28),
+					CornerRadius:   7,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				}
+				if active {
+					s.Background = p.TabSelBg
+				}
+				return s
+			},
+			OnPress: func(core.PressEvent) { ctrl.SetAppearance(a) },
+			Children: []core.Node{
+				core.Text{
+					Content: label,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						col := p.Hint
+						if ctrl.Appearance.Get() == a {
+							col = p.Text
+						}
+						return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: col}
+					},
+				},
+			},
+		}
+	}
+
+	return core.Show{
+		When: ctrl.ShowSettings.Get,
+		Then: func(*core.Scope) core.Node {
+			return core.View{
+				TestID: "advanced-settings-sheet",
+				StyleFunc: func() core.Style {
+					p := paletteFor(ctrl.IsDark.Get())
+					return core.Style{
+						Position:     core.Absolute,
+						Top:          core.Pt(52),
+						Right:        core.Pt(20),
+						Width:        core.Pt(360),
+						Padding:      core.All(16),
+						CornerRadius: 14,
+						Background:   p.BarBg,
+						BorderWidth:  1,
+						BorderColor:  p.Edge,
+						Direction:    core.Column,
+						Gap:          12,
 					}
 				},
 				Children: []core.Node{
 					hstack(
-						core.Style{Gap: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+						core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
 						core.Text{
-							Content: "TSX 沙盒插件轨",
+							Content: "设置与诊断",
 							StyleFunc: func() core.Style {
-								return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: colors.Muted()}
+								return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 							},
 						},
-						ui.Badge{Text: "Phase 2", Variant: ui.BadgeNeutral},
-					),
-					core.Text{
-						Content: "nsgo-tsx 签名沙盒接口已预留",
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 11, Color: colors.Faint()}
-						},
-					},
-				},
-			},
-		),
-
-		// Host system awareness cards (Accessibility + FrontmostApp)
-		vstackDyn(
-			func() core.Style {
-				return core.Style{
-					Padding:      core.All(12),
-					CornerRadius: 10,
-					Background:   colors.Inset(),
-					Gap:          8,
-				}
-			},
-			hstack(
-				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-				core.Text{
-					Content: "辅助功能权限",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: colors.Text()}
-					},
-				},
-				ui.Badge{
-					TestID: "accessibility-badge",
-					TextFunc: func() string {
-						if ctrl.Accessibility.Get() == core.PermissionGranted {
-							return "已授权"
-						}
-						return "未授权"
-					},
-					VariantFunc: func() ui.BadgeVariant {
-						if ctrl.Accessibility.Get() == core.PermissionGranted {
-							return ui.BadgeSuccess
-						}
-						return ui.BadgeWarn
-					},
-				},
-			),
-			ui.Button{
-				TestID:  "btn-guide-accessibility",
-				Text:    "打开权限引导",
-				Variant: ui.ButtonSecondary,
-				OnPress: ctrl.StartAccessibilityGuide,
-			},
-			core.View{
-				StyleFunc: func() core.Style {
-					return core.Style{Height: core.Pt(1), Background: colors.Line()}
-				},
-			},
-			vstack(
-				core.Style{Gap: 2},
-				core.Text{
-					Content: "前台应用感知 (FrontmostApp)",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 11, FontWeight: core.FontWeightMedium, Color: colors.Muted()}
-					},
-				},
-				core.Text{
-					TestID: "frontmost-app-name",
-					ContentFunc: func() string {
-						fm := ctrl.Frontmost.Get()
-						if fm.Name == "" && fm.BundleID == "" {
-							return "等待检测…"
-						}
-						if fm.BundleID != "" && fm.BundleID != fm.Name {
-							return fmt.Sprintf("%s (%s)", fm.Name, fm.BundleID)
-						}
-						return fm.Name
-					},
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 11, Color: colors.Text()}
-					},
-				},
-			),
-		),
-	)
-}
-
-func renderMainContent(cx *core.Scope, ctrl *Controller) core.Node {
-	colors := ui.ColorsOf(cx)
-	return ui.ScrollView{
-		Style: core.Style{FlexGrow: 1, Height: core.Pct(100)},
-		ContentStyle: core.Style{
-			Padding: core.All(16),
-			Gap:     12,
-		},
-		Children: []core.Node{
-			renderHeaderCard(cx, ctrl, colors),
-			renderConflictIsolationBanner(cx, ctrl, colors),
-			renderSlotMatrixCard(cx, ctrl, colors),
-			renderSimulatorCard(cx, ctrl, colors),
-			renderHardwareProbeCard(cx, ctrl, colors),
-			renderActivityCard(cx, ctrl, colors),
-		},
-	}
-}
-
-func renderHeaderCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
-	return vstackDyn(
-		func() core.Style {
-			return core.Style{
-				Padding:      core.All(16),
-				CornerRadius: 12,
-				Background:   colors.Surface(),
-				Gap:          12,
-			}
-		},
-		hstack(
-			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 12},
-			vstack(
-				core.Style{Gap: 4, FlexGrow: 1},
-				hstack(
-					core.Style{Gap: 8, AlignItems: core.AlignCenter},
-					core.Text{
-						TestID:  "plugin-header-title",
-						Content: "1 号原生插件 · 双侧键 3×2 和弦引擎",
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 16, FontWeight: core.FontWeightBold, Color: colors.Text()}
-						},
-					},
-					ui.Badge{Text: "nativeext · .dylib", Variant: ui.BadgeAccent},
-					ui.Badge{
-						TestID:  "middle-passthrough-badge",
-						Text:    "中键 btn2 100% 物理直通",
-						Variant: ui.BadgeSuccess,
-					},
-				),
-				core.Text{
-					Content: "通过 purego.Dlopen + 版本化 C ABI v1 动态加载，支持 6 槽自定义映射、JSON 配置热重载与只读 IOKit HID 探测。",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors.Muted()}
-					},
-				},
-			),
-		),
-		hstack(
-			core.Style{Gap: 16, AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-			hstack(
-				core.Style{Gap: 18, AlignItems: core.AlignCenter},
-				hstack(
-					core.Style{Gap: 8, AlignItems: core.AlignCenter},
-					ui.Switch{
-						TestID: "switch-plugin-enabled",
-						Checked: func() bool {
-							return ctrl.SideConfig.Get().Enabled
-						},
-						OnChange: ctrl.ToggleSideChordEnabled,
-						Label:    "启用插件",
-					},
-					core.Text{
-						Content: "启用插件",
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: colors.Text()}
-						},
-					},
-				),
-				hstack(
-					core.Style{Gap: 8, AlignItems: core.AlignCenter},
-					ui.Switch{
-						TestID: "switch-live-capture",
-						Checked: func() bool {
-							return ctrl.SideConfig.Get().LiveCapture
-						},
-						Disabled: func() bool {
-							return !ctrl.SideConfig.Get().Enabled
-						},
-						OnChange: ctrl.ToggleLiveCapture,
-						Label:    "实时侧键拦截（CGEventTap）",
-					},
-					core.Text{
-						TestID:  "live-capture-label",
-						Content: "实时侧键拦截（CGEventTap）",
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: colors.Text()}
-						},
-					},
-					ui.Badge{
-						TestID: "live-capture-status-badge",
-						TextFunc: func() string {
-							st := ctrl.SideStatus.Get()
-							if st.LiveTapActive {
-								return "已生效"
-							}
-							if ctrl.SideConfig.Get().LiveCapture {
-								return "待授权"
-							}
-							return "安全隔离"
-						},
-						VariantFunc: func() ui.BadgeVariant {
-							st := ctrl.SideStatus.Get()
-							if st.LiveTapActive {
-								return ui.BadgeSuccess
-							}
-							if ctrl.SideConfig.Get().LiveCapture {
-								return ui.BadgeWarn
-							}
-							return ui.BadgeNeutral
-						},
-					},
-				),
-			),
-			hstack(
-				core.Style{Gap: 8},
-				ui.Button{
-					TestID:  "btn-reload-config",
-					Text:    "重载 JSON",
-					Variant: ui.ButtonSecondary,
-					OnPress: ctrl.ReloadConfigFromDisk,
-				},
-				ui.Button{
-					TestID:  "btn-reveal-config",
-					Text:    "定位 config.json",
-					Variant: ui.ButtonOutline,
-					OnPress: ctrl.RevealConfigInFinder,
-				},
-			),
-		),
-		core.Show{
-			When: func() bool {
-				return ctrl.BannerNotice.Get() != "" || ctrl.SideStatus.Get().LastError != ""
-			},
-			Then: func(*core.Scope) core.Node {
-				return core.Text{
-					TestID: "plugin-error-banner",
-					ContentFunc: func() string {
-						if n := ctrl.BannerNotice.Get(); n != "" {
-							return "提示：" + n
-						}
-						return "插件提示：" + ctrl.SideStatus.Get().LastError
-					},
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors.Warn()}
-					},
-				}
-			},
-		},
-	)
-}
-
-func renderConflictIsolationBanner(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
-	return core.Show{
-		When: func() bool { return ctrl.opts.ConflictStatus.Detected },
-		Then: func(*core.Scope) core.Node {
-			return hstackDyn(
-				func() core.Style {
-					return core.Style{
-						Padding:      core.Symmetric(10, 14),
-						CornerRadius: 10,
-						Background:   colors.Surface(),
-						BorderWidth:  1,
-						BorderColor:  colors.Warn(),
-						AlignItems:   core.AlignCenter,
-						Gap:          10,
-					}
-				},
-				ui.Badge{Text: "冲突安全避让", Variant: ui.BadgeWarn},
-				core.Text{
-					TestID:  "conflict-daemon-notice",
-					Content: "检测到已有同类输入守护运行，已自动进入安全隔离模式（默认不抢占系统鼠标事件）。",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors.Text(), FlexGrow: 1}
-					},
-				},
-			)
-		},
-	}
-}
-
-type slotMeta struct {
-	key      string
-	gesture  string
-	subtitle string
-}
-
-func renderSlotMatrixCard(cx *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
-	rows := [][2]slotMeta{
-		{
-			{key: "up_tap", gesture: "▲ 上侧键 · 轻点", subtitle: "默认：Enter (return)"},
-			{key: "up_hold", gesture: "▲ 上侧键 · 长按", subtitle: "默认：按住 Fn (hold:fn)"},
-		},
-		{
-			{key: "down_tap", gesture: "▼ 下侧键 · 轻点", subtitle: "默认：Delete (delete)"},
-			{key: "down_hold", gesture: "▼ 下侧键 · 长按", subtitle: "默认：22ch/s 连删 (repeat:delete)"},
-		},
-		{
-			{key: "chord_tap", gesture: "▲+▼ 双键 · 同点", subtitle: "默认：F1 (f1)"},
-			{key: "chord_hold", gesture: "▲+▼ 双键 · 同按", subtitle: "默认：ESC (escape)"},
-		},
-	}
-
-	kindOptions := []ui.Option[config.SlotKind]{
-		{Value: config.SlotKindKey, Label: "单键 / 组合键"},
-		{Value: config.SlotKindHold, Label: "按住作修饰键 (hold:)"},
-		{Value: config.SlotKindRepeat, Label: "按住连发 (repeat:)"},
-		{Value: config.SlotKindPassthrough, Label: "物理放行 (passthrough)"},
-	}
-
-	renderSlotTile := func(meta slotMeta) core.Node {
-		kindSig := ctrl.SlotKindSignals[meta.key]
-		keySig := ctrl.SlotKeySignals[meta.key]
-		return vstackDyn(
-			func() core.Style {
-				return core.Style{
-					FlexGrow:     1,
-					FlexBasis:    core.Pt(0),
-					Padding:      core.All(12),
-					CornerRadius: 10,
-					Background:   colors.Inset(),
-					Gap:          8,
-				}
-			},
-			hstack(
-				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 6},
-				vstack(
-					core.Style{Gap: 2},
-					core.Text{
-						Content: meta.gesture,
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
-						},
-					},
-					core.Text{
-						Content: meta.subtitle,
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 11, Color: colors.Muted()}
-						},
-					},
-				),
-				core.View{
-					StyleFunc: func() core.Style {
-						return core.Style{
-							Padding:      core.Symmetric(3, 8),
-							CornerRadius: 6,
-							Background:   colors.Surface(),
-						}
-					},
-					Children: []core.Node{
-						core.Text{
-							TestID: "slot-preview-" + meta.key,
-							ContentFunc: func() string {
-								return config.FormatSlotSpec(config.SlotSpec{
-									Kind: kindSig.Get(),
-									Key:  keySig.Get(),
-								})
-							},
-							StyleFunc: func() core.Style {
-								return core.Style{
-									FontSize:   11,
-									FontWeight: core.FontWeightMedium,
-									Color:      colors.Code(),
-								}
-							},
-						},
-					},
-				},
-			),
-			vstack(
-				core.Style{Gap: 6},
-				core.View{
-					Style: core.Style{Width: core.Pct(100)},
-					Children: []core.Node{
-						ui.Select[config.SlotKind]{
-							TestID:   "slot-kind-" + meta.key,
-							Options:  kindOptions,
-							Value:    kindSig.Get,
-							OnChange: kindSig.Set,
-						},
-					},
-				},
-				core.View{
-					Style: core.Style{Width: core.Pct(100)},
-					Children: []core.Node{
-						ui.Input{
-							TestID:      "slot-key-" + meta.key,
-							Placeholder: "按键或组合键，如 return / cmd+c / fn",
-							Value:       keySig.Get,
-							OnChange:    keySig.Set,
-							Disabled: func() bool {
-								return kindSig.Get() == config.SlotKindPassthrough
-							},
-						},
-					},
-				},
-			),
-		)
-	}
-
-	return vstackDyn(
-		func() core.Style {
-			return core.Style{
-				Padding:      core.All(16),
-				CornerRadius: 12,
-				Background:   colors.Surface(),
-				Gap:          12,
-			}
-		},
-		vstack(
-			core.Style{Gap: 2},
-			core.Text{
-				Content: "6 槽可视化和弦映射 (3×2)",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
-				},
-			},
-			core.Text{
-				Content: "支持普通键 / 组合键（如 cmd+c）、hold: 修饰键、repeat: 连发与 passthrough 放行，保存后通过 config.json 热生效。",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 12, Color: colors.Muted()}
-				},
-			},
-		),
-		hstack(core.Style{Gap: 10}, renderSlotTile(rows[0][0]), renderSlotTile(rows[0][1])),
-		hstack(core.Style{Gap: 10}, renderSlotTile(rows[1][0]), renderSlotTile(rows[1][1])),
-		hstack(core.Style{Gap: 10}, renderSlotTile(rows[2][0]), renderSlotTile(rows[2][1])),
-
-		// Timing parameters row
-		hstack(
-			core.Style{Gap: 10, AlignItems: core.AlignEnd},
-			renderTimingInput(cx, colors, "▲ 长按阈值 (ms)", "input-up-hold-ms", ctrl.UpHoldMsText),
-			renderTimingInput(cx, colors, "▼ 长按阈值 (ms)", "input-down-hold-ms", ctrl.DownHoldMsText),
-			renderTimingInput(cx, colors, "连发间隔 (ms)", "input-repeat-ms", ctrl.RepeatMsText),
-			renderTimingInput(cx, colors, "和弦长按 (ms)", "input-chord-hold-ms", ctrl.ChordHoldMsText),
-		),
-
-		// Save & reset action bar
-		hstack(
-			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 10},
-			core.Text{
-				TestID:      "config-reload-note",
-				ContentFunc: ctrl.ConfigReloadNote.Get,
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, Color: colors.Muted(), FlexGrow: 1}
-				},
-			},
-			hstack(
-				core.Style{Gap: 8},
-				ui.Button{
-					TestID:  "btn-reset-defaults",
-					Text:    "恢复默认预设",
-					Variant: ui.ButtonSecondary,
-					OnPress: ctrl.ResetDefaultPreset,
-				},
-				ui.Button{
-					TestID:  "btn-save-config",
-					Text:    "保存并热生效",
-					Variant: ui.ButtonPrimary,
-					OnPress: ctrl.SaveDraftConfig,
-				},
-			),
-		),
-	)
-}
-
-func renderTimingInput(_ *core.Scope, colors ui.Colors, label, testID string, sig *core.Signal[string]) core.Node {
-	return vstack(
-		core.Style{FlexGrow: 1, FlexBasis: core.Pt(0), Gap: 4},
-		core.Text{
-			Content: label,
-			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 11, Color: colors.Muted()}
-			},
-		},
-		ui.Input{
-			TestID:   testID,
-			Value:    sig.Get,
-			OnChange: sig.Set,
-		},
-	)
-}
-
-func renderSimulatorCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
-	type simBtn struct {
-		id       string
-		label    string
-		scenario string
-	}
-	buttons := []simBtn{
-		{id: "sim-up-tap", label: "▲ 轻点", scenario: "up_tap"},
-		{id: "sim-up-hold", label: "▲ 长按", scenario: "up_hold"},
-		{id: "sim-down-tap", label: "▼ 轻点", scenario: "down_tap"},
-		{id: "sim-down-hold", label: "▼ 连删", scenario: "down_hold"},
-		{id: "sim-chord-tap", label: "▲+▼ 同点", scenario: "chord_tap"},
-		{id: "sim-chord-hold", label: "▲+▼ 同按", scenario: "chord_hold"},
-		{id: "sim-middle", label: "中键 btn2", scenario: "middle_click"},
-	}
-
-	btnNodes := make([]core.Node, 0, len(buttons))
-	for _, b := range buttons {
-		sc := b.scenario
-		btnNodes = append(btnNodes, ui.Button{
-			TestID:  b.id,
-			Text:    b.label,
-			Variant: ui.ButtonSecondary,
-			OnPress: func() { ctrl.RunSimulation(sc) },
-		})
-	}
-
-	return vstackDyn(
-		func() core.Style {
-			return core.Style{
-				Padding:      core.All(16),
-				CornerRadius: 12,
-				Background:   colors.Surface(),
-				Gap:          10,
-			}
-		},
-		hstack(
-			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-			core.Text{
-				Content: "3×2 状态机隔离验证台 (Dry-Run)",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
-				},
-			},
-			ui.Badge{Text: "直接调用 .dylib · 不发系统按键", Variant: ui.BadgeNeutral},
-		),
-		hstack(core.Style{Gap: 6}, btnNodes...),
-		core.View{
-			StyleFunc: func() core.Style {
-				return core.Style{
-					Padding:      core.Symmetric(9, 12),
-					CornerRadius: 8,
-					Background:   colors.Inset(),
-				}
-			},
-			Children: []core.Node{
-				core.Text{
-					TestID:      "sim-output",
-					ContentFunc: ctrl.SimOutput.Get,
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors.Text()}
-					},
-				},
-			},
-		},
-	)
-}
-
-func renderHardwareProbeCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
-	return vstackDyn(
-		func() core.Style {
-			return core.Style{
-				Padding:      core.All(16),
-				CornerRadius: 12,
-				Background:   colors.Surface(),
-				Gap:          10,
-			}
-		},
-		hstack(
-			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-			hstack(
-				core.Style{Gap: 8, AlignItems: core.AlignCenter},
-				core.Text{
-					Content: "只读 IOKit HID 外设探测",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
-					},
-				},
-				ui.Badge{Text: "只读 · 不改硬件 DPI", Variant: ui.BadgeSuccess},
-			),
-			ui.Button{
-				TestID:  "btn-probe-devices",
-				Text:    "重新探测",
-				Variant: ui.ButtonSecondary,
-				OnPress: ctrl.ProbeDevices,
-			},
-		),
-		core.Show{
-			When: func() bool { return len(ctrl.Devices.Get()) == 0 },
-			Then: func(*core.Scope) core.Node {
-				return core.Text{
-					TestID:  "hid-empty-text",
-					Content: "当前未检测到外部鼠标或罗技 HID 外设（内置触控板已自动过滤）。",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors.Muted()}
-					},
-				}
-			},
-			Else: func(*core.Scope) core.Node {
-				return vstack(
-					core.Style{Gap: 6},
-					core.Each(ctrl.Devices.Get,
-						func(d HIDDevice) string { return d.VendorIDHex + ":" + d.ProductIDHex + ":" + d.Product },
-						func(_ *core.Scope, item func() HIDDevice, _ func() int) core.Node {
-							d := item()
-							bat := ""
-							if d.BatteryPercent != nil {
-								bat = fmt.Sprintf(" · 电量 %d%%", *d.BatteryPercent)
-							}
-							return hstackDyn(
-								func() core.Style {
-									return core.Style{
-										Padding:        core.Symmetric(9, 12),
-										CornerRadius:   8,
-										Background:     colors.Inset(),
-										AlignItems:     core.AlignCenter,
-										JustifyContent: core.JustifySpaceBetween,
-									}
-								},
-								vstack(
-									core.Style{Gap: 2},
-									hstack(
-										core.Style{Gap: 6, AlignItems: core.AlignCenter},
-										core.Text{
-											Content: d.Product,
-											StyleFunc: func() core.Style {
-												return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: colors.Text()}
-											},
-										},
-										core.Show{
-											When: func() bool { return d.IsM575 },
-											Then: func(*core.Scope) core.Node {
-												return ui.Badge{Text: "ERGO M575", Variant: ui.BadgeAccent}
-											},
-										},
-									),
-									core.Text{
-										Content: fmt.Sprintf("%s · VID %s / PID %s · %s%s", d.Manufacturer, d.VendorIDHex, d.ProductIDHex, d.Transport, bat),
-										StyleFunc: func() core.Style {
-											return core.Style{FontSize: 11, Color: colors.Muted()}
-										},
+						core.View{
+							TestID:  "btn-close-advanced",
+							OnPress: func(core.PressEvent) { ctrl.ShowSettings.Set(false) },
+							Children: []core.Node{
+								core.Text{
+									Content: "完成",
+									StyleFunc: func() core.Style {
+										return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Blue}
 									},
-								),
-								ui.Badge{Text: "只读", Variant: ui.BadgeNeutral},
-							)
+								},
+							},
 						},
 					),
-				)
-			},
-		},
-	)
-}
-
-func renderActivityCard(_ *core.Scope, ctrl *Controller, colors ui.Colors) core.Node {
-	return vstackDyn(
-		func() core.Style {
-			return core.Style{
-				Padding:      core.All(14),
-				CornerRadius: 12,
-				Background:   colors.Surface(),
-				Gap:          8,
+					// Appearance selector
+					vstack(
+						core.Style{Gap: 6},
+						core.Text{
+							Content: "外观",
+							StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Mid} },
+						},
+						hstackDyn(
+							func() core.Style {
+								p := paletteFor(ctrl.IsDark.Get())
+								return core.Style{Padding: core.All(3), CornerRadius: 9, Background: p.WellBg, BorderWidth: 1, BorderColor: p.Line, Gap: 2}
+							},
+							appearanceBtn("跟随系统", core.AppearanceSystem, "system"),
+							appearanceBtn("浅色", core.AppearanceLight, "light"),
+							appearanceBtn("深色", core.AppearanceDark, "dark"),
+						),
+					),
+					// Accessibility permission guide
+					hstack(
+						core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+						vstack(
+							core.Style{Gap: 2},
+							core.Text{
+								Content: "辅助功能权限",
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+								},
+							},
+							core.Text{
+								ContentFunc: func() string {
+									if ctrl.Accessibility.Get() == core.PermissionGranted {
+										return "已授权，可随时接管侧键"
+									}
+									return "尚未授权，仅支持预览模式"
+								},
+								StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
+							},
+						),
+						ui.Button{
+							TestID:  "btn-guide-accessibility",
+							Text:    "打开辅助功能设置",
+							Variant: ui.ButtonSecondary,
+							OnPress: ctrl.StartAccessibilityGuide,
+						},
+					),
+					// Config & device probe actions
+					hstack(
+						core.Style{Gap: 8},
+						ui.Button{TestID: "btn-probe-devices", Text: "刷新外设探测", Variant: ui.ButtonSecondary, OnPress: ctrl.ProbeDevices},
+						ui.Button{TestID: "btn-reload-config", Text: "重载配置", Variant: ui.ButtonSecondary, OnPress: ctrl.ReloadConfigFromDisk},
+						ui.Button{TestID: "btn-reveal-config", Text: "定位配置", Variant: ui.ButtonOutline, OnPress: ctrl.RevealConfigInFinder},
+					),
+					// Diagnostics summary (HID read-only + frontmost + recent log)
+					vstackDyn(
+						func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{Padding: core.All(10), CornerRadius: 10, Background: p.WellBg, Gap: 6}
+						},
+						core.Text{
+							ContentFunc: func() string {
+								if d, ok := ctrl.PrimaryDevice(); ok {
+									return fmt.Sprintf("只读外设：%s（%s · VID %s / PID %s · 不修改硬件 DPI）",
+										d.Product, d.Transport, d.VendorIDHex, d.ProductIDHex)
+								}
+								return "只读外设：未检测到外部鼠标（不修改硬件 DPI）"
+							},
+							StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Mid} },
+						},
+						core.Text{
+							ContentFunc: ctrl.ConfigReloadNote.Get,
+							StyleFunc:   func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
+						},
+						core.Text{
+							TestID: "activity-log-text",
+							ContentFunc: func() string {
+								lines := ctrl.ActivityLog.Get()
+								if len(lines) == 0 {
+									return "活动记录：暂无"
+								}
+								return strings.Join(lines[:min(len(lines), 4)], "\n")
+							},
+							StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
+						},
+					),
+				},
 			}
 		},
-		hstack(
-			core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-			core.Text{
-				Content: "运行事件与热重载日志",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: colors.Text()}
-				},
-			},
-			core.Text{
-				ContentFunc: func() string {
-					st := ctrl.SideStatus.Get()
-					return fmt.Sprintf("拦截 %d · 动作 %d · 中键放行 %d", st.InterceptedCount, st.ActionCount, st.MiddlePassthroughCount)
-				},
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, Color: colors.Muted()}
-				},
-			},
-		),
-		core.Text{
-			TestID: "activity-log-text",
-			ContentFunc: func() string {
-				lines := ctrl.ActivityLog.Get()
-				if len(lines) == 0 {
-					return "暂无事件日志。"
-				}
-				return strings.Join(lines[:min(len(lines), 6)], "\n")
-			},
-			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 11, Color: colors.Muted()}
-			},
-		},
-	)
+	}
 }

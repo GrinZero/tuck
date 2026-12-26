@@ -18,7 +18,7 @@ import (
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }
 
-func TestSettingsUIEndToEndAndHotReload(t *testing.T) {
+func TestTuckV2SpatialUIAppearanceDrawerAndHotReload(t *testing.T) {
 	if !nativeext.Supported {
 		t.Skip("desktop nativeext required")
 	}
@@ -32,75 +32,95 @@ func TestSettingsUIEndToEndAndHotReload(t *testing.T) {
 	var ctrl *uiapp.Controller
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
-			ConfigPath: cfgPath,
-			PluginDirs: []string{pluginsDir},
-			SkipTray:   true,
+			ConfigPath:        cfgPath,
+			PluginDirs:        []string{pluginsDir},
+			SkipTray:          true,
+			InitialAppearance: core.AppearanceDark,
 			ConflictStatus: safety.ConflictDaemonStatus{
 				Detected: true,
 			},
 		})
 		return uiapp.SettingsRootView(cx, ctrl)
-	}, nsgotest.Size(980, 720))
+	}, nsgotest.Size(980, 650))
 
 	if got := app.Find("id:brand-title").Text; got != brand.AppName {
 		t.Fatalf("brand title = %q, want %q", got, brand.AppName)
 	}
-	if got := app.Find("id:live-capture-label").Text; got != "实时侧键拦截（CGEventTap）" {
-		t.Fatalf("live capture label = %q, want 实时侧键拦截（CGEventTap）", got)
+	if got := app.Find("id:middle-locked-text").Text; got != "保留系统默认操作" {
+		t.Fatalf("middle locked text = %q, want 保留系统默认操作", got)
 	}
-	if !strings.Contains(app.Find("id:sim-output").Text, "点击上方手势按钮") {
-		t.Fatalf("expected Dry-Run hint to reference buttons above, got %q", app.Find("id:sim-output").Text)
-	}
-	if !strings.Contains(app.Find("id:conflict-daemon-notice").Text, "检测到已有同类输入守护运行") {
-		t.Fatalf("expected generic conflict notice in banner, got %q", app.Find("id:conflict-daemon-notice").Text)
-	}
-	if got := app.Find("id:slot-preview-up_tap").Text; got != "return" {
-		t.Fatalf("default up_tap preview = %q, want return", got)
+	if !strings.Contains(app.Find("id:workspace-subtitle").Text, "同类输入工具") {
+		t.Fatalf("expected generic conflict avoidance subtitle, got %q", app.Find("id:workspace-subtitle").Text)
 	}
 
-	// Trigger dry-run simulator buttons through real .dylib plugin.
-	app.Press("id:sim-up-tap")
-	if got := app.Find("id:sim-output").Text; !strings.Contains(got, "return[tap") {
-		t.Fatalf("sim-up-tap output = %q, want return[tap", got)
+	// Dark / Light appearance toggle must update reactive state immediately.
+	if !ctrl.IsDark.Get() {
+		t.Fatal("expected initial dark mode")
+	}
+	app.Press("id:btn-toggle-appearance")
+	if ctrl.IsDark.Get() {
+		t.Fatal("expected light mode after toggle")
+	}
+	app.Press("id:btn-toggle-appearance")
+	if !ctrl.IsDark.Get() {
+		t.Fatal("expected dark mode after second toggle")
 	}
 
-	app.Press("id:sim-middle")
-	if got := app.Find("id:sim-output").Text; !strings.Contains(got, "100% 物理直通") {
-		t.Fatalf("sim-middle output = %q, want middle passthrough confirmation", got)
+	// Trigger dry-run simulation through real .dylib plugin.
+	app.PostTest(func() { ctrl.RunSimulation("up_tap") })
+	app.Settle()
+	if got := app.Find("id:sim-output").Text; !strings.Contains(got, "上侧键轻点 → 回车") {
+		t.Fatalf("sim-output for up_tap = %q, want 上侧键轻点 → 回车", got)
 	}
 
-	// Modify slot binding in draft, save via UI button, and verify config.json persisted.
+	app.PostTest(func() { ctrl.RunSimulation("middle_click") })
+	app.Settle()
+	if got := app.Find("id:sim-output").Text; !strings.Contains(got, "保留系统默认操作") {
+		t.Fatalf("sim-output for middle_click = %q, want middle passthrough", got)
+	}
+
+	// Click Up side-button row -> expands inline spatial drawer, selects Fast preset (150ms), saves.
+	app.Press("id:gesture-row-up")
+	if ctrl.ExpandedGroup.Get() != uiapp.GroupUp {
+		t.Fatalf("expected GroupUp expanded, got %q", ctrl.ExpandedGroup.Get())
+	}
+	if got := app.Find("id:stage-guide-text").Text; got != "正在编辑上侧键" {
+		t.Fatalf("stage guide text while editing = %q, want 正在编辑上侧键", got)
+	}
+	app.Press("id:preset-fast")
 	app.PostTest(func() {
-		ctrl.SlotKeySignals["up_tap"].Set("cmd+enter")
+		ctrl.DraftTapKey.Set("cmd+c")
 	})
 	app.Settle()
-	app.Press("id:btn-save-config")
+	app.Press("id:btn-save-group")
 
+	if ctrl.ExpandedGroup.Get() != uiapp.GroupNone {
+		t.Fatalf("expected drawer to close after save, got %q", ctrl.ExpandedGroup.Get())
+	}
 	persisted, err := config.EnsureAndLoad(cfgPath)
 	if err != nil {
 		t.Fatalf("reload saved config: %v", err)
 	}
-	if persisted.SideChord().Slots.UpTap != "cmd+enter" {
-		t.Fatalf("persisted up_tap = %q, want cmd+enter", persisted.SideChord().Slots.UpTap)
+	if persisted.SideChord().Slots.UpTap != "cmd+c" || persisted.SideChord().UpHoldMs != 150 {
+		t.Fatalf("persisted config mismatch: %+v", persisted.SideChord())
 	}
 
-	// Simulate external edit to config.json and verify watcher hot-reloads UI.
+	// External edit to config.json hot-reloads UI cleanly.
 	sc := persisted.SideChord()
 	sc.Slots.ChordTap = "f2"
 	persisted.SetSideChord(sc)
 	if err := config.SaveAtomic(cfgPath, persisted); err != nil {
 		t.Fatalf("SaveAtomic external edit: %v", err)
 	}
-
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		app.Settle()
-		if app.Find("id:slot-preview-chord_tap").Text == "f2" {
+		if app.Find("id:row-tap-chord-cap").Text == "F2" {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if got := app.Find("id:slot-preview-chord_tap").Text; got != "f2" {
-		t.Fatalf("UI did not hot-reload external config change: chord_tap preview = %q, want f2", got)
+	if got := app.Find("id:row-tap-chord-cap").Text; got != "F2" {
+		t.Fatalf("UI did not hot-reload external config change: chord tap cap = %q, want F2", got)
 	}
 }

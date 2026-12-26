@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +21,7 @@ import (
 )
 
 // Controller holds all reactive state, the plugin manager, config watcher,
-// and desktop integrations (tray, permissions, frontmost app).
+// 3D stage interaction signals, and desktop integrations.
 type Controller struct {
 	opts      LaunchOptions
 	scope     *core.Scope
@@ -35,9 +34,22 @@ type Controller struct {
 	mu            sync.Mutex
 	appCfg        config.AppConfig
 	frontmostSnap plugin.FrontmostSnapshot
+	trialTimer    *time.Timer
 
-	// Reactive UI signals
-	SelectedPluginID *core.Signal[string]
+	// Appearance state synced across main window, 3D stage, and tray panel.
+	Appearance *core.Signal[core.Appearance]
+	IsDark     *core.Signal[bool]
+
+	// Spatial UI & 3D interaction signals
+	ExpandedGroup *core.Signal[GroupID]
+	HoverMask     *core.Signal[int]
+	TrialMask     *core.Signal[int]
+	ShowToolbox   *core.Signal[bool]
+	ShowSettings  *core.Signal[bool]
+	SimScenario   *core.Signal[string]
+	SimResultText *core.Signal[string]
+
+	// Core domain signals
 	Plugins          *core.Signal[[]plugin.Snapshot]
 	SideConfig       *core.Signal[config.SideChordConfig]
 	SideStatus       *core.Signal[SideChordStatus]
@@ -45,17 +57,16 @@ type Controller struct {
 	Accessibility    *core.Signal[core.PermissionStatus]
 	Frontmost        *core.Signal[plugin.FrontmostSnapshot]
 	BannerNotice     *core.Signal[string]
-	SimOutput        *core.Signal[string]
 	ActivityLog      *core.Signal[[]string]
 	ConfigReloadNote *core.Signal[string]
 
-	// Editable draft state for the 6-slot visual editor
-	SlotKindSignals map[string]*core.Signal[config.SlotKind]
-	SlotKeySignals  map[string]*core.Signal[string]
-	UpHoldMsText    *core.Signal[string]
-	DownHoldMsText  *core.Signal[string]
-	RepeatMsText    *core.Signal[string]
-	ChordHoldMsText *core.Signal[string]
+	// Editable draft state for the currently expanded group drawer (L2)
+	DraftTapKind  *core.Signal[config.SlotKind]
+	DraftTapKey   *core.Signal[string]
+	DraftHoldKind *core.Signal[config.SlotKind]
+	DraftHoldKey  *core.Signal[string]
+	DraftHoldMs   *core.Signal[float64]
+	DraftRepeatMs *core.Signal[float64]
 }
 
 // NewController initializes the reactive plugin host inside an NSGo scope.
@@ -74,11 +85,34 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	}
 	sc := cfg.SideChord()
 
+	initAppearance := opts.InitialAppearance
+	initDark := true
+	switch initAppearance {
+	case core.AppearanceLight:
+		initDark = false
+	case core.AppearanceDark:
+		initDark = true
+	default:
+		initDark = cx.Dark()
+	}
+	cx.SetTheme(TuckTheme())
+	if initAppearance != core.AppearanceSystem {
+		cx.SetAppearance(initAppearance)
+	}
+
 	c := &Controller{
 		opts:             opts,
 		scope:            cx,
 		appCfg:           cfg,
-		SelectedPluginID: core.NewSignal(cx, brand.SideChordPluginID),
+		Appearance:       core.NewSignal(cx, initAppearance),
+		IsDark:           core.NewSignal(cx, initDark),
+		ExpandedGroup:    core.NewSignal(cx, GroupNone),
+		HoverMask:        core.NewSignal(cx, 0),
+		TrialMask:        core.NewSignal(cx, 0),
+		ShowToolbox:      core.NewSignal(cx, false),
+		ShowSettings:     core.NewSignal(cx, false),
+		SimScenario:      core.NewSignal(cx, ""),
+		SimResultText:    core.NewSignal(cx, "只显示结果，不会发送按键。"),
 		Plugins:          core.NewSignalFunc(cx, []plugin.Snapshot(nil), slices.Equal),
 		SideConfig:       core.NewSignal(cx, sc),
 		SideStatus:       core.NewSignal(cx, SideChordStatus{MiddleButtonPassthrough: true, UpButton: sc.UpButton, DownButton: sc.DownButton}),
@@ -86,24 +120,33 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		Accessibility:    core.NewSignal(cx, core.PermissionUnknown),
 		Frontmost:        core.NewSignal(cx, plugin.FrontmostSnapshot{}),
 		BannerNotice:     core.NewSignal(cx, ""),
-		SimOutput:        core.NewSignal(cx, "点击上方手势按钮，在安全隔离模式下直接调用 .dylib 真实 C 状态机（零系统按键副作用）"),
 		ActivityLog:      core.NewSignalFunc(cx, []string(nil), slices.Equal),
-		ConfigReloadNote: core.NewSignal(cx, fmt.Sprintf("配置已加载：%s", opts.ConfigPath)),
-		SlotKindSignals:  make(map[string]*core.Signal[config.SlotKind], 6),
-		SlotKeySignals:   make(map[string]*core.Signal[string], 6),
-		UpHoldMsText:     core.NewSignal(cx, strconv.Itoa(sc.UpHoldMs)),
-		DownHoldMsText:   core.NewSignal(cx, strconv.Itoa(sc.DownHoldMs)),
-		RepeatMsText:     core.NewSignal(cx, strconv.Itoa(sc.RepeatIntervalMs)),
-		ChordHoldMsText:  core.NewSignal(cx, strconv.Itoa(sc.ChordHoldMs)),
+		ConfigReloadNote: core.NewSignal(cx, fmt.Sprintf("配置文件：%s", opts.ConfigPath)),
+		DraftTapKind:     core.NewSignal(cx, config.SlotKindKey),
+		DraftTapKey:      core.NewSignal(cx, "return"),
+		DraftHoldKind:    core.NewSignal(cx, config.SlotKindHold),
+		DraftHoldKey:     core.NewSignal(cx, "fn"),
+		DraftHoldMs:      core.NewSignal(cx, float64(sc.UpHoldMs)),
+		DraftRepeatMs:    core.NewSignal(cx, float64(sc.RepeatIntervalMs)),
 	}
 
-	c.initSlotDraftSignals(cx, sc.Slots)
+	// Keep IsDark in sync when following system appearance.
+	cx.Effect(func() {
+		a := c.Appearance.Get()
+		if a == core.AppearanceDark {
+			c.IsDark.Set(true)
+		} else if a == core.AppearanceLight {
+			c.IsDark.Set(false)
+		} else {
+			c.IsDark.Set(cx.Dark())
+		}
+	})
 
 	c.backend = plugin.NewNativeExtBackend(cx)
 	tsxStub := plugin.NewTSXBackendStub()
 	c.manager = plugin.NewManager(opts.PluginDirs, plugin.HostCallbacks{
 		OnMetaRegistered: func(pluginID string, meta plugin.PluginMeta) {
-			c.appendLog(fmt.Sprintf("插件已注册: %s (%s v%s)", meta.Name, meta.Track, meta.Version))
+			c.appendLog(fmt.Sprintf("已载入插件：%s (%s v%s)", meta.Name, meta.Track, meta.Version))
 			c.refreshPlugins()
 		},
 		OnEvent: func(ev plugin.PluginEvent) {
@@ -128,7 +171,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	})
 
 	if err := c.manager.DiscoverAndLoad(context.Background(), cfg); err != nil {
-		c.BannerNotice.Set("插件加载警告: " + err.Error())
+		c.BannerNotice.Set("插件加载提示：" + err.Error())
 	}
 	c.refreshPlugins()
 	c.RefreshSideChordStatus()
@@ -136,7 +179,10 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.RefreshPermissions()
 	c.RefreshFrontmostApp()
 
-	// Start config.json hot-reload watcher.
+	if opts.InitialExpand != GroupNone {
+		c.ExpandGroup(opts.InitialExpand)
+	}
+
 	c.watcher = config.NewWatcher(opts.ConfigPath, 400*time.Millisecond,
 		func(newCfg config.AppConfig) {
 			cx.Post(func() {
@@ -145,16 +191,15 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		},
 		func(watchErr error) {
 			cx.Post(func() {
-				c.ConfigReloadNote.Set("配置热重载解析失败: " + watchErr.Error())
+				c.ConfigReloadNote.Set("配置解析失败：" + watchErr.Error())
 			})
 		},
 	)
 	c.watcher.Start()
 
-	// Periodically refresh frontmost app & accessibility permission gently.
 	stopPoll := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(1500 * time.Millisecond)
+		ticker := time.NewTicker(2000 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -171,6 +216,12 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 
 	cx.Cleanup(func() {
 		close(stopPoll)
+		c.mu.Lock()
+		if c.trialTimer != nil {
+			c.trialTimer.Stop()
+			c.trialTimer = nil
+		}
+		c.mu.Unlock()
 		if c.stopGuide != nil {
 			c.stopGuide()
 			c.stopGuide = nil
@@ -184,7 +235,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	return c
 }
 
-// StartApp returns the nsgo.Run app bootstrap function (StartHidden tray host).
+// StartApp returns the nsgo.Run app bootstrap function.
 func StartApp(opts LaunchOptions) func(*core.Scope) {
 	return func(app *core.Scope) {
 		desktop.SetShutdownMode(app, desktop.ShutdownOnExplicit)
@@ -220,7 +271,7 @@ func (c *Controller) setupTray(app *core.Scope) {
 	c.tray = desktop.NewTray(app, desktop.TrayOptions{
 		Icon:     assets.TrayTemplatePNG,
 		Template: true,
-		Tooltip:  brand.AppName + " · 插件制 macOS 极简工具箱",
+		Tooltip:  brand.AppName,
 		Panel:    panel,
 		Menu: func() []desktop.MenuItem {
 			return c.buildTrayMenu(app)
@@ -235,28 +286,23 @@ func (c *Controller) setupTray(app *core.Scope) {
 func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 	sc := c.SideConfig.Get()
 	st := c.SideStatus.Get()
-	modeLabel := "运行模式：安全隔离（Dry-Run，不抢占鼠标）"
+	modeLabel := "当前模式：仅预览"
 	if st.LiveTapActive {
-		modeLabel = "运行模式：实时侧键拦截生效中"
+		modeLabel = "当前模式：已接管侧键"
 	} else if sc.LiveCapture {
-		modeLabel = "运行模式：等待辅助功能权限后生效"
+		modeLabel = "当前模式：等待辅助功能权限"
 	}
-	conflictLabel := ""
-	if c.opts.ConflictStatus.Detected {
-		conflictLabel = "检测到已有同类输入守护运行（已自动安全隔离）"
-	}
-
 	items := []desktop.MenuItem{
 		{Label: fmt.Sprintf("%s %s", brand.AppName, brand.Version), Disabled: true},
 		{Label: modeLabel, Disabled: true},
 	}
-	if conflictLabel != "" {
-		items = append(items, desktop.MenuItem{Label: conflictLabel, Disabled: true})
+	if c.opts.ConflictStatus.Detected {
+		items = append(items, desktop.MenuItem{Label: "检测到同类工具运行，已保持仅预览", Disabled: true})
 	}
 	items = append(items,
 		desktop.MenuItem{Separator: true},
 		desktop.MenuItem{
-			Label: "打开工具箱设置…",
+			Label: "打开设置…",
 			OnSelect: func() {
 				if w := app.MainWindow(); w != nil {
 					w.Show()
@@ -265,7 +311,7 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 			},
 		},
 		desktop.MenuItem{
-			Label:     "启用 1 号插件：双侧键 3×2 引擎",
+			Label:     "启用鼠标侧键",
 			Checkable: true,
 			Checked:   sc.Enabled,
 			OnSelect: func() {
@@ -273,7 +319,7 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 			},
 		},
 		desktop.MenuItem{
-			Label:     "实时侧键拦截 (CGEventTap)",
+			Label:     "接管侧键",
 			Checkable: true,
 			Checked:   sc.LiveCapture,
 			Disabled:  !sc.Enabled,
@@ -283,15 +329,15 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 		},
 		desktop.MenuItem{Separator: true},
 		desktop.MenuItem{
-			Label: "引导开启辅助功能权限…",
+			Label: "切换深色 / 浅色外观",
 			OnSelect: func() {
-				c.StartAccessibilityGuide()
+				c.ToggleAppearance()
 			},
 		},
 		desktop.MenuItem{
-			Label: "立即重载 config.json",
+			Label: "打开辅助功能设置…",
 			OnSelect: func() {
-				c.ReloadConfigFromDisk()
+				c.StartAccessibilityGuide()
 			},
 		},
 		desktop.MenuItem{Separator: true},
@@ -300,56 +346,154 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 	return items
 }
 
-func (c *Controller) initSlotDraftSignals(cx *core.Scope, slots config.ChordSlots) {
-	pairs := []struct {
-		key  string
-		expr string
-	}{
-		{"up_tap", slots.UpTap},
-		{"up_hold", slots.UpHold},
-		{"down_tap", slots.DownTap},
-		{"down_hold", slots.DownHold},
-		{"chord_tap", slots.ChordTap},
-		{"chord_hold", slots.ChordHold},
+// Active3DMask combines the currently expanded editing group and any brief trial pulse.
+func (c *Controller) Active3DMask() int {
+	if tm := c.TrialMask.Get(); tm != 0 {
+		return tm
 	}
-	for _, p := range pairs {
-		sp := config.ParseSlotSpec(p.expr)
-		c.SlotKindSignals[p.key] = core.NewSignal(cx, sp.Kind)
-		c.SlotKeySignals[p.key] = core.NewSignal(cx, sp.Key)
+	return GroupMask(c.ExpandedGroup.Get())
+}
+
+// PrimaryDevice returns the first detected mouse device (ERGO M575 preferred), if any.
+func (c *Controller) PrimaryDevice() (HIDDevice, bool) {
+	devs := c.Devices.Get()
+	if len(devs) == 0 {
+		return HIDDevice{}, false
+	}
+	return devs[0], true
+}
+
+// SetAppearance updates the root NSGo appearance across all windows & panels.
+func (c *Controller) SetAppearance(a core.Appearance) {
+	c.Appearance.Set(a)
+	c.scope.SetAppearance(a)
+	switch a {
+	case core.AppearanceDark:
+		c.IsDark.Set(true)
+	case core.AppearanceLight:
+		c.IsDark.Set(false)
+	default:
+		c.IsDark.Set(c.scope.Dark())
 	}
 }
 
-func (c *Controller) syncDraftFromConfig(sc config.SideChordConfig) {
-	pairs := []struct {
-		key  string
-		expr string
-	}{
-		{"up_tap", sc.Slots.UpTap},
-		{"up_hold", sc.Slots.UpHold},
-		{"down_tap", sc.Slots.DownTap},
-		{"down_hold", sc.Slots.DownHold},
-		{"chord_tap", sc.Slots.ChordTap},
-		{"chord_hold", sc.Slots.ChordHold},
+// ToggleAppearance flips between Light and Dark appearances immediately.
+func (c *Controller) ToggleAppearance() {
+	if c.IsDark.Get() {
+		c.SetAppearance(core.AppearanceLight)
+	} else {
+		c.SetAppearance(core.AppearanceDark)
 	}
-	for _, p := range pairs {
-		sp := config.ParseSlotSpec(p.expr)
-		if sig, ok := c.SlotKindSignals[p.key]; ok {
-			sig.Set(sp.Kind)
-		}
-		if sig, ok := c.SlotKeySignals[p.key]; ok {
-			sig.Set(sp.Key)
-		}
-	}
-	c.UpHoldMsText.Set(strconv.Itoa(sc.UpHoldMs))
-	c.DownHoldMsText.Set(strconv.Itoa(sc.DownHoldMs))
-	c.RepeatMsText.Set(strconv.Itoa(sc.RepeatIntervalMs))
-	c.ChordHoldMsText.Set(strconv.Itoa(sc.ChordHoldMs))
 }
 
-func (c *Controller) slotExprFromDraft(slotKey string) string {
-	kind := c.SlotKindSignals[slotKey].Get()
-	key := c.SlotKeySignals[slotKey].Get()
-	return config.FormatSlotSpec(config.SlotSpec{Kind: kind, Key: key})
+// ToggleExpandGroup toggles a gesture group's inline spatial editor drawer.
+func (c *Controller) ToggleExpandGroup(g GroupID) {
+	if c.ExpandedGroup.Get() == g {
+		c.ExpandedGroup.Set(GroupNone)
+		return
+	}
+	c.ExpandGroup(g)
+}
+
+// ExpandGroup opens group g's inline editor and loads its current settings into draft signals.
+func (c *Controller) ExpandGroup(g GroupID) {
+	if g == GroupNone {
+		c.ExpandedGroup.Set(GroupNone)
+		return
+	}
+	c.ShowSettings.Set(false)
+	c.ShowToolbox.Set(false)
+	sc := c.SideConfig.Get()
+	var tapExpr, holdExpr string
+	var holdMs int
+	switch g {
+	case GroupUp:
+		tapExpr, holdExpr, holdMs = sc.Slots.UpTap, sc.Slots.UpHold, sc.UpHoldMs
+	case GroupDown:
+		tapExpr, holdExpr, holdMs = sc.Slots.DownTap, sc.Slots.DownHold, sc.DownHoldMs
+	case GroupChord:
+		tapExpr, holdExpr, holdMs = sc.Slots.ChordTap, sc.Slots.ChordHold, sc.ChordHoldMs
+	}
+	tapSp := config.ParseSlotSpec(tapExpr)
+	holdSp := config.ParseSlotSpec(holdExpr)
+	c.DraftTapKind.Set(tapSp.Kind)
+	c.DraftTapKey.Set(tapSp.Key)
+	c.DraftHoldKind.Set(holdSp.Kind)
+	c.DraftHoldKey.Set(holdSp.Key)
+	c.DraftHoldMs.Set(float64(holdMs))
+	c.DraftRepeatMs.Set(float64(sc.RepeatIntervalMs))
+	c.ExpandedGroup.Set(g)
+}
+
+// CancelEdit discards unsaved draft edits and collapses the drawer.
+func (c *Controller) CancelEdit() {
+	c.ExpandedGroup.Set(GroupNone)
+}
+
+// ResetCurrentGroupDraft restores the default preset for the expanded group in draft only.
+func (c *Controller) ResetCurrentGroupDraft() {
+	g := c.ExpandedGroup.Get()
+	if g == GroupNone {
+		return
+	}
+	def := config.DefaultSideChordConfig()
+	var tapExpr, holdExpr string
+	var holdMs int
+	switch g {
+	case GroupUp:
+		tapExpr, holdExpr, holdMs = def.Slots.UpTap, def.Slots.UpHold, def.UpHoldMs
+	case GroupDown:
+		tapExpr, holdExpr, holdMs = def.Slots.DownTap, def.Slots.DownHold, def.DownHoldMs
+	case GroupChord:
+		tapExpr, holdExpr, holdMs = def.Slots.ChordTap, def.Slots.ChordHold, def.ChordHoldMs
+	}
+	tapSp := config.ParseSlotSpec(tapExpr)
+	holdSp := config.ParseSlotSpec(holdExpr)
+	c.DraftTapKind.Set(tapSp.Kind)
+	c.DraftTapKey.Set(tapSp.Key)
+	c.DraftHoldKind.Set(holdSp.Kind)
+	c.DraftHoldKey.Set(holdSp.Key)
+	c.DraftHoldMs.Set(float64(holdMs))
+	c.DraftRepeatMs.Set(float64(def.RepeatIntervalMs))
+}
+
+// SaveCurrentGroupDraft merges the active group's draft into config.json, hot-applies it, and closes the drawer.
+func (c *Controller) SaveCurrentGroupDraft() {
+	g := c.ExpandedGroup.Get()
+	if g == GroupNone {
+		return
+	}
+	tapExpr := config.FormatSlotSpec(config.SlotSpec{Kind: c.DraftTapKind.Get(), Key: c.DraftTapKey.Get()})
+	holdExpr := config.FormatSlotSpec(config.SlotSpec{Kind: c.DraftHoldKind.Get(), Key: c.DraftHoldKey.Get()})
+	holdMs := int(c.DraftHoldMs.Get() + 0.5)
+	repeatMs := int(c.DraftRepeatMs.Get() + 0.5)
+
+	c.mu.Lock()
+	sc := c.appCfg.SideChord()
+	switch g {
+	case GroupUp:
+		sc.Slots.UpTap = tapExpr
+		sc.Slots.UpHold = holdExpr
+		sc.UpHoldMs = holdMs
+	case GroupDown:
+		sc.Slots.DownTap = tapExpr
+		sc.Slots.DownHold = holdExpr
+		sc.DownHoldMs = holdMs
+	case GroupChord:
+		sc.Slots.ChordTap = tapExpr
+		sc.Slots.ChordHold = holdExpr
+		sc.ChordHoldMs = holdMs
+	}
+	if c.DraftHoldKind.Get() == config.SlotKindRepeat {
+		sc.RepeatIntervalMs = repeatMs
+	}
+	sc.Normalize()
+	c.appCfg.SetSideChord(sc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+
+	c.commitConfig(cfgCopy, fmt.Sprintf("已保存%s设置", GroupTitle(g)))
+	c.ExpandedGroup.Set(GroupNone)
 }
 
 // Manager returns the underlying plugin manager (used in tests and diagnostics).
@@ -387,11 +531,11 @@ func (c *Controller) StartAccessibilityGuide() {
 		c.stopGuide()
 		c.stopGuide = nil
 	}
-	c.appendLog("已打开 macOS 辅助功能权限引导 (desktop.GuidePermission)")
+	c.appendLog("已打开辅助功能权限引导")
 	c.stopGuide = desktop.GuidePermission(c.scope, core.PermissionAccessibility, desktop.GuideOptions{}, func(st core.PermissionStatus) {
 		c.Accessibility.Set(st)
 		c.RefreshSideChordStatus()
-		c.appendLog(fmt.Sprintf("辅助功能权限引导回调: %v", st))
+		c.appendLog(fmt.Sprintf("辅助功能权限状态更新：%v", st))
 	})
 }
 
@@ -426,34 +570,37 @@ func (c *Controller) RefreshSideChordStatus() {
 func (c *Controller) ProbeDevices() {
 	out, err := c.manager.Invoke(brand.SideChordPluginID, "probe_devices", nil)
 	if err != nil {
-		c.appendLog("HID 只读探测失败: " + err.Error())
+		c.appendLog("外设只读探测失败：" + err.Error())
 		return
 	}
 	var list []HIDDevice
 	if err := json.Unmarshal(out, &list); err != nil {
-		c.appendLog("HID 探测结果解析失败: " + err.Error())
+		c.appendLog("外设信息解析失败：" + err.Error())
 		return
 	}
 	c.Devices.Set(list)
 }
 
-// ToggleSideChordEnabled enables or disables plugin #1 and persists config.json.
+// ToggleSideChordEnabled enables or disables plugin #1. Re-enabling always starts safely in preview mode.
 func (c *Controller) ToggleSideChordEnabled(enabled bool) {
 	c.mu.Lock()
 	sc := c.appCfg.SideChord()
 	sc.Enabled = enabled
-	if !enabled {
-		sc.LiveCapture = false
-	}
+	// Per DESIGN_SPEC_V2: disabling releases takeover, re-enabling returns to preview.
+	sc.LiveCapture = false
 	c.appCfg.SetSideChord(sc)
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
 
-	c.commitConfig(cfgCopy, fmt.Sprintf("1 号插件已%s", boolText(enabled, "启用", "停用")))
+	c.commitConfig(cfgCopy, fmt.Sprintf("鼠标侧键已%s", boolText(enabled, "启用（仅预览）", "停用")))
 }
 
-// ToggleLiveCapture explicitly toggles real CGEventTap interception.
+// ToggleLiveCapture explicitly switches between preview mode and live side-button takeover.
 func (c *Controller) ToggleLiveCapture(enable bool) {
+	if enable && c.opts.ConflictStatus.Detected {
+		c.BannerNotice.Set("检测到已有同类输入工具运行，为避免冲突已保持仅预览模式。")
+		return
+	}
 	c.mu.Lock()
 	sc := c.appCfg.SideChord()
 	sc.LiveCapture = enable
@@ -464,54 +611,15 @@ func (c *Controller) ToggleLiveCapture(enable bool) {
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
 
-	msg := "已切换至安全隔离模式（释放 CGEventTap）"
+	msg := "已切换至仅预览模式"
 	if enable {
-		msg = "已请求开启实时侧键拦截 (CGEventTap)"
+		msg = "已请求接管鼠标侧键"
 	}
 	c.commitConfig(cfgCopy, msg)
 }
 
-// SaveDraftConfig parses the 6-slot visual editor values, persists config.json,
-// and hot-applies them to the loaded .dylib plugin.
-func (c *Controller) SaveDraftConfig() {
-	c.mu.Lock()
-	sc := c.appCfg.SideChord()
-	c.mu.Unlock()
-
-	sc.Slots = config.ChordSlots{
-		UpTap:     c.slotExprFromDraft("up_tap"),
-		UpHold:    c.slotExprFromDraft("up_hold"),
-		DownTap:   c.slotExprFromDraft("down_tap"),
-		DownHold:  c.slotExprFromDraft("down_hold"),
-		ChordTap:  c.slotExprFromDraft("chord_tap"),
-		ChordHold: c.slotExprFromDraft("chord_hold"),
-	}
-	if v, err := strconv.Atoi(strings.TrimSpace(c.UpHoldMsText.Get())); err == nil {
-		sc.UpHoldMs = v
-	}
-	if v, err := strconv.Atoi(strings.TrimSpace(c.DownHoldMsText.Get())); err == nil {
-		sc.DownHoldMs = v
-	}
-	if v, err := strconv.Atoi(strings.TrimSpace(c.RepeatMsText.Get())); err == nil {
-		sc.RepeatIntervalMs = v
-	}
-	if v, err := strconv.Atoi(strings.TrimSpace(c.ChordHoldMsText.Get())); err == nil {
-		sc.ChordHoldMs = v
-	}
-	sc.Normalize()
-
-	c.mu.Lock()
-	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
-	c.mu.Unlock()
-
-	c.syncDraftFromConfig(sc)
-	c.commitConfig(cfgCopy, "6 槽映射与阈值已保存并热生效")
-}
-
-// ResetDefaultPreset restores the canonical ERGO M575 3x2 preset while keeping
-// the current safe/live capture switch intact.
-func (c *Controller) ResetDefaultPreset() {
+// ResetAllDefaults restores all 6 slots & thresholds to defaults while keeping current preview/live mode.
+func (c *Controller) ResetAllDefaults() {
 	c.mu.Lock()
 	cur := c.appCfg.SideChord()
 	def := config.DefaultSideChordConfig()
@@ -521,15 +629,14 @@ func (c *Controller) ResetDefaultPreset() {
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
 
-	c.syncDraftFromConfig(def)
-	c.commitConfig(cfgCopy, "已恢复默认 3×2 预设（Enter / Fn / Delete / 22ch/s / F1 / ESC）")
+	c.commitConfig(cfgCopy, "已恢复全部默认按键设置")
 }
 
 // ReloadConfigFromDisk forces an immediate reload of config.json.
 func (c *Controller) ReloadConfigFromDisk() {
 	cfg, err := config.EnsureAndLoad(c.opts.ConfigPath)
 	if err != nil {
-		c.ConfigReloadNote.Set("读取 config.json 失败: " + err.Error())
+		c.ConfigReloadNote.Set("读取配置文件失败：" + err.Error())
 		return
 	}
 	c.onExternalConfigReload(cfg)
@@ -537,25 +644,31 @@ func (c *Controller) ReloadConfigFromDisk() {
 
 func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	sc := cfg.SideChord()
+	if c.opts.ConflictStatus.Detected {
+		sc.LiveCapture = false
+		cfg.SetSideChord(sc)
+	}
 	c.mu.Lock()
 	c.appCfg = cfg
 	c.mu.Unlock()
 
 	c.SideConfig.Set(sc)
-	c.syncDraftFromConfig(sc)
+	if g := c.ExpandedGroup.Get(); g != GroupNone {
+		c.ExpandGroup(g)
+	}
 	if err := c.manager.ApplyAppConfig(cfg); err != nil {
-		c.BannerNotice.Set("热重载应用失败: " + err.Error())
+		c.BannerNotice.Set("热重载提示：" + err.Error())
 	} else {
 		c.BannerNotice.Set("")
 	}
 	c.RefreshSideChordStatus()
-	c.ConfigReloadNote.Set(fmt.Sprintf("已自动热重载 config.json（%s）", time.Now().Format("15:04:05")))
-	c.appendLog("检测到 config.json 外部变更，已自动热更新 .dylib 插件")
+	c.ConfigReloadNote.Set(fmt.Sprintf("已自动载入最新配置（%s）", time.Now().Format("15:04:05")))
+	c.appendLog("检测到配置文件变更，已自动热更新")
 }
 
 func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
 	if err := config.SaveAtomic(c.opts.ConfigPath, cfg); err != nil {
-		c.BannerNotice.Set("保存配置失败: " + err.Error())
+		c.BannerNotice.Set("保存配置失败：" + err.Error())
 		return
 	}
 	if c.watcher != nil {
@@ -564,7 +677,7 @@ func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
 	sc := cfg.SideChord()
 	c.SideConfig.Set(sc)
 	if err := c.manager.ApplyAppConfig(cfg); err != nil {
-		c.BannerNotice.Set("插件应用配置失败: " + err.Error())
+		c.BannerNotice.Set("配置应用提示：" + err.Error())
 	} else {
 		c.BannerNotice.Set("")
 	}
@@ -573,45 +686,53 @@ func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
 	c.appendLog(note)
 }
 
-// RunSimulation invokes the .dylib's isolated dry-run 3x2 FSM simulator.
+// RunSimulation invokes the .dylib's isolated dry-run 3x2 FSM simulator and pulses the 3D whale keycap.
 func (c *Controller) RunSimulation(scenario string) {
-	payload, _ := json.Marshal(map[string]any{
-		"scenario": scenario,
-	})
+	if strings.TrimSpace(scenario) == "" {
+		return
+	}
+	c.SimScenario.Set(scenario)
+	payload, _ := json.Marshal(map[string]any{"scenario": scenario})
 	out, err := c.manager.Invoke(brand.SideChordPluginID, "simulate_event", payload)
 	if err != nil {
-		c.SimOutput.Set("模拟调用失败: " + err.Error())
+		c.SimResultText.Set("试按失败：" + err.Error())
 		return
 	}
 	var resp SimResponse
 	if err := json.Unmarshal(out, &resp); err != nil {
-		c.SimOutput.Set("模拟结果解析失败: " + err.Error())
+		c.SimResultText.Set("试按结果解析失败：" + err.Error())
 		return
 	}
-	if scenario == "middle_click" {
-		if resp.MiddleButtonPassthrough && len(resp.Actions) == 0 {
-			msg := "滚轮中键 (buttonNumber == 2)：0 次拦截，100% 物理直通保护通过 ✓"
-			c.SimOutput.Set(msg)
-			c.appendLog("[Dry-Run] " + msg)
-			return
+	msg := DescribeSimResult(scenario, resp)
+	c.SimResultText.Set(msg)
+	c.appendLog("[试按] " + msg)
+
+	// Briefly pulse the matching 3D keycap(s) on the whale stage.
+	mask := 0
+	switch scenario {
+	case "up_tap", "up_hold":
+		mask = 1
+	case "down_tap", "down_hold":
+		mask = 2
+	case "chord_tap", "chord_hold":
+		mask = 3
+	}
+	if mask != 0 {
+		c.TrialMask.Set(mask)
+		c.mu.Lock()
+		if c.trialTimer != nil {
+			c.trialTimer.Stop()
 		}
+		c.trialTimer = time.AfterFunc(810*time.Millisecond, func() {
+			c.scope.Post(func() {
+				c.TrialMask.Set(0)
+			})
+		})
+		c.mu.Unlock()
 	}
-	if len(resp.Actions) == 0 {
-		msg := fmt.Sprintf("场景 %s：未产生合成按键（放行）", scenario)
-		c.SimOutput.Set(msg)
-		c.appendLog("[Dry-Run] " + msg)
-		return
-	}
-	parts := make([]string, 0, len(resp.Actions))
-	for _, a := range resp.Actions {
-		parts = append(parts, fmt.Sprintf("%s[%s @%dms]", a.Expr, a.Kind, a.AtMs))
-	}
-	msg := fmt.Sprintf("场景 %s -> %s（Dry-Run 零系统按键）", scenario, strings.Join(parts, " → "))
-	c.SimOutput.Set(msg)
-	c.appendLog("[Dry-Run] " + msg)
 }
 
-// RevealConfigInFinder opens config.json in Finder for convenient external editing.
+// RevealConfigInFinder opens config.json in Finder.
 func (c *Controller) RevealConfigInFinder() {
 	_ = exec.Command("open", "-R", c.opts.ConfigPath).Start()
 }

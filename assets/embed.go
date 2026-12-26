@@ -11,3 +11,8 @@ var AppIconPNG []byte
 //
 //go:embed icons/TuckTemplate@2x.png
 var TrayTemplatePNG []byte
+
+// WhaleGLB is the original multi-part 3D Tuck whale & dual side-keycap glTF 2.0 binary.
+//
+//go:embed models/Tuck-Whale.glb
+var WhaleGLB []byte

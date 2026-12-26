@@ -6,7 +6,7 @@ A minimal, plugin-driven macOS menu bar utility box built with [NSGo](https://gi
 
 - **Menu bar host**: launches hidden in the macOS menu bar (`StartHidden` + `HideDock`), manages plugin lifecycles, guides macOS Accessibility permission (`desktop.GuidePermission`), tracks the active app (`desktop.FrontmostApp`), and hot-reloads `~/.config/tuck/config.json`.
 - **Dual-track plugin runtime**: ships the active **`nativeext`** track (`.dylib` loaded via `purego.Dlopen` + versioned C ABI v1 + SHA-256 verification) and reserves the **`nsgo-tsx`** track for Phase 2 signed sandboxed TSX plugins.
-- **Plugin #1 — Side-Button 3×2 Chord Engine**: maps two mouse side buttons (`▲` / `▼`) into 6 customizable slots with hot-reloaded JSON config, a visual 6-slot editor, a dry-run simulator, and strictly read-only IOKit HID device detection.
+- **Plugin #1 — Side-Button 3×2 Chord Engine**: maps two mouse side buttons (`▲` / `▼`) into 6 customizable slots with a native Metal 3D Tide Whale interactive stage, Dark/Light appearance toggle, inline spatial gesture editor, dry-run preview bar, hot-reloaded JSON config, and strictly read-only IOKit HID device detection.
 
 ## Quick Start
 
@@ -25,7 +25,7 @@ To build a standalone macOS `.app` bundle (with Plugin #1 embedded in `Contents/
 open "dist/Tuck-0.1.0-macos_arm64/Tuck.app"
 ```
 
-Pass `--enable-live-hook` or toggle **实时侧键拦截（CGEventTap）** inside the settings panel or menu bar popover when ready for live mouse interception.
+Pass `--enable-live-hook` or switch to **接管侧键** inside the settings panel or menu bar popover when ready for live mouse interception.
 
 ## Requirements
 
@@ -50,6 +50,7 @@ Every slot can be edited visually in Tuck or directly in `~/.config/tuck/config.
 ## Safety & Caveats
 
 - **Middle wheel click (`buttonNumber == 2`)**: hard-wired 100% physical passthrough on the first line of the `CGEventTap` callback (protects Unity / Blender viewport controls).
+- **Bare `ESC` broadcast guard**: never broadcasts an unmodified bare `ESC` via `CGEventPost` in live interception mode.
 - **Read-only HID probe**: enumerates `IOHIDDevice` metadata only; never opens HID devices for write and never changes mouse hardware DPI.
 - **Zero interference with existing daemons**: holds its own lock file (`/tmp/tuck.lock`), defaults `live_capture` to `false`, and supports optional read-only conflict avoidance via `TUCK_CONFLICT_LOCKS`.
 
