@@ -621,7 +621,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 	// Renders the real 2x Retina captured PNG pixels (or SF Symbol / running app icon)
 	// in exact macOS menu bar order, with hover highlight & click-to-move across zones.
 	liveIconNode := func(item menubar.LiveMenuItem, inHidden bool) core.Node {
-		itemW := max(26, item.Width)
+		itemW := max(28, item.Width)
 		tipText := item.Owner
 		if item.Badge != "" && item.Badge != item.Owner {
 			tipText = fmt.Sprintf("%s (%s)", item.Owner, item.Badge)
@@ -659,7 +659,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 			},
 			Style: core.Style{
 				Width:          core.Pt(core.Points(itemW)),
-				Height:         core.Pt(34),
+				Height:         core.Pt(38),
 				CornerRadius:   7,
 				AlignItems:     core.AlignCenter,
 				JustifyContent: core.JustifyCenter,
@@ -677,7 +677,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 							ResizeMode: core.Contain,
 							Style: core.Style{
 								Width:  core.Pt(core.Points(itemW)),
-								Height: core.Pt(32),
+								Height: core.Pt(36),
 							},
 						}
 					},
@@ -694,6 +694,15 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 				},
 			},
 		}
+	}
+
+	hiddenHasOverflow := func() bool {
+		items := ctrl.MenuBarStatus.Get().HiddenLiveItems()
+		totalW := 26 + 12 // leading separator + inner padding
+		for _, it := range items {
+			totalW += max(28, it.Width) + 4
+		}
+		return totalW > 528
 	}
 
 	// Translucent macOS menu-bar blue capsule palette matching the Ice reference layout in both Dark & Light.
@@ -939,22 +948,22 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 					ui.ScrollView{
 						Horizontal: true,
 						EdgeColor:  barCapsuleBg,
-						Style:      core.Style{FlexGrow: 1, Height: core.Pt(44)},
+						Style:      core.Style{FlexGrow: 1, Height: core.Pt(46)},
 						ContentStyle: core.Style{
 							Direction:      core.Row,
 							MinWidth:       core.Pct(100),
-							Height:         core.Pt(44),
+							Height:         core.Pt(46),
 							AlignItems:     core.AlignCenter,
 							JustifyContent: core.JustifyEnd,
 							Padding:        core.Symmetric(0, 6),
-							Gap:            2,
+							Gap:            4,
 						},
 						Children: []core.Node{
 							// Leading Ice-style crisp white dot separator (•)
 							core.View{
 								Style: core.Style{
 									Width:          core.Pt(26),
-									Height:         core.Pt(34),
+									Height:         core.Pt(38),
 									AlignItems:     core.AlignCenter,
 									JustifyContent: core.JustifyCenter,
 									FlexShrink:     core.Shrink(0),
@@ -1019,16 +1028,25 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 			core.View{
 				TestID: "menubar-capsule-hidden",
 				StyleFunc: func() core.Style {
+					overflow := hiddenHasOverflow()
+					h := core.Pt(56)
+					pad := core.Symmetric(0, 10)
+					just := core.JustifyCenter
+					if overflow {
+						h = core.Pt(62)
+						pad = core.Edges{Left: 10, Right: 10, Top: 4, Bottom: 5}
+						just = core.JustifySpaceBetween
+					}
 					return core.Style{
 						Width:          core.Pct(100),
-						Height:         core.Pt(62),
+						Height:         h,
 						CornerRadius:   15,
 						Background:     barCapsuleBg(),
 						BorderWidth:    1.2,
 						BorderColor:    barCapsuleBorder(),
-						Padding:        core.Edges{Left: 10, Right: 10, Top: 4, Bottom: 5},
+						Padding:        pad,
 						Direction:      core.Column,
-						JustifyContent: core.JustifySpaceBetween,
+						JustifyContent: just,
 						Overflow:       core.Hidden,
 					}
 				},
@@ -1036,15 +1054,15 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 					ui.ScrollView{
 						Horizontal: true,
 						EdgeColor:  barCapsuleBg,
-						Style:      core.Style{Width: core.Pct(100), Height: core.Pt(42)},
+						Style:      core.Style{Width: core.Pct(100), Height: core.Pt(46)},
 						ContentStyle: core.Style{
 							Direction:      core.Row,
 							MinWidth:       core.Pct(100),
-							Height:         core.Pt(42),
+							Height:         core.Pt(46),
 							AlignItems:     core.AlignCenter,
 							JustifyContent: core.JustifyEnd,
 							Padding:        core.Symmetric(0, 6),
-							Gap:            2,
+							Gap:            4,
 						},
 						Children: []core.Node{
 							// Leading separator chevron (< / ••• / ⋖) matching Ice Hidden bar
@@ -1052,7 +1070,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 								TestID: "menubar-hidden-sep",
 								Style: core.Style{
 									Width:          core.Pt(26),
-									Height:         core.Pt(34),
+									Height:         core.Pt(38),
 									AlignItems:     core.AlignCenter,
 									JustifyContent: core.JustifyCenter,
 									FlexShrink:     core.Shrink(0),
@@ -1062,7 +1080,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 									core.Show{
 										When: func() bool { return ctrl.MenuBarConfig.Get().SeparatorStyle == "chevron" },
 										Then: func(*core.Scope) core.Node {
-											return lucideIcon(lucide.ChevronLeft(), 13, func() core.Color { return core.RGB(0xFFFFFF).Faded(0.92) })
+											return lucideIcon(lucide.ChevronLeft(), 14, func() core.Color { return core.RGB(0xFFFFFF).Faded(0.94) })
 										},
 										Else: func(*core.Scope) core.Node {
 											return core.Text{
@@ -1072,7 +1090,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 													}
 													return "⋖"
 												},
-												Style: core.Style{FontSize: 12, FontWeight: core.FontWeightBold, Color: core.RGB(0xFFFFFF).Faded(0.92)},
+												Style: core.Style{FontSize: 12, FontWeight: core.FontWeightBold, Color: core.RGB(0xFFFFFF).Faded(0.94)},
 											}
 										},
 									},
@@ -1087,26 +1105,31 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 							),
 						},
 					},
-					// Subtle bottom horizontal scrollbar track & right-aligned thumb matching Ice reference
-					core.View{
-						Style: core.Style{
-							Width:          core.Pct(100),
-							Height:         core.Pt(6),
-							CornerRadius:   3,
-							Background:     core.RGB(0xFFFFFF).Faded(0.10),
-							Direction:      core.Row,
-							JustifyContent: core.JustifyEnd,
-							AlignItems:     core.AlignCenter,
-						},
-						Children: []core.Node{
-							core.View{
+					// Only show the slim horizontal scrollbar when hidden icons exceed capsule width
+					core.Show{
+						When: hiddenHasOverflow,
+						Then: func(*core.Scope) core.Node {
+							return core.View{
 								Style: core.Style{
-									Width:        core.Pt(82),
-									Height:       core.Pt(6),
-									CornerRadius: 3,
-									Background:   core.RGB(0xFFFFFF).Faded(0.62),
+									Width:          core.Pct(100),
+									Height:         core.Pt(5),
+									CornerRadius:   3,
+									Background:     core.RGB(0xFFFFFF).Faded(0.10),
+									Direction:      core.Row,
+									JustifyContent: core.JustifyEnd,
+									AlignItems:     core.AlignCenter,
 								},
-							},
+								Children: []core.Node{
+									core.View{
+										Style: core.Style{
+											Width:        core.Pt(82),
+											Height:       core.Pt(5),
+											CornerRadius: 3,
+											Background:   core.RGB(0xFFFFFF).Faded(0.62),
+										},
+									},
+								},
+							}
 						},
 					},
 				},
@@ -1396,6 +1419,53 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 				Content: "轻量极速：框选、画标注、一键复制保存，或直接钉在桌面对照参考。",
 				StyleFunc: func() core.Style { return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 			},
+			core.Show{
+				When: func() bool { return !ctrl.CaptureStatus.Get().ScreenCaptureAccess },
+				Then: func(*core.Scope) core.Node {
+					return hstackDyn(
+						func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{
+								Padding:        core.Symmetric(9, 12),
+								CornerRadius:   10,
+								Background:     p.SoftFill(p.AccentAmber),
+								BorderWidth:    1,
+								BorderColor:    p.SoftBorder(p.AccentAmber),
+								AlignItems:     core.AlignCenter,
+								JustifyContent: core.JustifySpaceBetween,
+								Gap:            10,
+							}
+						},
+						core.Text{
+							Content: "尚未授予 macOS「屏幕录制」权限，开启后可瞬时冻结屏幕并精准框选。",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							},
+						},
+						core.View{
+							TestID: "btn-grant-screen-capture",
+							StyleFunc: func() core.Style {
+								p := paletteFor(ctrl.IsDark.Get())
+								return core.Style{
+									Height:         core.Pt(26),
+									Padding:        core.Symmetric(0, 10),
+									CornerRadius:   7,
+									Background:     p.AccentAmber,
+									AlignItems:     core.AlignCenter,
+									JustifyContent: core.JustifyCenter,
+								}
+							},
+							OnPress: func(core.PressEvent) { ctrl.RequestScreenCapturePermission() },
+							Children: []core.Node{
+								core.Text{
+									Content: "前往授权",
+									Style:   core.Style{FontSize: 11, FontWeight: core.FontWeightBold, Color: core.RGB(0x0B101B)},
+								},
+							},
+						},
+					)
+				},
+			},
 		),
 
 		// 3 Hotkey rows
@@ -1574,7 +1644,10 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 												core.Style{Gap: 2, MinWidth: core.Pt(0)},
 												core.Text{Content: item.Title, StyleFunc: func() core.Style { return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text} }},
 												core.Text{
-													Content: fmt.Sprintf("%d×%d · %d%% · %s", item.Width, item.Height, item.ScalePct, boolText(item.Visible, "置顶", "已隐藏")),
+													ContentFunc: func() string {
+														it := itemFn()
+														return fmt.Sprintf("%d×%d · %d%% · %s", it.Width, it.Height, it.ScalePct, boolText(it.Visible, "置顶", "已隐藏"))
+													},
 													StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 												},
 											),

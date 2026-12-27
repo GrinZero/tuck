@@ -247,6 +247,83 @@ void tuck_menubar_set_controller(int32_t enabled, int32_t collapsed, const char 
     }
 }
 
+static NSString *tuckIconCacheDir(void) {
+    static NSString *dir = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        NSString *base = caches.firstObject ?: NSTemporaryDirectory();
+        dir = [base stringByAppendingPathComponent:@"dev.grinzero.tuck/menubar-icons"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
+    return dir;
+}
+
+static NSString *tuckIconCacheFileForKey(NSString *cacheKey) {
+    if (cacheKey.length == 0) return nil;
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"];
+    NSMutableString *safe = [NSMutableString stringWithCapacity:cacheKey.length];
+    for (NSUInteger i = 0; i < cacheKey.length; i++) {
+        unichar c = [cacheKey characterAtIndex:i];
+        if ([allowed characterIsMember:c]) {
+            [safe appendFormat:@"%C", c];
+        } else {
+            [safe appendString:@"_"];
+        }
+    }
+    if (safe.length > 96) {
+        [safe deleteCharactersInRange:NSMakeRange(96, safe.length - 96)];
+    }
+    return [tuckIconCacheDir() stringByAppendingPathComponent:[safe stringByAppendingString:@".png"]];
+}
+
+static NSString *tuckLoadCachedIconPNG(NSString *cacheKey) {
+    if (cacheKey.length == 0) return @"";
+    NSString *mem = gTuckIconPixelCache[cacheKey];
+    if (mem.length > 0) return mem;
+    NSString *path = tuckIconCacheFileForKey(cacheKey);
+    if (!path) return @"";
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data || data.length == 0) return @"";
+    NSString *b64 = [data base64EncodedStringWithOptions:0] ?: @"";
+    if (b64.length > 0) {
+        gTuckIconPixelCache[cacheKey] = b64;
+    }
+    return b64;
+}
+
+static void tuckSaveCachedIconPNG(NSString *cacheKey, NSData *pngData, NSString *b64) {
+    if (cacheKey.length == 0 || b64.length == 0) return;
+    gTuckIconPixelCache[cacheKey] = b64;
+    NSString *path = tuckIconCacheFileForKey(cacheKey);
+    if (path && pngData && pngData.length > 0) {
+        [pngData writeToFile:path atomically:YES];
+    }
+}
+
+static BOOL tuckCGImageHasVisibleAlpha(CGImageRef cg) {
+    if (!cg) return NO;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    if (w < 4 || h < 4) return NO;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+    if (!rep || !rep.bitmapData || rep.samplesPerPixel < 4) return YES;
+    const uint8_t *px = rep.bitmapData;
+    NSInteger bpr = rep.bytesPerRow;
+    NSInteger spp = rep.samplesPerPixel;
+    size_t nonZero = 0;
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *row = px + (size_t)y * (size_t)bpr;
+        for (size_t x = 0; x < w; x++) {
+            if (row[x * (size_t)spp + 3] > 12) {
+                nonZero++;
+                if (nonZero >= 10) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 static NSString *tuckEncodePNGToBase64(NSBitmapImageRep *rep) {
     if (!rep) {
         return @"";
@@ -266,11 +343,11 @@ static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CG
             return @"";
         }
         if (@available(macOS 12.0, *)) {
-            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:14.5 weight:NSFontWeightMedium];
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:16.0 weight:NSFontWeightMedium];
             sym = [sym imageWithSymbolConfiguration:cfg] ?: sym;
         }
-        NSInteger pw = (NSInteger)fmax(48, round(widthPt * 2.0));
-        NSInteger ph = (NSInteger)fmax(48, round(heightPt * 2.0));
+        NSInteger pw = (NSInteger)fmax(56, round(widthPt * 2.0));
+        NSInteger ph = (NSInteger)fmax(56, round(heightPt * 2.0));
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
             initWithBitmapDataPlanes:NULL
                           pixelsWide:pw
@@ -292,7 +369,7 @@ static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CG
         NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
 
         NSSize iconSz = sym.size;
-        CGFloat scale = fmin(18.0 / fmax(1.0, iconSz.width), 17.0 / fmax(1.0, iconSz.height));
+        CGFloat scale = fmin(20.5 / fmax(1.0, iconSz.width), 19.5 / fmax(1.0, iconSz.height));
         CGFloat dw = iconSz.width * scale;
         CGFloat dh = iconSz.height * scale;
         CGFloat dx = (widthPt - dw) * 0.5;
@@ -312,10 +389,10 @@ static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CG
 
         if (badgeText.length > 0) {
             NSDictionary *attrs = @{
-                NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
                 NSForegroundColorAttributeName: [NSColor whiteColor],
             };
-            [badgeText drawAtPoint:NSMakePoint(dx + dw + 4.0, (heightPt - 15.0) * 0.5) withAttributes:attrs];
+            [badgeText drawAtPoint:NSMakePoint(dx + dw + 4.0, (heightPt - 16.0) * 0.5) withAttributes:attrs];
         }
         [NSGraphicsContext restoreGraphicsState];
         return tuckEncodePNGToBase64(rep);
@@ -323,13 +400,250 @@ static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CG
     return @"";
 }
 
-// Render a real macOS running application icon (2x Retina transparent PNG) + optional live badge (e.g. WeChat "1").
+// Convert a running app's bundle icon into a clean transparent-background white macOS menu bar template glyph
+// by stripping the opaque Big Sur squircle tile background and keeping only the crisp foreground silhouette.
+static NSImage *tuckExtractMenuBarTemplateImage(NSImage *appIcon) {
+    if (!appIcon) return nil;
+    const int N = 64;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    uint8_t *src = (uint8_t *)calloc((size_t)N * (size_t)N * 4, 1);
+    if (!src) {
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(src, N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx) {
+        free(src);
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+    NSGraphicsContext *saved = [NSGraphicsContext currentContext];
+    NSGraphicsContext *ngc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+    [NSGraphicsContext setCurrentContext:ngc];
+    [appIcon drawInRect:NSMakeRect(0, 0, N, N) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [NSGraphicsContext setCurrentContext:saved];
+    CGContextRelease(ctx);
+
+    // Find tight opaque bounding box of the app icon inside the 64x64 canvas.
+    int minX = N, maxX = -1, minY = N, maxY = -1;
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N; x++) {
+            uint8_t a = src[(y * N + x) * 4 + 3];
+            if (a > 60) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    if (maxX - minX < 8 || maxY - minY < 8) {
+        free(src);
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+    int bw = maxX - minX + 1;
+    int bh = maxY - minY + 1;
+
+    // Sample the inner perimeter ring (15% inset from icon bbox) to detect whether this is a boxed squircle tile.
+    int insetX = MAX(3, (int)round(bw * 0.16));
+    int insetY = MAX(3, (int)round(bh * 0.16));
+    int ringTotal = 0, ringOpaque = 0;
+    double sumR = 0, sumG = 0, sumB = 0;
+
+    int xL = minX + insetX;
+    int xR = maxX - insetX;
+    int yT = minY + insetY;
+    int yB = maxY - insetY;
+
+    // Sample 4 inner-ring segments (avoiding rounded outer corners and avoiding center glyph)
+    for (int x = xL; x <= xR; x++) {
+        int ys[2] = { yT, yB };
+        for (int k = 0; k < 2; k++) {
+            int idx = (ys[k] * N + x) * 4;
+            uint8_t a = src[idx + 3];
+            ringTotal++;
+            if (a > 180) {
+                ringOpaque++;
+                double af = (double)a / 255.0;
+                sumR += src[idx] / af;
+                sumG += src[idx + 1] / af;
+                sumB += src[idx + 2] / af;
+            }
+        }
+    }
+    for (int y = yT + 1; y < yB; y++) {
+        int xs[2] = { xL, xR };
+        for (int k = 0; k < 2; k++) {
+            int idx = (y * N + xs[k]) * 4;
+            uint8_t a = src[idx + 3];
+            ringTotal++;
+            if (a > 180) {
+                ringOpaque++;
+                double af = (double)a / 255.0;
+                sumR += src[idx] / af;
+                sumG += src[idx + 1] / af;
+                sumB += src[idx + 2] / af;
+            }
+        }
+    }
+
+    uint8_t *dst = (uint8_t *)calloc((size_t)N * (size_t)N * 4, 1);
+    if (!dst) {
+        free(src);
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+
+    BOOL alreadyTransparentSilhouette = (ringTotal > 0 && ((double)ringOpaque / (double)ringTotal) < 0.65);
+
+    if (alreadyTransparentSilhouette) {
+        // Icon is already a non-square shape (no tile background) — tint cleanly to crisp white template.
+        for (int i = 0; i < N * N; i++) {
+            uint8_t a = src[i * 4 + 3];
+            uint8_t outA = (uint8_t)round((double)a * 0.96);
+            dst[i * 4 + 0] = outA;
+            dst[i * 4 + 1] = outA;
+            dst[i * 4 + 2] = outA;
+            dst[i * 4 + 3] = outA;
+        }
+    } else {
+        double bgR = ringOpaque > 0 ? sumR / ringOpaque : 128.0;
+        double bgG = ringOpaque > 0 ? sumG / ringOpaque : 128.0;
+        double bgB = ringOpaque > 0 ? sumB / ringOpaque : 128.0;
+
+        // Per-row edge background color to cleanly remove vertical gradients on macOS squircle tiles.
+        double rowR[64], rowG[64], rowB[64];
+        BOOL rowValid[64];
+        for (int y = 0; y < N; y++) {
+            double rr = 0, rg = 0, rb = 0;
+            int cnt = 0;
+            int samples[4] = { minX + 4, minX + insetX, maxX - insetX, maxX - 4 };
+            for (int s = 0; s < 4; s++) {
+                int sx = samples[s];
+                if (sx < minX || sx > maxX) continue;
+                int idx = (y * N + sx) * 4;
+                uint8_t a = src[idx + 3];
+                if (a > 200) {
+                    double af = (double)a / 255.0;
+                    double pr = src[idx] / af;
+                    double pg = src[idx + 1] / af;
+                    double pb = src[idx + 2] / af;
+                    double d = sqrt(0.30 * (pr - bgR) * (pr - bgR) + 0.59 * (pg - bgG) * (pg - bgG) + 0.11 * (pb - bgB) * (pb - bgB));
+                    if (d < 55.0) {
+                        rr += pr; rg += pg; rb += pb; cnt++;
+                    }
+                }
+            }
+            if (cnt > 0) {
+                rowR[y] = rr / cnt; rowG[y] = rg / cnt; rowB[y] = rb / cnt;
+                rowValid[y] = YES;
+            } else {
+                rowR[y] = bgR; rowG[y] = bgG; rowB[y] = bgB;
+                rowValid[y] = NO;
+            }
+        }
+
+        // Keep strictly inside the tile interior (trim outer 4px squircle rim & drop shadow).
+        int padEdge = MAX(4, (int)round(bw * 0.10));
+        int fgCount = 0;
+        for (int y = minY + padEdge; y <= maxY - padEdge; y++) {
+            for (int x = minX + padEdge; x <= maxX - padEdge; x++) {
+                int idx = (y * N + x) * 4;
+                uint8_t a = src[idx + 3];
+                if (a < 30) continue;
+                double af = (double)a / 255.0;
+                double r = fmin(255.0, src[idx] / af);
+                double g = fmin(255.0, src[idx + 1] / af);
+                double b = fmin(255.0, src[idx + 2] / af);
+
+                double dGlobal = sqrt(0.30 * (r - bgR) * (r - bgR) + 0.59 * (g - bgG) * (g - bgG) + 0.11 * (b - bgB) * (b - bgB));
+                double dRow = rowValid[y]
+                    ? sqrt(0.30 * (r - rowR[y]) * (r - rowR[y]) + 0.59 * (g - rowG[y]) * (g - rowG[y]) + 0.11 * (b - rowB[y]) * (b - rowB[y]))
+                    : dGlobal;
+                double dist = fmin(dGlobal, dRow);
+
+                // Smooth ramp: background (< 24) -> transparent; foreground (> 54) -> solid crisp white
+                double mask = (dist - 24.0) / 30.0;
+                if (mask <= 0.0) continue;
+                if (mask > 1.0) mask = 1.0;
+
+                // Softly attenuate outer corners of the crop region so no square rim survives
+                double edgeMarginX = fmin((double)(x - (minX + padEdge)), (double)((maxX - padEdge) - x));
+                double edgeMarginY = fmin((double)(y - (minY + padEdge)), (double)((maxY - padEdge) - y));
+                double edgeFade = fmin(1.0, fmin(edgeMarginX, edgeMarginY) / 2.5);
+                mask *= edgeFade;
+
+                uint8_t outA = (uint8_t)round(mask * af * 246.0);
+                if (outA > 20) fgCount++;
+                dst[idx + 0] = outA;
+                dst[idx + 1] = outA;
+                dst[idx + 2] = outA;
+                dst[idx + 3] = outA;
+            }
+        }
+
+        // Guard: if the extracted silhouette is empty (e.g. totally flat icon), draw a clean soft white circle glyph.
+        if (fgCount < 16) {
+            memset(dst, 0, (size_t)N * (size_t)N * 4);
+            for (int y = 16; y < 48; y++) {
+                for (int x = 16; x < 48; x++) {
+                    double dx = x - 31.5, dy = y - 31.5;
+                    double rad = sqrt(dx * dx + dy * dy);
+                    if (rad <= 14.0 && rad >= 9.0) {
+                        uint8_t outA = 235;
+                        int idx = (y * N + x) * 4;
+                        dst[idx] = outA; dst[idx + 1] = outA; dst[idx + 2] = outA; dst[idx + 3] = outA;
+                    }
+                }
+            }
+        }
+    }
+
+    // Crop tightly around the extracted foreground glyph so it scales full & centered in the menu bar capsule.
+    int gMinX = N, gMaxX = -1, gMinY = N, gMaxY = -1;
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N; x++) {
+            if (dst[(y * N + x) * 4 + 3] > 28) {
+                if (x < gMinX) gMinX = x;
+                if (x > gMaxX) gMaxX = x;
+                if (y < gMinY) gMinY = y;
+                if (y > gMaxY) gMaxY = y;
+            }
+        }
+    }
+    CGContextRef outCtx = CGBitmapContextCreate(dst, N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGImageRef fullCG = outCtx ? CGBitmapContextCreateImage(outCtx) : NULL;
+    CGContextRelease(outCtx);
+    free(src);
+    free(dst);
+    CGColorSpaceRelease(cs);
+    if (!fullCG) return nil;
+
+    CGImageRef croppedCG = NULL;
+    if (gMaxX - gMinX >= 4 && gMaxY - gMinY >= 4) {
+        int pad = 2;
+        int cx = MAX(0, gMinX - pad);
+        int cy = MAX(0, gMinY - pad);
+        int cw = MIN(N - cx, (gMaxX - gMinX + 1) + pad * 2);
+        int ch = MIN(N - cy, (gMaxY - gMinY + 1) + pad * 2);
+        croppedCG = CGImageCreateWithImageInRect(fullCG, CGRectMake(cx, cy, cw, ch));
+    }
+    CGImageRef finalCG = croppedCG ?: fullCG;
+    NSImage *result = [[NSImage alloc] initWithCGImage:finalCG size:NSMakeSize(CGImageGetWidth(finalCG), CGImageGetHeight(finalCG))];
+    if (croppedCG) CGImageRelease(croppedCG);
+    CGImageRelease(fullCG);
+    return result;
+}
+
+// Render a running application's extracted transparent white menu-bar template glyph + optional live badge (e.g. WeChat "2").
 static NSString *tuckRenderAppIconPNG(NSImage *appIcon, CGFloat widthPt, CGFloat heightPt, NSString *badgeText) {
     if (!appIcon) {
         return @"";
     }
-    NSInteger pw = (NSInteger)fmax(48, round(widthPt * 2.0));
-    NSInteger ph = (NSInteger)fmax(48, round(heightPt * 2.0));
+    NSImage *glyph = tuckExtractMenuBarTemplateImage(appIcon) ?: appIcon;
+    NSInteger pw = (NSInteger)fmax(56, round(widthPt * 2.0));
+    NSInteger ph = (NSInteger)fmax(56, round(heightPt * 2.0));
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
         initWithBitmapDataPlanes:NULL
                       pixelsWide:pw
@@ -350,23 +664,29 @@ static NSString *tuckRenderAppIconPNG(NSImage *appIcon, CGFloat widthPt, CGFloat
     [[NSColor clearColor] setFill];
     NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
 
-    CGFloat iconSide = 19.0;
-    CGFloat dx = (widthPt - iconSide) * 0.5;
-    if (badgeText.length > 0) {
-        dx = 6.0;
-    }
-    CGFloat dy = (heightPt - iconSide) * 0.5;
-    [appIcon drawInRect:NSMakeRect(dx, dy, iconSide, iconSide)
-               fromRect:NSZeroRect
-              operation:NSCompositingOperationSourceOver
-               fraction:0.96];
+    NSSize gSz = glyph.size;
+    CGFloat maxSide = 20.5;
+    CGFloat scale = fmin(maxSide / fmax(1.0, gSz.width), maxSide / fmax(1.0, gSz.height));
+    CGFloat dw = gSz.width * scale;
+    CGFloat dh = gSz.height * scale;
+
+    NSDictionary *badgeAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    CGFloat badgeW = badgeText.length > 0 ? [badgeText sizeWithAttributes:badgeAttrs].width : 0.0;
+    CGFloat totalW = dw + (badgeText.length > 0 ? (4.0 + badgeW) : 0.0);
+    CGFloat dx = (widthPt - totalW) * 0.5;
+    CGFloat dy = (heightPt - dh) * 0.5;
+
+    [glyph drawInRect:NSMakeRect(dx, dy, dw, dh)
+             fromRect:NSZeroRect
+            operation:NSCompositingOperationSourceOver
+             fraction:0.98];
 
     if (badgeText.length > 0) {
-        NSDictionary *attrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: [NSColor whiteColor],
-        };
-        [badgeText drawAtPoint:NSMakePoint(dx + iconSide + 4.0, (heightPt - 15.0) * 0.5) withAttributes:attrs];
+        NSSize bSz = [badgeText sizeWithAttributes:badgeAttrs];
+        [badgeText drawAtPoint:NSMakePoint(dx + dw + 4.0, (heightPt - bSz.height) * 0.5) withAttributes:badgeAttrs];
     }
     [NSGraphicsContext restoreGraphicsState];
     return tuckEncodePNGToBase64(rep);
@@ -571,29 +891,43 @@ char *tuck_menubar_list_items_json(void) {
 
             NSString *pngB64 = @"";
             BOOL hasRealPixels = NO;
+            NSString *cacheKey = (axBundle.length > 0)
+                ? [NSString stringWithFormat:@"%@::%@", axBundle, winTitle.length > 0 ? winTitle : @"item"]
+                : stableID;
 
-            // 1. Highest fidelity: live 2x Retina window pixel capture when on-screen.
-            if (onScreen && captureFn != NULL) {
+            // 1. Highest fidelity: live 2x Retina single-window transparent pixel slice via kCGWindowNumber
+            //    (attempted for BOTH on-screen and off-screen/hidden status bar windows).
+            if (captureFn != NULL) {
                 CGImageRef cg = captureFn(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
                                           kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
                 if (cg != NULL) {
-                    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
-                    pngB64 = tuckEncodePNGToBase64(rep);
-                    CGImageRelease(cg);
-                    if (pngB64.length > 0) {
-                        hasRealPixels = YES;
-                        gTuckIconPixelCache[stableID] = pngB64;
+                    if (tuckCGImageHasVisibleAlpha(cg)) {
+                        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+                        NSData *pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                        if (pngData && pngData.length > 0) {
+                            pngB64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+                            if (pngB64.length > 0) {
+                                hasRealPixels = YES;
+                                tuckSaveCachedIconPNG(cacheKey, pngData, pngB64);
+                            }
+                        }
                     }
+                    CGImageRelease(cg);
                 }
             }
 
-            // 2. Cached real pixel PNG from earlier when the item was expanded/on-screen.
-            if (pngB64.length == 0 && gTuckIconPixelCache[stableID].length > 0) {
-                pngB64 = gTuckIconPixelCache[stableID];
-                hasRealPixels = YES;
+            // 2. Persisted real transparent pixel PNG cached from when the item was expanded/on-screen.
+            if (pngB64.length == 0) {
+                NSString *cached = tuckLoadCachedIconPNG(cacheKey);
+                if (cached.length > 0) {
+                    pngB64 = cached;
+                    hasRealPixels = YES;
+                }
             }
 
-            // 3. Authentic native fallback for already-offscreen items (SF Symbol for macOS system items, real app icon for 3rd-party apps).
+            // 3. Authentic transparent-background white menu-bar template fallback when WindowServer has
+            //    reclaimed an off-screen status item's backing store (SF Symbol for macOS items, or
+            //    squircle-stripped white foreground silhouette for 3rd-party apps — zero opaque square cards).
             if (pngB64.length == 0) {
                 if ([winTitle isEqualToString:@"WiFi"] || [axDesc hasPrefix:@"Wi"]) {
                     pngB64 = tuckRenderSFSymbolPNG(@"wifi", width, height, @"");

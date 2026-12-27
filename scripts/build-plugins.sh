@@ -85,9 +85,12 @@ clang -shared -fPIC -O2 -fobjc-arc \
   -framework CoreFoundation \
   -framework CoreGraphics \
   -framework ApplicationServices \
+  -framework QuartzCore \
+  -framework ScreenCaptureKit \
   -framework IOKit \
   -install_name "@rpath/libtuck_sys.dylib" \
   -o "$SYS_OUT_PATH" \
-  "$SYS_DIR/src/tuck_sys.m"
+  "$SYS_DIR/src/tuck_sys.m" \
+  "$SYS_DIR/src/tuck_capture.m"
 
 echo "Built $SYS_OUT_PATH"

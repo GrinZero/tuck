@@ -17,6 +17,16 @@ func HasScreenCapturePermission() bool {
 	return sysbridge.CapturePreflightAccess()
 }
 
+// RequestScreenCapturePermission triggers macOS Screen Recording permission dialog if needed.
+func RequestScreenCapturePermission() bool {
+	return sysbridge.CaptureRequestAccess()
+}
+
+// OpenScreenCaptureSettings opens macOS System Settings directly to Screen Recording privacy pane.
+func OpenScreenCaptureSettings() error {
+	return exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").Start()
+}
+
 // ListSnapWindows enumerates visible standard macOS windows for boundary auto-snapping.
 func ListSnapWindows() []WindowBounds {
 	raw := sysbridge.CaptureListWindowsJSON()
@@ -28,6 +38,16 @@ func ListSnapWindows() []WindowBounds {
 // CopyPNGToClipboard writes PNG bytes directly into NSPasteboard.
 func CopyPNGToClipboard(pngBytes []byte) error {
 	return sysbridge.CaptureCopyPNGClipboard(pngBytes)
+}
+
+// ReadPNGFromClipboard reads PNG image bytes currently stored in NSPasteboard (if any).
+func ReadPNGFromClipboard() ([]byte, error) {
+	return sysbridge.CaptureReadPNGClipboard()
+}
+
+// CopyTextToClipboard writes UTF-8 text (such as "#4CC9FF") to NSPasteboard.
+func CopyTextToClipboard(text string) error {
+	return sysbridge.CaptureCopyTextClipboard(text)
 }
 
 // CaptureFullDisplayPNG captures the primary display silently via macOS screencapture.

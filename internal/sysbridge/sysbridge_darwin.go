@@ -24,11 +24,26 @@ var (
 	fnMenuBarSetCtrl   func(enabled, collapsed int32, style, trigger string)
 	fnMenuBarListJSON  func() uintptr
 	fnMenuBarTrigSeq   func() uint64
-	fnMenuBarCmdDrag   func(fromX, toX int32) int32
-	fnCapturePreflight func() int32
-	fnCaptureListJSON  func() uintptr
-	fnCaptureCopyPNG   func(ptr uintptr, length uint64) int32
-	fnFreeCString      func(ptr uintptr)
+	fnMenuBarCmdDrag      func(fromX, toX int32) int32
+	fnCapturePreflight    func() int32
+	fnCaptureRequest      func() int32
+	fnCaptureListJSON     func() uintptr
+	fnCaptureCopyPNG      func(ptr uintptr, length uint64) int32
+	fnCaptureCopyText     func(text string) int32
+	fnCaptureReadPNG      func(outLen *uint64) uintptr
+	fnFreeCString         func(ptr uintptr)
+	fnFreeBuffer          func(ptr uintptr)
+	fnOverlayStart        func(directPin, isDark, autoSnap int32, defaultTool, defaultColor string, defaultStroke int32) int32
+	fnOverlaySetDark      func(isDark int32)
+	fnOverlayClose        func()
+	fnOverlayIsActive     func() int32
+	fnOverlayPollEvent    func() uintptr
+	fnPinShow             func(pinID, title string, pngPtr uintptr, pngLen uint64, logicalW, logicalH int32, screenX, screenY float64, hasOrigin, scalePct, opacityPct, isDark int32) int32
+	fnPinUpdate           func(pinID string, visible, scalePct, opacityPct, isDark int32)
+	fnPinSetAllDark       func(isDark int32)
+	fnPinClose            func(pinID string)
+	fnPinCloseAll         func()
+	fnPinPollEvent        func() uintptr
 )
 
 func candidatePaths() []string {
@@ -93,9 +108,24 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnMenuBarTrigSeq, lib, "tuck_menubar_trigger_seq")
 		purego.RegisterLibFunc(&fnMenuBarCmdDrag, lib, "tuck_menubar_cmd_drag")
 		purego.RegisterLibFunc(&fnCapturePreflight, lib, "tuck_capture_preflight_access")
+		purego.RegisterLibFunc(&fnCaptureRequest, lib, "tuck_capture_request_access")
 		purego.RegisterLibFunc(&fnCaptureListJSON, lib, "tuck_capture_list_windows_json")
 		purego.RegisterLibFunc(&fnCaptureCopyPNG, lib, "tuck_capture_copy_png_clipboard")
+		purego.RegisterLibFunc(&fnCaptureCopyText, lib, "tuck_capture_copy_text_clipboard")
+		purego.RegisterLibFunc(&fnCaptureReadPNG, lib, "tuck_capture_read_png_clipboard")
 		purego.RegisterLibFunc(&fnFreeCString, lib, "tuck_free_cstring")
+		purego.RegisterLibFunc(&fnFreeBuffer, lib, "tuck_free_buffer")
+		purego.RegisterLibFunc(&fnOverlayStart, lib, "tuck_capture_overlay_start")
+		purego.RegisterLibFunc(&fnOverlaySetDark, lib, "tuck_capture_overlay_set_dark")
+		purego.RegisterLibFunc(&fnOverlayClose, lib, "tuck_capture_overlay_close")
+		purego.RegisterLibFunc(&fnOverlayIsActive, lib, "tuck_capture_overlay_is_active")
+		purego.RegisterLibFunc(&fnOverlayPollEvent, lib, "tuck_capture_overlay_poll_event_json")
+		purego.RegisterLibFunc(&fnPinShow, lib, "tuck_pin_show")
+		purego.RegisterLibFunc(&fnPinUpdate, lib, "tuck_pin_update")
+		purego.RegisterLibFunc(&fnPinSetAllDark, lib, "tuck_pin_set_all_dark")
+		purego.RegisterLibFunc(&fnPinClose, lib, "tuck_pin_close")
+		purego.RegisterLibFunc(&fnPinCloseAll, lib, "tuck_pin_close_all")
+		purego.RegisterLibFunc(&fnPinPollEvent, lib, "tuck_pin_poll_event_json")
 	})
 	return loadErr
 }
@@ -202,6 +232,13 @@ func CapturePreflightAccess() bool {
 	return fnCapturePreflight() != 0
 }
 
+func CaptureRequestAccess() bool {
+	if err := ensureLoaded(); err != nil {
+		return false
+	}
+	return fnCaptureRequest() != 0
+}
+
 func CaptureListWindowsJSON() string {
 	if err := ensureLoaded(); err != nil {
 		return "[]"
@@ -222,4 +259,152 @@ func CaptureCopyPNGClipboard(pngBytes []byte) error {
 		return fmt.Errorf("failed to write PNG to NSPasteboard")
 	}
 	return nil
+}
+
+func CaptureCopyTextClipboard(text string) error {
+	if err := ensureLoaded(); err != nil {
+		return err
+	}
+	if fnCaptureCopyText(text) == 0 {
+		return fmt.Errorf("failed to write text to NSPasteboard")
+	}
+	return nil
+}
+
+func CaptureReadPNGClipboard() ([]byte, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var outLen uint64
+	ptr := fnCaptureReadPNG(&outLen)
+	if ptr == 0 || outLen == 0 {
+		if ptr != 0 && fnFreeBuffer != nil {
+			fnFreeBuffer(ptr)
+		}
+		return nil, fmt.Errorf("no PNG image in NSPasteboard")
+	}
+	defer func() {
+		if fnFreeBuffer != nil {
+			fnFreeBuffer(ptr)
+		}
+	}()
+	out := make([]byte, outLen)
+	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), outLen))
+	return out, nil
+}
+
+func boolToInt32(v bool) int32 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func CaptureOverlayStart(directPin, isDark, autoSnap bool, defaultTool, defaultColor string, defaultStroke int) error {
+	if err := ensureLoaded(); err != nil {
+		return err
+	}
+	rc := fnOverlayStart(
+		boolToInt32(directPin),
+		boolToInt32(isDark),
+		boolToInt32(autoSnap),
+		defaultTool,
+		defaultColor,
+		int32(defaultStroke),
+	)
+	if rc == 0 {
+		return fmt.Errorf("capture overlay did not start")
+	}
+	return nil
+}
+
+func CaptureOverlaySetDark(isDark bool) {
+	if err := ensureLoaded(); err != nil {
+		return
+	}
+	fnOverlaySetDark(boolToInt32(isDark))
+}
+
+func CaptureOverlayClose() {
+	if err := ensureLoaded(); err != nil {
+		return
+	}
+	fnOverlayClose()
+}
+
+func CaptureOverlayIsActive() bool {
+	if err := ensureLoaded(); err != nil {
+		return false
+	}
+	return fnOverlayIsActive() != 0
+}
+
+func CaptureOverlayPollEventJSON() string {
+	if err := ensureLoaded(); err != nil {
+		return ""
+	}
+	return cstrToGoAndFree(fnOverlayPollEvent())
+}
+
+func PinShow(pinID, title string, pngBytes []byte, logicalW, logicalH int, screenX, screenY float64, hasOrigin bool, scalePct, opacityPct int, isDark bool) error {
+	if len(pngBytes) == 0 {
+		return fmt.Errorf("empty pin png")
+	}
+	if err := ensureLoaded(); err != nil {
+		return err
+	}
+	rc := fnPinShow(
+		pinID,
+		title,
+		uintptr(unsafe.Pointer(&pngBytes[0])),
+		uint64(len(pngBytes)),
+		int32(logicalW),
+		int32(logicalH),
+		screenX,
+		screenY,
+		boolToInt32(hasOrigin),
+		int32(scalePct),
+		int32(opacityPct),
+		boolToInt32(isDark),
+	)
+	runtime.KeepAlive(pngBytes)
+	if rc == 0 {
+		return fmt.Errorf("failed to open native pin window")
+	}
+	return nil
+}
+
+func PinUpdate(pinID string, visible bool, scalePct, opacityPct int, isDark bool) {
+	if err := ensureLoaded(); err != nil {
+		return
+	}
+	fnPinUpdate(pinID, boolToInt32(visible), int32(scalePct), int32(opacityPct), boolToInt32(isDark))
+}
+
+func PinSetAllDark(isDark bool) {
+	if err := ensureLoaded(); err != nil {
+		return
+	}
+	fnPinSetAllDark(boolToInt32(isDark))
+}
+
+func PinClose(pinID string) {
+	if err := ensureLoaded(); err != nil {
+		return
+	}
+	fnPinClose(pinID)
+}
+
+func PinCloseAll() {
+	if err := ensureLoaded(); err != nil {
+		return
+	}
+	fnPinCloseAll()
+}
+
+func PinPollEventJSON() string {
+	if err := ensureLoaded(); err != nil {
+		return ""
+	}
+	return cstrToGoAndFree(fnPinPollEvent())
 }
