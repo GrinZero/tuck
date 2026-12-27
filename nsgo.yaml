@@ -1,7 +1,7 @@
 name: Tuck
 id: dev.pocketlake.tuck
 package: tuck
-version: 0.3.0
+version: 0.3.1
 
 icon:
   apple: assets/icons/AppIcon.icns

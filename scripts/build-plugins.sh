@@ -60,7 +60,7 @@ cat > "$SIDE_DIR/nsgo-extension.yaml" <<EOF
 schema_version: 1
 id: dev.pocketlake.tuck.side-chord
 name: 双侧键 3×2 和弦引擎
-version: 0.3.0
+version: 0.3.1
 abi:
   major: 1
   minor: 0
@@ -110,7 +110,7 @@ cat > "$DPI_DIR/nsgo-extension.yaml" <<EOF
 schema_version: 1
 id: dev.pocketlake.tuck.mouse-dpi
 name: 鼠标 DPI（HID++ 2.0）
-version: 0.3.0
+version: 0.3.1
 abi:
   major: 1
   minor: 0
