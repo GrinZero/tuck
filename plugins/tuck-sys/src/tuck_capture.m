@@ -5,6 +5,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -123,6 +124,8 @@ static CGImageRef tuckCaptureScreenViaSCKit(NSScreen *screen, NSArray<NSNumber *
         CGFloat scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0;
 
         __block CGImageRef captured = NULL;
+        __block BOOL timedOut = NO;
+        NSLock *capLock = [[NSLock alloc] init];
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
@@ -164,18 +167,32 @@ static CGImageRef tuckCaptureScreenViaSCKit(NSScreen *screen, NSArray<NSNumber *
             [SCScreenshotManager captureImageWithFilter:filter
                                           configuration:cfg
                                       completionHandler:^(CGImageRef image, NSError *capErr) {
-                if (!capErr && image) {
+                [capLock lock];
+                if (!timedOut && !capErr && image) {
                     captured = CGImageRetain(image);
                 }
+                [capLock unlock];
                 dispatch_semaphore_signal(sem);
             }];
         }];
 
         dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC));
         if (dispatch_semaphore_wait(sem, timeout) != 0) {
+            [capLock lock];
+            timedOut = YES;
+            CGImageRef orphan = captured;
+            captured = NULL;
+            [capLock unlock];
+            if (orphan) {
+                CGImageRelease(orphan);
+            }
             return NULL;
         }
-        return captured;
+        [capLock lock];
+        CGImageRef result = captured;
+        captured = NULL;
+        [capLock unlock];
+        return result;
     }
     return NULL;
 }
@@ -1104,6 +1121,7 @@ static void tuckDrawSingleAnnotation(
                  backingScale:(CGFloat)scale
                   snapWindows:(NSArray<TuckSnapWinInfo *> *)windows;
 - (void)setDarkMode:(BOOL)isDark;
+- (void)teardown;
 @end
 
 @implementation TuckCaptureOverlayView {
@@ -1164,7 +1182,13 @@ static void tuckDrawSingleAnnotation(
     _colorHex = @"#FF5C72";
     _strokeIndex = 1;
 
-    [self buildPixelBufferFromImage:img];
+    // Record pixel dimensions without eagerly allocating a 22-60 MB RGBA copy;
+    // _rgbaPixels is allocated lazily only if the user actually draws a mosaic annotation.
+    if (img) {
+        _pixelW = CGImageGetWidth(img);
+        _pixelH = CGImageGetHeight(img);
+        _bytesPerRow = _pixelW * 4;
+    }
     [self setupHUD];
 
     // Initialize cursor to current mouse position immediately so magnifier & window snap appear on frame 0!
@@ -1177,11 +1201,28 @@ static void tuckDrawSingleAnnotation(
     return self;
 }
 
-- (void)dealloc {
+- (void)teardown {
     if (_toastTimer) {
         [_toastTimer invalidate];
         _toastTimer = nil;
     }
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    if (_hudView) {
+        _hudView.onSelectTool = nil;
+        _hudView.onSelectStroke = nil;
+        _hudView.onSelectColor = nil;
+        _hudView.onAction = nil;
+        [_hudView removeFromSuperview];
+        _hudView = nil;
+    }
+    [_annotations removeAllObjects];
+    [_redoStack removeAllObjects];
+    _draftAnnotation = nil;
+    _snapWindows = nil;
+    _hoveredWin = nil;
     if (_screenImage) {
         CGImageRelease(_screenImage);
         _screenImage = NULL;
@@ -1192,10 +1233,14 @@ static void tuckDrawSingleAnnotation(
     }
 }
 
-- (void)buildPixelBufferFromImage:(CGImageRef)img {
-    if (!img) return;
-    _pixelW = CGImageGetWidth(img);
-    _pixelH = CGImageGetHeight(img);
+- (void)dealloc {
+    [self teardown];
+}
+
+- (void)ensurePixelBuffer {
+    if (_rgbaPixels || !_screenImage) return;
+    _pixelW = CGImageGetWidth(_screenImage);
+    _pixelH = CGImageGetHeight(_screenImage);
     if (_pixelW == 0 || _pixelH == 0) return;
     _bytesPerRow = _pixelW * 4;
     _rgbaPixels = (uint8_t *)calloc(_pixelH, _bytesPerRow);
@@ -1206,7 +1251,7 @@ static void tuckDrawSingleAnnotation(
         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
     );
     if (bctx) {
-        CGContextDrawImage(bctx, CGRectMake(0, 0, _pixelW, _pixelH), img);
+        CGContextDrawImage(bctx, CGRectMake(0, 0, _pixelW, _pixelH), _screenImage);
         CGContextRelease(bctx);
     }
     CGColorSpaceRelease(cs);
@@ -1431,13 +1476,34 @@ static void tuckDrawSingleAnnotation(
 
 - (void)samplePixelAt:(CGPoint)pt r:(uint8_t *)outR g:(uint8_t *)outG b:(uint8_t *)outB {
     *outR = 0; *outG = 0; *outB = 0;
-    if (!_rgbaPixels || _pixelW == 0 || _pixelH == 0) return;
+    if (_pixelW == 0 || _pixelH == 0) return;
     int px = (int)fmax(0, fmin((double)_pixelW - 1, round(pt.x * _backingScale)));
     int py = (int)fmax(0, fmin((double)_pixelH - 1, round(pt.y * _backingScale)));
-    const uint8_t *p = _rgbaPixels + (size_t)py * _bytesPerRow + (size_t)px * 4;
-    *outR = p[0];
-    *outG = p[1];
-    *outB = p[2];
+    if (_rgbaPixels) {
+        const uint8_t *p = _rgbaPixels + (size_t)py * _bytesPerRow + (size_t)px * 4;
+        *outR = p[0];
+        *outG = p[1];
+        *outB = p[2];
+        return;
+    }
+    if (!_screenImage) return;
+    // Zero-heap 1x1 pixel crop directly from _screenImage when _rgbaPixels is not allocated.
+    CGImageRef dot = CGImageCreateWithImageInRect(_screenImage, CGRectMake(px, py, 1, 1));
+    if (!dot) return;
+    uint8_t buf[4] = {0, 0, 0, 0};
+    static CGColorSpaceRef sRGB = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
+    CGContextRef bctx = CGBitmapContextCreate(buf, 1, 1, 8, 4, sRGB,
+                                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (bctx) {
+        CGContextDrawImage(bctx, CGRectMake(0, 0, 1, 1), dot);
+        CGContextRelease(bctx);
+        *outR = buf[0];
+        *outG = buf[1];
+        *outB = buf[2];
+    }
+    CGImageRelease(dot);
 }
 
 // =========================================================================
@@ -1589,6 +1655,9 @@ static void tuckDrawSingleAnnotation(
                 [self syncHUD];
                 [self setNeedsDisplay:YES];
                 return;
+            }
+            if ([self.activeTool isEqualToString:@"mosaic"]) {
+                [self ensurePixelBuffer];
             }
             TuckAnnotationObj *draft = [[TuckAnnotationObj alloc] init];
             draft.tool = self.activeTool;
@@ -1956,13 +2025,14 @@ static void tuckDrawSingleAnnotation(
     if (![action isEqualToString:@"cancel"] && _selectionRect.size.width >= 2 && _selectionRect.size.height >= 2) {
         pngData = [self renderAnnotatedSelectionPNG:&pixelW pixelH:&pixelH];
         if (pngData && pngData.length > 0) {
-            // For instant zero-latency Copy, write to NSPasteboard immediately before closing window!
+            // For instant zero-latency Copy, write to NSPasteboard immediately without creating an orphan temp file.
             if ([action isEqualToString:@"copy"]) {
                 NSPasteboard *pb = [NSPasteboard generalPasteboard];
                 [pb clearContents];
                 [pb setData:pngData forType:NSPasteboardTypePNG];
+            } else if ([action isEqualToString:@"save"] || [action isEqualToString:@"pin"]) {
+                pngPath = tuckWriteTempPNG(pngData) ?: @"";
             }
-            pngPath = tuckWriteTempPNG(pngData) ?: @"";
         }
     }
 
@@ -1976,14 +2046,17 @@ static void tuckDrawSingleAnnotation(
         title = [_snapLabel stringByReplacingOccurrencesOfString:@"窗口吸附 · " withString:@""];
     }
 
-    // Close overlay window cleanly
+    // Release large full-screen CGImage, RGBA buffer, and WindowServer/CA backing IOSurface immediately!
     TuckCaptureOverlayWindow *win = self.hostWindow;
     void (^closedCb)(void) = self.onClosed;
     self.onClosed = nil;
     [[NSCursor arrowCursor] set];
+    [self teardown];
     [win orderOut:nil];
+    win.contentView = nil;
     [win close];
     if (closedCb) closedCb();
+    [CATransaction flush];
 
     // If user requested "save_as" (⇧⌘S), show native NSSavePanel now that overlay is closed
     if ([action isEqualToString:@"save_as"] && pngData && pngData.length > 0) {
@@ -2312,6 +2385,7 @@ static void tuckDrawSingleAnnotation(
 static TuckCaptureOverlayWindow *gActiveOverlayWin = nil;
 static TuckCaptureOverlayView *gActiveOverlayView = nil;
 static BOOL gCaptureStarting = NO;
+static atomic_bool gCaptureOverlayActive = false;
 
 int32_t tuck_capture_overlay_start(
     int32_t direct_pin,
@@ -2329,9 +2403,11 @@ int32_t tuck_capture_overlay_start(
             return;
         }
         gCaptureStarting = YES;
+        atomic_store(&gCaptureOverlayActive, true);
         NSScreen *screen = tuckScreenUnderMouse();
         if (!screen) {
             gCaptureStarting = NO;
+            atomic_store(&gCaptureOverlayActive, false);
             tuckPushCaptureEvent(@{@"action": @"error", @"message": @"未检测到可用显示器"});
             return;
         }
@@ -2346,6 +2422,7 @@ int32_t tuck_capture_overlay_start(
             dispatch_async(dispatch_get_main_queue(), ^{
                 gCaptureStarting = NO;
                 if (!frozen) {
+                    atomic_store(&gCaptureOverlayActive, false);
                     if (@available(macOS 10.15, *)) {
                         if (!CGPreflightScreenCaptureAccess()) {
                             CGRequestScreenCaptureAccess();
@@ -2374,6 +2451,7 @@ int32_t tuck_capture_overlay_start(
                                 backing:NSBackingStoreBuffered
                                   defer:NO];
                 win.releasedWhenClosed = NO;
+                win.colorSpace = [NSColorSpace sRGBColorSpace]; // 8-bit sRGB instead of 64-bit RGhA (cuts IOSurface in half)
                 win.animationBehavior = NSWindowAnimationBehaviorNone;
                 win.opaque = YES;
                 win.backgroundColor = [NSColor blackColor];
@@ -2403,6 +2481,7 @@ int32_t tuck_capture_overlay_start(
                 view.onClosed = ^{
                     gActiveOverlayWin = nil;
                     gActiveOverlayView = nil;
+                    atomic_store(&gCaptureOverlayActive, false);
                 };
 
                 win.contentView = view;
@@ -2441,8 +2520,11 @@ void tuck_capture_overlay_close(void) {
             [gActiveOverlayView finishWithAction:@"cancel"];
         } else if (gActiveOverlayWin) {
             [gActiveOverlayWin orderOut:nil];
+            gActiveOverlayWin.contentView = nil;
             [gActiveOverlayWin close];
             gActiveOverlayWin = nil;
+            atomic_store(&gCaptureOverlayActive, false);
+            [CATransaction flush];
         }
     };
     if ([NSThread isMainThread]) work();
@@ -2450,7 +2532,7 @@ void tuck_capture_overlay_close(void) {
 }
 
 int32_t tuck_capture_overlay_is_active(void) {
-    return (gActiveOverlayWin != nil || gCaptureStarting) ? 1 : 0;
+    return atomic_load(&gCaptureOverlayActive) ? 1 : 0;
 }
 
 char *tuck_capture_overlay_poll_event_json(void) {
@@ -2584,8 +2666,26 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
     return self;
 }
 
+- (void)teardown {
+    if (_badgeTimer) {
+        [_badgeTimer invalidate];
+        _badgeTimer = nil;
+    }
+    if (_track) {
+        [self removeTrackingArea:_track];
+        _track = nil;
+    }
+    _zoomBtn.onClick = nil;
+    _opBtn.onClick = nil;
+    _copyBtn.onClick = nil;
+    _saveBtn.onClick = nil;
+    _closeBtn.onClick = nil;
+    self.image = nil;
+    self.pngData = nil;
+}
+
 - (void)dealloc {
-    [_badgeTimer invalidate];
+    [self teardown];
 }
 
 - (void)buildHoverBar {
@@ -2746,10 +2846,14 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
 
 - (void)closePin {
     NSString *pid = self.pinID ?: @"";
+    TuckPinPanel *panel = self.hostPanel;
     [gPinPanels removeObjectForKey:pid];
     tuckPushPinEvent(@{@"pin_id": pid, @"action": @"close"});
-    [self.hostPanel orderOut:nil];
-    [self.hostPanel close];
+    [self teardown];
+    [panel orderOut:nil];
+    panel.contentView = nil;
+    [panel close];
+    [CATransaction flush];
 }
 
 - (void)updateTrackingAreas {
@@ -2960,6 +3064,7 @@ int32_t tuck_pin_show(
                         backing:NSBackingStoreBuffered
                           defer:NO];
         panel.releasedWhenClosed = NO;
+        panel.colorSpace = [NSColorSpace sRGBColorSpace];
         panel.animationBehavior = NSWindowAnimationBehaviorNone;
         panel.opaque = NO;
         panel.backgroundColor = [NSColor clearColor];
@@ -3034,8 +3139,13 @@ void tuck_pin_close(const char *pin_id) {
         TuckPinPanel *panel = gPinPanels[pid];
         if (panel) {
             [gPinPanels removeObjectForKey:pid];
+            if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
+                [(TuckPinContentView *)panel.contentView teardown];
+            }
             [panel orderOut:nil];
+            panel.contentView = nil;
             [panel close];
+            [CATransaction flush];
         }
     };
     if ([NSThread isMainThread]) work();
@@ -3048,8 +3158,15 @@ void tuck_pin_close_all(void) {
         NSArray<TuckPinPanel *> *all = [gPinPanels.allValues copy];
         [gPinPanels removeAllObjects];
         for (TuckPinPanel *panel in all) {
+            if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
+                [(TuckPinContentView *)panel.contentView teardown];
+            }
             [panel orderOut:nil];
+            panel.contentView = nil;
             [panel close];
+        }
+        if (all.count > 0) {
+            [CATransaction flush];
         }
     };
     if ([NSThread isMainThread]) work();

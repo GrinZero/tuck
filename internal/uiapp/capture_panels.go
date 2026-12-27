@@ -204,18 +204,25 @@ func (c *Controller) RequestScreenCapturePermission() {
 func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 	stopCh := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(30 * time.Millisecond)
+		const (
+			fastInterval = 30 * time.Millisecond
+			idleInterval = 250 * time.Millisecond
+		)
+		curInterval := idleInterval
+		ticker := time.NewTicker(curInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ticker.C:
+				hadEvent := false
 				for {
 					raw := sysbridge.CaptureOverlayPollEventJSON()
 					if raw == "" {
 						break
 					}
+					hadEvent = true
 					var ev nativeCaptureEvent
 					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
 						evCopy := ev
@@ -227,11 +234,24 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 					if raw == "" {
 						break
 					}
+					hadEvent = true
 					var ev nativePinEvent
 					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
 						evCopy := ev
 						cx.Post(func() { c.handleNativePinEvent(evCopy) })
 					}
+				}
+
+				c.mu.Lock()
+				hasPins := len(c.nativePinIDs) > 0
+				c.mu.Unlock()
+				wantInterval := idleInterval
+				if hadEvent || hasPins || sysbridge.CaptureOverlayIsActive() {
+					wantInterval = fastInterval
+				}
+				if wantInterval != curInterval {
+					curInterval = wantInterval
+					ticker.Reset(curInterval)
 				}
 			}
 		}

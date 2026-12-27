@@ -82,6 +82,7 @@ type rendererState struct {
 	meshPipe   *gpu.Pipeline
 	draws      []gpuDrawItem
 	props      []gpuPropItem
+	uboScratch [44 * 4]byte
 
 	progress    [2]float32
 	pressed     [2]float32
@@ -112,6 +113,76 @@ func packUint32Slice(vals []uint32) []byte {
 
 func compileWGSL(src string) (*gpu.ShaderModule, error) {
 	return gpu.CompileWGSL(src)
+}
+
+func packFloat32Into(dst []byte, vals []float32) []byte {
+	n := len(vals) * 4
+	if cap(dst) < n {
+		dst = make([]byte, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i, v := range vals {
+		binary.LittleEndian.PutUint32(dst[i*4:], math.Float32bits(v))
+	}
+	return dst
+}
+
+func (st *rendererState) releaseResources() {
+	for i := range st.draws {
+		if st.draws[i].bindGroup != nil {
+			_ = st.draws[i].bindGroup.Close()
+		}
+		if st.draws[i].ubo != nil {
+			_ = st.draws[i].ubo.Close()
+		}
+		if st.draws[i].ibuf != nil {
+			_ = st.draws[i].ibuf.Close()
+		}
+		if st.draws[i].vbuf != nil {
+			_ = st.draws[i].vbuf.Close()
+		}
+	}
+	st.draws = nil
+	for i := range st.props {
+		if st.props[i].bindGroup != nil {
+			_ = st.props[i].bindGroup.Close()
+		}
+		if st.props[i].ubo != nil {
+			_ = st.props[i].ubo.Close()
+		}
+		if st.props[i].ibuf != nil {
+			_ = st.props[i].ibuf.Close()
+		}
+		if st.props[i].vbuf != nil {
+			_ = st.props[i].vbuf.Close()
+		}
+	}
+	st.props = nil
+	if st.meshPipe != nil {
+		_ = st.meshPipe.Close()
+		st.meshPipe = nil
+	}
+	if st.meshLayout != nil {
+		_ = st.meshLayout.Close()
+		st.meshLayout = nil
+	}
+	if st.bgGroup != nil {
+		_ = st.bgGroup.Close()
+		st.bgGroup = nil
+	}
+	if st.bgUBO != nil {
+		_ = st.bgUBO.Close()
+		st.bgUBO = nil
+	}
+	if st.bgPipe != nil {
+		_ = st.bgPipe.Close()
+		st.bgPipe = nil
+	}
+	if st.bgLayout != nil {
+		_ = st.bgLayout.Close()
+		st.bgLayout = nil
+	}
 }
 
 func isSRGBSurfaceFormat(f gpu.TextureFormat) bool {
@@ -277,7 +348,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			float32(w), float32(h), sideChordFlag, 1.0,
 			accent[0], accent[1], accent[2], 1.0,
 		}
-		st.dev.WriteBuffer(st.bgUBO, 0, packFloat32Slice(bgData))
+		st.dev.WriteBuffer(st.bgUBO, 0, packFloat32Into(st.uboScratch[:0], bgData))
 
 		// Traverse glTF node hierarchy and compute world matrices
 		worldMats := make([]Mat4, len(st.scene.Nodes))
@@ -353,7 +424,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = em[0], em[1], em[2], lightMode
 			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = shine, st.encodeSRGB, 0, 0
 			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
-			st.dev.WriteBuffer(d.ubo, 0, packFloat32Slice(ubuf[:]))
+			st.dev.WriteBuffer(d.ubo, 0, packFloat32Into(st.uboScratch[:0], ubuf[:]))
 		}
 
 		// Upload active scene's procedural prop uniforms
@@ -381,7 +452,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = mat.Emissive[0], mat.Emissive[1], mat.Emissive[2], lightMode
 			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = 0, st.encodeSRGB, 0, 0
 			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
-			st.dev.WriteBuffer(pr.ubo, 0, packFloat32Slice(ubuf[:]))
+			st.dev.WriteBuffer(pr.ubo, 0, packFloat32Into(st.uboScratch[:0], ubuf[:]))
 		}
 
 		frame := st.dev.BeginFrame(at)
@@ -438,9 +509,8 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 	}
 
 	buildResources := func(dev *gpu.Device) {
+		st.releaseResources()
 		st.dev = dev
-		st.draws = nil
-		st.props = nil
 		st.lastAt = time.Time{}
 		if isSRGBSurfaceFormat(dev.SurfaceFormat()) {
 			st.encodeSRGB = 0.0
@@ -655,6 +725,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			st.stopRAF = nil
 		}
 		st.scheduled = false
+		st.releaseResources()
 		st.dev = nil
 	})
 
@@ -676,6 +747,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 				st.stopRAF = nil
 			}
 			st.scheduled = false
+			st.releaseResources()
 			st.dev = nil
 		},
 		OnResize: func(_, _ int) {
