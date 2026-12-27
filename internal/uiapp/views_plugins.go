@@ -949,9 +949,46 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 						StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1} },
 					},
 					core.View{
-						OnPress: func(core.PressEvent) { ctrl.StartAccessibilityGuide() },
+						OnPress: func(core.PressEvent) {
+							st := ctrl.MenuBarStatus.Get()
+							if !st.ScreenCaptureAccess {
+								ctrl.RequestScreenCapturePermission()
+								return
+							}
+							ctrl.StartAccessibilityGuide()
+						},
 						Children: []core.Node{
 							core.Text{Content: "前往授权", StyleFunc: func() core.Style { return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).AccentAmber} }},
+						},
+					},
+				)
+			},
+		},
+
+		// Honest notch warning when the separator ‹ is currently hidden behind the MacBook notch.
+		core.Show{
+			When: func() bool {
+				st := ctrl.MenuBarStatus.Get()
+				return st.Enabled && st.SeparatorFound && !st.SeparatorOnScreen && st.NotchRightX > 0
+			},
+			Then: func(*core.Scope) core.Node {
+				return hstackDyn(
+					func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						return core.Style{
+							Padding:      core.Symmetric(8, 13),
+							CornerRadius: 11,
+							Background:   p.SoftFill(p.AccentAmber),
+							BorderWidth:  1,
+							BorderColor:  p.SoftBorder(p.AccentAmber),
+							AlignItems:   core.AlignCenter,
+							Gap:          8,
+						}
+					},
+					core.Text{
+						Content: "提示：主屏刘海右侧图标已满，分隔符 ‹ 当前位于刘海左侧。可按住 ⌘ 将 ‹ 拖到刘海右侧，或在下方点击图标将其移入隐藏区。",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1}
 						},
 					},
 				)

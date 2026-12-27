@@ -236,6 +236,11 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	enableNativeStatusBar := !opts.SkipTray
 	c.builtinBackend.Register(menubar.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
 		p := menubar.New(cb, enableNativeStatusBar)
+		if enableNativeStatusBar {
+			// Defer creating separator/spacer until setupTray mounts Tuck's own tray whale icon,
+			// so macOS always places Tuck's tray icon to the RIGHT of the separator & spacer.
+			p.SetDeferNativeStart(true)
+		}
 		p.SetStatusListener(func(st menubar.Status) {
 			cx.Post(func() {
 				c.MenuBarStatus.Set(st)
@@ -245,6 +250,18 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 				c.appCfg.SetMenuBar(mcCur)
 				c.mu.Unlock()
 				c.MenuBarConfig.Set(mcCur)
+			})
+		})
+		p.SetConfigSyncListener(func(mcUpdated config.MenuBarConfig) {
+			cx.Post(func() {
+				c.mu.Lock()
+				c.appCfg.SetMenuBar(mcUpdated)
+				cfgCopy := c.appCfg
+				c.mu.Unlock()
+				c.MenuBarConfig.Set(mcUpdated)
+				if err := config.SaveAtomic(c.opts.ConfigPath, cfgCopy); err == nil && c.watcher != nil {
+					c.watcher.MarkSaved(cfgCopy)
+				}
 			})
 		})
 		c.menuBarPlugin = p
@@ -408,7 +425,15 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 			return SettingsRootView(cx, ctrl)
 		})
 		if !opts.SkipTray {
+			sysbridge.MenuBarSanitizePositions()
 			ctrl.setupTray(app)
+			if ctrl.menuBarPlugin != nil {
+				// Let NSGo commit and mount Tuck's own tray NSStatusItem first so separator & spacer
+				// are always created strictly to the LEFT of Tuck's tray whale icon.
+				time.AfterFunc(300*time.Millisecond, func() {
+					ctrl.menuBarPlugin.StartNativeController()
+				})
+			}
 		}
 		if opts.ShowWindow {
 			if w := app.MainWindow(); w != nil {
@@ -648,12 +673,39 @@ func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
 	if c.menuBarPlugin == nil {
 		return
 	}
+	// Run physical Cmd+Drag off the UI thread in desktop mode so the window stays responsive.
+	if !c.opts.SkipTray {
+		go func() {
+			note, err := c.menuBarPlugin.MoveLiveItem(itemID, toHidden)
+			if c.closed.Load() {
+				return
+			}
+			c.scope.Post(func() {
+				if c.closed.Load() {
+					return
+				}
+				c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+				if err != nil {
+					c.BannerNotice.Set(err.Error())
+					c.appendLog("顶栏移动未生效：" + err.Error())
+					return
+				}
+				c.BannerNotice.Set("")
+				if note != "" {
+					c.appendLog(note)
+				}
+			})
+		}()
+		return
+	}
+
 	note, err := c.menuBarPlugin.MoveLiveItem(itemID, toHidden)
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 	if err != nil {
 		c.BannerNotice.Set(err.Error())
 		return
 	}
-	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	c.BannerNotice.Set("")
 	if note != "" {
 		c.appendLog(note)
 	}
@@ -661,7 +713,7 @@ func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
 
 func (c *Controller) MenuBarHiddenCount() int {
 	st := c.MenuBarStatus.Get()
-	if len(st.LiveItems) > 0 {
+	if st.SeparatorFound || len(st.LiveItems) > 0 {
 		return len(st.HiddenLiveItems())
 	}
 	return len(c.MenuBarConfig.Get().HiddenItems)
@@ -669,7 +721,7 @@ func (c *Controller) MenuBarHiddenCount() int {
 
 func (c *Controller) MenuBarVisibleCount() int {
 	st := c.MenuBarStatus.Get()
-	if len(st.LiveItems) > 0 {
+	if st.SeparatorFound || len(st.LiveItems) > 0 {
 		return len(st.VisibleLiveItems())
 	}
 	return len(c.MenuBarConfig.Get().AlwaysVisible)
@@ -751,7 +803,15 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 		} else {
 			c.BannerNotice.Set("")
 		}
-		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+		st := c.keepAwakePlugin.Status()
+		c.KeepAwakeStatus.Set(st)
+		if !st.Active {
+			kc.Enabled = false
+			c.mu.Lock()
+			c.appCfg.SetKeepAwake(kc)
+			cfgCopy = c.appCfg
+			c.mu.Unlock()
+		}
 	}
 	c.KeepAwakeConfig.Set(kc)
 	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)

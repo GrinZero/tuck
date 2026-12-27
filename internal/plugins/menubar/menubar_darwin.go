@@ -17,7 +17,13 @@ var (
 	pollOnce         sync.Once
 )
 
-func registerNativeToggleCallback(fn func()) {
+type darwinNativeBackend struct{}
+
+func newDefaultNativeBackend() NativeBackend {
+	return darwinNativeBackend{}
+}
+
+func (darwinNativeBackend) RegisterToggleCallback(fn func()) {
 	nativeCallbackMu.Lock()
 	nativeCallbackFn = fn
 	nativeCallbackMu.Unlock()
@@ -45,12 +51,12 @@ func registerNativeToggleCallback(fn func()) {
 	}
 }
 
-func nativeSetMenuBarController(enabled, collapsed bool, style, trigger string) {
+func (darwinNativeBackend) SetController(enabled, collapsed bool, style, trigger string) {
 	sysbridge.MenuBarSetController(enabled, collapsed, style, trigger)
 }
 
-func nativeDiscoverMenuBarSnapshot() LiveSnapshot {
-	raw := sysbridge.MenuBarListItemsJSON()
+func (darwinNativeBackend) DiscoverSnapshot(includeIcons bool) LiveSnapshot {
+	raw := sysbridge.MenuBarListItemsJSONEx(includeIcons)
 	var snap LiveSnapshot
 	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
 		return snap
@@ -66,6 +72,10 @@ func nativeDiscoverMenuBarSnapshot() LiveSnapshot {
 	return snap
 }
 
-func nativeCmdDragMenuBarItem(fromX, toX int) error {
-	return sysbridge.MenuBarCmdDrag(fromX, toX)
+func (darwinNativeBackend) CmdDrag(fromX, fromY, toX, toY, steps int) error {
+	return sysbridge.MenuBarCmdDragEx(fromX, fromY, toX, toY, steps)
+}
+
+func (darwinNativeBackend) IsMouseInBar() bool {
+	return sysbridge.MenuBarIsMouseInBar()
 }

@@ -21,10 +21,14 @@ var (
 	fnIOPMRelease   func(assertionID uint32) int32
 	fnIOPSReadPower func(hasBattery, percent, onAC *int32)
 
-	fnMenuBarSetCtrl   func(enabled, collapsed int32, style, trigger string)
-	fnMenuBarListJSON  func() uintptr
-	fnMenuBarTrigSeq   func() uint64
+	fnMenuBarSetCtrl      func(enabled, collapsed int32, style, trigger string)
+	fnMenuBarSanitizePos  func()
+	fnMenuBarListJSON     func() uintptr
+	fnMenuBarListJSONEx   func(includeIcons int32) uintptr
+	fnMenuBarTrigSeq      func() uint64
+	fnMenuBarMouseInBar   func() int32
 	fnMenuBarCmdDrag      func(fromX, toX int32) int32
+	fnMenuBarCmdDragEx    func(fromX, fromY, toX, toY, steps int32) int32
 	fnCapturePreflight    func() int32
 	fnCaptureRequest      func() int32
 	fnCaptureListJSON     func() uintptr
@@ -104,9 +108,13 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnIOPMRelease, lib, "tuck_iopm_release")
 		purego.RegisterLibFunc(&fnIOPSReadPower, lib, "tuck_iops_read_power")
 		purego.RegisterLibFunc(&fnMenuBarSetCtrl, lib, "tuck_menubar_set_controller")
+		purego.RegisterLibFunc(&fnMenuBarSanitizePos, lib, "tuck_menubar_sanitize_positions")
 		purego.RegisterLibFunc(&fnMenuBarListJSON, lib, "tuck_menubar_list_items_json")
+		purego.RegisterLibFunc(&fnMenuBarListJSONEx, lib, "tuck_menubar_list_items_json_ex")
 		purego.RegisterLibFunc(&fnMenuBarTrigSeq, lib, "tuck_menubar_trigger_seq")
+		purego.RegisterLibFunc(&fnMenuBarMouseInBar, lib, "tuck_menubar_is_mouse_in_bar")
 		purego.RegisterLibFunc(&fnMenuBarCmdDrag, lib, "tuck_menubar_cmd_drag")
+		purego.RegisterLibFunc(&fnMenuBarCmdDragEx, lib, "tuck_menubar_cmd_drag_ex")
 		purego.RegisterLibFunc(&fnCapturePreflight, lib, "tuck_capture_preflight_access")
 		purego.RegisterLibFunc(&fnCaptureRequest, lib, "tuck_capture_request_access")
 		purego.RegisterLibFunc(&fnCaptureListJSON, lib, "tuck_capture_list_windows_json")
@@ -140,14 +148,20 @@ func cstrToGoAndFree(ptr uintptr) string {
 		}
 	}()
 	// Cap at 8MB so base64-encoded real menu bar PNG icons are never truncated.
-	var buf []byte
-	for i := uintptr(0); i < 8<<20; i++ {
-		b := *(*byte)(unsafe.Pointer(ptr + i))
-		if b == 0 {
+	// Measure C-string length first so we do a single allocation instead of ~20 append reallocations.
+	const maxLen = uintptr(8 << 20)
+	var n uintptr
+	for n < maxLen {
+		if *(*byte)(unsafe.Pointer(ptr + n)) == 0 {
 			break
 		}
-		buf = append(buf, b)
+		n++
 	}
+	if n == 0 {
+		return ""
+	}
+	buf := make([]byte, n)
+	copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n))
 	return string(buf)
 }
 
@@ -200,9 +214,23 @@ func MenuBarSetController(enabled, collapsed bool, style, trigger string) {
 	fnMenuBarSetCtrl(e, c, style, trigger)
 }
 
+func MenuBarSanitizePositions() {
+	if err := ensureLoaded(); err != nil || fnMenuBarSanitizePos == nil {
+		return
+	}
+	fnMenuBarSanitizePos()
+}
+
 func MenuBarListItemsJSON() string {
+	return MenuBarListItemsJSONEx(true)
+}
+
+func MenuBarListItemsJSONEx(includeIcons bool) string {
 	if err := ensureLoaded(); err != nil {
 		return `{"screen_capture_access":false,"accessibility_trusted":false,"items":[]}`
+	}
+	if fnMenuBarListJSONEx != nil {
+		return cstrToGoAndFree(fnMenuBarListJSONEx(boolToInt32(includeIcons)))
 	}
 	return cstrToGoAndFree(fnMenuBarListJSON())
 }
@@ -214,11 +242,27 @@ func MenuBarTriggerSeq() uint64 {
 	return fnMenuBarTrigSeq()
 }
 
+func MenuBarIsMouseInBar() bool {
+	if err := ensureLoaded(); err != nil || fnMenuBarMouseInBar == nil {
+		return false
+	}
+	return fnMenuBarMouseInBar() != 0
+}
+
 func MenuBarCmdDrag(fromX, toX int) error {
+	return MenuBarCmdDragEx(fromX, 16, toX, 16, 16)
+}
+
+func MenuBarCmdDragEx(fromX, fromY, toX, toY, steps int) error {
 	if err := ensureLoaded(); err != nil {
 		return err
 	}
-	rc := fnMenuBarCmdDrag(int32(fromX), int32(toX))
+	var rc int32
+	if fnMenuBarCmdDragEx != nil {
+		rc = fnMenuBarCmdDragEx(int32(fromX), int32(fromY), int32(toX), int32(toY), int32(steps))
+	} else {
+		rc = fnMenuBarCmdDrag(int32(fromX), int32(toX))
+	}
 	if rc != 0 {
 		return fmt.Errorf("cmd-drag returned %d", rc)
 	}
