@@ -6,6 +6,14 @@ import (
 	"github.com/GrinZero/tuck/internal/safety"
 )
 
+// WorkspaceTab identifies the active tool view in the main window.
+type WorkspaceTab string
+
+const (
+	TabSideChord WorkspaceTab = "side-chord"
+	TabMouseDPI  WorkspaceTab = "mouse-dpi"
+)
+
 // LaunchOptions configures how Tuck starts (used by main.go and tests).
 type LaunchOptions struct {
 	ConfigPath        string
@@ -16,6 +24,7 @@ type LaunchOptions struct {
 	SkipTray          bool
 	InitialAppearance core.Appearance // core.AppearanceSystem / Dark / Light
 	InitialExpand     GroupID         // Optional initial expanded drawer group
+	InitialTab        WorkspaceTab    // Optional initial workspace tab (default TabSideChord)
 	ConflictStatus    safety.ConflictDaemonStatus
 }
 
@@ -63,4 +72,44 @@ type SimResponse struct {
 	DryRun                  bool        `json:"dry_run"`
 	MiddleButtonPassthrough bool        `json:"middle_button_passthrough"`
 	Actions                 []SimAction `json:"actions"`
+}
+
+// DPIDevice mirrors one Logitech HID++ 2.0 mouse reported by plugin #2 (mouse-dpi).
+type DPIDevice struct {
+	DeviceKey      string `json:"device_key"`
+	ModelKey       string `json:"model_key"`
+	Product        string `json:"product"`
+	Manufacturer   string `json:"manufacturer"`
+	VendorIDHex    string `json:"vendor_id_hex"`
+	ProductIDHex   string `json:"product_id_hex"`
+	Transport      string `json:"transport"`
+	BatteryPercent *int   `json:"battery_percent,omitempty"`
+	IsM575         bool   `json:"is_m575"`
+	DeviceIndex    int    `json:"device_index"`
+	HIDPPSupported bool   `json:"hidpp_supported"`
+	FeatureIndex   int    `json:"feature_index"`
+	CurrentDPI     int    `json:"current_dpi"`
+	DefaultDPI     int    `json:"default_dpi"`
+	IsRange        bool   `json:"is_range"`
+	MinDPI         int    `json:"min_dpi"`
+	MaxDPI         int    `json:"max_dpi"`
+	Step           int    `json:"step"`
+	DiscreteDPIs   []int  `json:"discrete_dpis,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// DPIListResponse mirrors plugin #2's list_devices response JSON.
+type DPIListResponse struct {
+	Devices []DPIDevice `json:"devices"`
+}
+
+// DPISetResponse mirrors plugin #2's set_dpi response JSON.
+type DPISetResponse struct {
+	OK           bool       `json:"ok"`
+	RequestedDPI int        `json:"requested_dpi,omitempty"`
+	SnappedDPI   int        `json:"snapped_dpi,omitempty"`
+	AppliedDPI   int        `json:"applied_dpi,omitempty"`
+	PreviousDPI  int        `json:"previous_dpi,omitempty"`
+	Device       *DPIDevice `json:"device,omitempty"`
+	Error        string     `json:"error,omitempty"`
 }

@@ -95,3 +95,39 @@ func TestEnsureSaveAndHotReloadWatcher(t *testing.T) {
 		t.Fatal("timed out waiting for config.json hot reload")
 	}
 }
+
+func TestMouseDPIConfigDefaultsNormalizeAndPersist(t *testing.T) {
+	cfg := DefaultAppConfig()
+	md := cfg.MouseDPI()
+	if !md.Enabled {
+		t.Fatalf("MouseDPI should be enabled by default")
+	}
+	if md.AutoApplyOnLaunch {
+		t.Fatalf("AutoApplyOnLaunch must default to false for safe isolation")
+	}
+
+	md.AutoApplyOnLaunch = true
+	md.PreferredDPI = map[string]int{
+		" 046D:B027 ": 1100,
+		"invalid-low": 10,
+		"invalid-hi":  99999,
+		"":            800,
+	}
+	cfg.SetMouseDPI(md)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := SaveAtomic(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveAtomic failed: %v", err)
+	}
+	reloaded, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+	got := reloaded.MouseDPI()
+	if !got.AutoApplyOnLaunch {
+		t.Fatalf("expected AutoApplyOnLaunch=true after reload")
+	}
+	if len(got.PreferredDPI) != 1 || got.PreferredDPI["046D:B027"] != 1100 {
+		t.Fatalf("unexpected normalized PreferredDPI: %+v", got.PreferredDPI)
+	}
+}

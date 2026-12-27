@@ -25,6 +25,7 @@ func main() {
 		enableLiveHook = flag.Bool("enable-live-hook", false, "explicitly enable live side-button interception on startup (default false for safe isolation)")
 		appearanceFlag = flag.String("appearance", "system", "initial appearance: system, dark, or light")
 		expandFlag     = flag.String("expand", "", "initial expanded gesture group drawer: up, down, or chord")
+		tabFlag        = flag.String("tab", "side-chord", "initial workspace tab: side-chord or mouse-dpi")
 		windowHeight   = flag.Float64("window-height", 650, "initial settings window height in points")
 	)
 	flag.Parse()
@@ -72,6 +73,12 @@ func main() {
 		initExpand = uiapp.GroupChord
 	}
 
+	initTab := uiapp.TabSideChord
+	switch strings.ToLower(strings.TrimSpace(*tabFlag)) {
+	case "mouse-dpi", "dpi":
+		initTab = uiapp.TabMouseDPI
+	}
+
 	launchOpts := uiapp.LaunchOptions{
 		ConfigPath:        *configPath,
 		PluginDirs:        dirs,
@@ -80,6 +87,7 @@ func main() {
 		EnableLiveHook:    *enableLiveHook,
 		InitialAppearance: initAppearance,
 		InitialExpand:     initExpand,
+		InitialTab:        initTab,
 		ConflictStatus:    conflictStatus,
 	}
 

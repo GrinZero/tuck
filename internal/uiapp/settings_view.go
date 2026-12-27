@@ -349,9 +349,9 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 		),
 		// 3. Preview / Takeover segmented control (34pt)
 		modeSegmentedControl(ctrl, true, "tray-mode-"),
-		// 4. Plain status description (50pt)
+		// 4. Plain status description (42pt)
 		core.View{
-			Style: core.Style{Height: core.Pt(50), JustifyContent: core.JustifyCenter},
+			Style: core.Style{Height: core.Pt(42), JustifyContent: core.JustifyCenter},
 			Children: []core.Node{
 				core.Text{
 					TestID: "tray-status-desc",
@@ -373,7 +373,77 @@ func TrayPanelView(cx *core.Scope, ctrl *Controller, openSettings func()) core.N
 				},
 			},
 		},
-		// 5. Open settings footer row (48pt)
+		// 5. Compact Mouse DPI quick row (54pt)
+		hstackDyn(
+			func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				return core.Style{
+					Height:         core.Pt(54),
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Borders:        core.Edges{Top: 1},
+					BorderColor:    p.Line,
+				}
+			},
+			hstack(
+				core.Style{Gap: 9, AlignItems: core.AlignCenter},
+				lucideIcon(lucide.Gauge(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Blue }),
+				core.Text{
+					Content: "鼠标 DPI",
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+					},
+				},
+			),
+			core.Dynamic(func(*core.Scope) core.Node {
+				dev, ok := ctrl.SelectedDPIDevice()
+				if !ok || !dev.HIDPPSupported {
+					return core.Text{
+						Content: "未检测到",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+						},
+					}
+				}
+				stepBtn := func(svg *core.SVG, delta int, id string) core.Node {
+					return core.View{
+						TestID: id,
+						StyleFunc: func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{
+								Width:          core.Pt(26),
+								Height:         core.Pt(26),
+								CornerRadius:   7,
+								Background:     p.WellBg,
+								BorderWidth:    1,
+								BorderColor:    p.Line,
+								AlignItems:     core.AlignCenter,
+								JustifyContent: core.JustifyCenter,
+							}
+						},
+						OnPress: func(core.PressEvent) {
+							ctrl.StepSelectedDPI(delta)
+						},
+						Children: []core.Node{
+							lucideIcon(svg, 13, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+						},
+					}
+				}
+				return hstack(
+					core.Style{Gap: 8, AlignItems: core.AlignCenter},
+					stepBtn(lucide.Minus(), -1, "tray-dpi-minus"),
+					core.Text{
+						TestID:  "tray-dpi-value",
+						Content: fmt.Sprintf("%d DPI", dev.CurrentDPI),
+						StyleFunc: func() core.Style {
+							return core.Style{MinWidth: core.Pt(62), TextAlign: core.TextAlignCenter, FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+						},
+					},
+					stepBtn(lucide.Plus(), 1, "tray-dpi-plus"),
+				)
+			}),
+		),
+		// 6. Open settings footer row (48pt)
 		core.View{
 			TestID: "tray-open-settings",
 			StyleFunc: func() core.Style {
@@ -427,10 +497,96 @@ func SettingsRootView(cx *core.Scope, ctrl *Controller) core.Node {
 			hstack(
 				core.Style{FlexGrow: 1, Width: core.Pct(100)},
 				renderLeftWhaleStage(cx, ctrl),
-				renderRightWorkspace(cx, ctrl),
+				core.Show{
+					When: func() bool { return ctrl.ActiveTab.Get() == TabMouseDPI },
+					Then: func(rcx *core.Scope) core.Node {
+						return renderDPIWorkspace(rcx, ctrl)
+					},
+					Else: func(rcx *core.Scope) core.Node {
+						return renderRightWorkspace(rcx, ctrl)
+					},
+				},
 			),
 			renderToolboxPopover(cx, ctrl),
 			renderAdvancedSettingsSheet(cx, ctrl),
+		},
+	}
+}
+
+// renderWorkspaceTabSwitcher renders the compact centered top-bar pill switcher
+// ("鼠标侧键" | "鼠标 DPI") with WindowDragOff so clicks never drag the window.
+func renderWorkspaceTabSwitcher(ctrl *Controller) core.Node {
+	tabBtn := func(tab WorkspaceTab, label string, icon *core.SVG, testID string) core.Node {
+		return core.View{
+			TestID:  testID,
+			Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				active := ctrl.ActiveTab.Get() == tab
+				s := core.Style{
+					Direction:      core.Row,
+					Height:         core.Pt(28),
+					Padding:        core.Symmetric(0, 12),
+					CornerRadius:   7,
+					Gap:            6,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				}
+				if active {
+					s.Background = p.TabSelBg
+				}
+				return s
+			},
+			OnPress: func(core.PressEvent) {
+				ctrl.SetActiveTab(tab)
+			},
+			Children: []core.Node{
+				core.Icon{
+					SVG: icon,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						col := p.Hint
+						if ctrl.ActiveTab.Get() == tab {
+							col = p.Blue
+						}
+						return core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: col}
+					},
+				},
+				core.Text{
+					Content: label,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						col := p.Hint
+						w := core.FontWeightMedium
+						if ctrl.ActiveTab.Get() == tab {
+							col = p.Text
+							w = core.FontWeightSemibold
+						}
+						return core.Style{FontSize: 13, FontWeight: w, Color: col}
+					},
+				},
+			},
+		}
+	}
+
+	return core.View{
+		Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			return core.Style{
+				Direction:    core.Row,
+				Padding:      core.All(3),
+				CornerRadius: 10,
+				Background:   p.WellBg,
+				BorderWidth:  1,
+				BorderColor:  p.Line,
+				Gap:          2,
+				AlignItems:   core.AlignCenter,
+			}
+		},
+		Children: []core.Node{
+			tabBtn(TabSideChord, "鼠标侧键", lucide.MousePointer2(), "tab-side-chord"),
+			tabBtn(TabMouseDPI, "鼠标 DPI", lucide.Gauge(), "tab-mouse-dpi"),
 		},
 	}
 }
@@ -480,7 +636,14 @@ func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
 					},
 				},
 			),
-			// Flexible drag spacer
+			// Flexible left drag spacer
+			core.View{
+				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
+				Style:   core.Style{FlexGrow: 1, Height: core.Pct(100)},
+			},
+			// Centered workspace pill switcher: Side-Buttons | Mouse DPI
+			renderWorkspaceTabSwitcher(ctrl),
+			// Flexible right drag spacer
 			core.View{
 				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
 				Style:   core.Style{FlexGrow: 1, Height: core.Pct(100)},
@@ -687,41 +850,51 @@ func renderLeftWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 							core.Text{
 								TestID: "stage-device-name",
 								ContentFunc: func() string {
-									if d, ok := ctrl.PrimaryDevice(); ok {
-										return d.Product
-									}
-									return "未检测到鼠标"
+									prod, _, _, _ := ctrl.StageDeviceDisplay()
+									return prod
 								},
 								StyleFunc: func() core.Style {
 									return core.Style{FontSize: 21, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 								},
 							},
-							hstack(
-								core.Style{Gap: 7, AlignItems: core.AlignCenter},
-								core.View{
-									StyleFunc: func() core.Style {
-										p := paletteFor(ctrl.IsDark.Get())
-										_, ok := ctrl.PrimaryDevice()
-										col := p.Hint
-										if ok {
-											col = p.Connected
-										}
-										return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: col}
+							core.View{
+								TestID: "stage-device-status-pill",
+								Style:  core.Style{Direction: core.Row, Gap: 7, AlignItems: core.AlignCenter},
+								OnPress: func(core.PressEvent) {
+									if ctrl.ActiveTab.Get() == TabSideChord {
+										ctrl.SetActiveTab(TabMouseDPI)
+									}
+								},
+								Children: []core.Node{
+									core.View{
+										StyleFunc: func() core.Style {
+											p := paletteFor(ctrl.IsDark.Get())
+											_, _, _, ok := ctrl.StageDeviceDisplay()
+											col := p.Hint
+											if ok {
+												col = p.Connected
+											}
+											return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: col}
+										},
+									},
+									core.Text{
+										TestID: "stage-device-status",
+										ContentFunc: func() string {
+											_, transport, liveDPI, ok := ctrl.StageDeviceDisplay()
+											if !ok {
+												return transport
+											}
+											if liveDPI > 0 {
+												return fmt.Sprintf("%s · %d DPI", transport, liveDPI)
+											}
+											return transport
+										},
+										StyleFunc: func() core.Style {
+											return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+										},
 									},
 								},
-								core.Text{
-									TestID: "stage-device-status",
-									ContentFunc: func() string {
-										if d, ok := ctrl.PrimaryDevice(); ok {
-											return FriendlyTransport(d.Transport)
-										}
-										return "仍可预览与试按手势"
-									},
-									StyleFunc: func() core.Style {
-										return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
-									},
-								},
-							),
+							},
 						},
 					},
 					// Clickable hotspots aligned over the 3D keycaps + bottom labels
@@ -740,10 +913,21 @@ func renderLeftWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 							Gap:            6,
 						},
 						Children: []core.Node{
-							lucideIcon(lucide.MousePointerClick(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+							core.Show{
+								When: func() bool { return ctrl.ActiveTab.Get() == TabMouseDPI },
+								Then: func(*core.Scope) core.Node {
+									return lucideIcon(lucide.Gauge(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid })
+								},
+								Else: func(*core.Scope) core.Node {
+									return lucideIcon(lucide.MousePointerClick(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid })
+								},
+							},
 							core.Text{
 								TestID: "stage-guide-text",
 								ContentFunc: func() string {
+									if ctrl.ActiveTab.Get() == TabMouseDPI {
+										return "HID++ 2.0 直连读写硬件灵敏度"
+									}
 									if g := ctrl.ExpandedGroup.Get(); g != GroupNone {
 										return "正在编辑" + GroupTitle(g)
 									}
@@ -1462,16 +1646,20 @@ func renderToolboxPopover(_ *core.Scope, ctrl *Controller) core.Node {
 					},
 					hstack(
 						core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-						hstack(
-							core.Style{Gap: 8, AlignItems: core.AlignCenter},
-							sideButtonsGlyph(ctrl, true, true),
-							core.Text{
-								Content: "鼠标侧键",
-								StyleFunc: func() core.Style {
-									return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+						core.View{
+							TestID:  "toolbox-item-side-chord",
+							Style:   core.Style{Direction: core.Row, Gap: 8, AlignItems: core.AlignCenter},
+							OnPress: func(core.PressEvent) { ctrl.SetActiveTab(TabSideChord) },
+							Children: []core.Node{
+								sideButtonsGlyph(ctrl, true, true),
+								core.Text{
+									Content: "鼠标侧键",
+									StyleFunc: func() core.Style {
+										return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+									},
 								},
 							},
-						),
+						},
 						ui.Switch{
 							TestID:   "toolbox-switch-side",
 							Checked:  func() bool { return ctrl.SideConfig.Get().Enabled },
@@ -1479,6 +1667,39 @@ func renderToolboxPopover(_ *core.Scope, ctrl *Controller) core.Node {
 							Label:    "启用鼠标侧键",
 						},
 					),
+					core.View{
+						TestID:  "toolbox-item-mouse-dpi",
+						Style:   core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Padding: core.Symmetric(2, 0)},
+						OnPress: func(core.PressEvent) { ctrl.SetActiveTab(TabMouseDPI) },
+						Children: []core.Node{
+							hstack(
+								core.Style{Gap: 8, AlignItems: core.AlignCenter},
+								core.View{
+									Style: core.Style{Width: core.Pt(22), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+									Children: []core.Node{
+										lucideIcon(lucide.Gauge(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Blue }),
+									},
+								},
+								core.Text{
+									Content: "鼠标 DPI",
+									StyleFunc: func() core.Style {
+										return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+									},
+								},
+							),
+							core.Text{
+								ContentFunc: func() string {
+									if d, ok := ctrl.SelectedDPIDevice(); ok && d.HIDPPSupported && d.CurrentDPI > 0 {
+										return fmt.Sprintf("%d DPI", d.CurrentDPI)
+									}
+									return "HID++ 2.0"
+								},
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Blue}
+								},
+							},
+						},
+					},
 					core.View{
 						StyleFunc: func() core.Style {
 							return core.Style{Height: core.Pt(1), Background: paletteFor(ctrl.IsDark.Get()).Line}
@@ -1642,11 +1863,15 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 						},
 						core.Text{
 							ContentFunc: func() string {
+								if d, ok := ctrl.SelectedDPIDevice(); ok && d.HIDPPSupported {
+									return fmt.Sprintf("外设：%s（%s · VID %s / PID %s · 当前 %d DPI）",
+										d.Product, d.Transport, d.VendorIDHex, d.ProductIDHex, d.CurrentDPI)
+								}
 								if d, ok := ctrl.PrimaryDevice(); ok {
-									return fmt.Sprintf("只读外设：%s（%s · VID %s / PID %s · 不修改硬件 DPI）",
+									return fmt.Sprintf("外设：%s（%s · VID %s / PID %s · 侧键探测只读）",
 										d.Product, d.Transport, d.VendorIDHex, d.ProductIDHex)
 								}
-								return "只读外设：未检测到外部鼠标（不修改硬件 DPI）"
+								return "外设：未检测到外部鼠标"
 							},
 							StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Mid} },
 						},

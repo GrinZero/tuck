@@ -2,49 +2,60 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PLUGIN_DIR="$ROOT_DIR/plugins/side-chord"
-INCLUDE_DIR="$PLUGIN_DIR/include"
 
-# Ensure nsgo_nativeext.h is up to date from the pinned go.mod module when available.
+NSGO_HEADER=""
 if command -v go >/dev/null 2>&1; then
   NSGO_DIR="$(GOTOOLCHAIN=go1.27.5 go list -m -f '{{.Dir}}' github.com/nsgo-dev/nsgo 2>/dev/null || true)"
   if [[ -n "$NSGO_DIR" && -f "$NSGO_DIR/nativeext/include/nsgo_nativeext.h" ]]; then
-    mkdir -p "$INCLUDE_DIR"
-    install -m 644 "$NSGO_DIR/nativeext/include/nsgo_nativeext.h" "$INCLUDE_DIR/nsgo_nativeext.h"
+    NSGO_HEADER="$NSGO_DIR/nativeext/include/nsgo_nativeext.h"
   fi
 fi
 
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
   TARGET_KEY="macos_arm64"
-  LIB_REL="lib/macos-arm64/libside_chord.dylib"
+  ARCH_DIR="macos-arm64"
 else
   TARGET_KEY="macos_x64"
-  LIB_REL="lib/macos-x64/libside_chord.dylib"
+  ARCH_DIR="macos-x64"
 fi
 
-OUT_PATH="$PLUGIN_DIR/$LIB_REL"
-mkdir -p "$(dirname "$OUT_PATH")"
+sync_header() {
+  local inc_dir="$1"
+  mkdir -p "$inc_dir"
+  if [[ -n "$NSGO_HEADER" ]]; then
+    install -m 644 "$NSGO_HEADER" "$inc_dir/nsgo_nativeext.h"
+  fi
+}
+
+# 1. Build Plugin #1: side-chord
+SIDE_DIR="$ROOT_DIR/plugins/side-chord"
+SIDE_INC="$SIDE_DIR/include"
+sync_header "$SIDE_INC"
+
+SIDE_REL="lib/${ARCH_DIR}/libside_chord.dylib"
+SIDE_OUT="$SIDE_DIR/$SIDE_REL"
+mkdir -p "$(dirname "$SIDE_OUT")"
 
 clang -shared -fPIC -O2 -fobjc-arc \
   -Wall -Wextra -Werror \
-  -I"$INCLUDE_DIR" \
-  -I"$PLUGIN_DIR/src" \
+  -I"$SIDE_INC" \
+  -I"$SIDE_DIR/src" \
   -framework Foundation \
   -framework CoreFoundation \
   -framework CoreGraphics \
   -framework ApplicationServices \
   -framework IOKit \
   -install_name "@rpath/libside_chord.dylib" \
-  -o "$OUT_PATH" \
-  "$PLUGIN_DIR/src/chord_fsm.c" \
-  "$PLUGIN_DIR/src/hid_probe.m" \
-  "$PLUGIN_DIR/src/event_tap.m" \
-  "$PLUGIN_DIR/src/plugin_entry.m"
+  -o "$SIDE_OUT" \
+  "$SIDE_DIR/src/chord_fsm.c" \
+  "$SIDE_DIR/src/hid_probe.m" \
+  "$SIDE_DIR/src/event_tap.m" \
+  "$SIDE_DIR/src/plugin_entry.m"
 
-SHA256="$(shasum -a 256 "$OUT_PATH" | awk '{print $1}')"
+SIDE_SHA="$(shasum -a 256 "$SIDE_OUT" | awk '{print $1}')"
 
-cat > "$PLUGIN_DIR/nsgo-extension.yaml" <<EOF
+cat > "$SIDE_DIR/nsgo-extension.yaml" <<EOF
 schema_version: 1
 id: dev.grinzero.tuck.side-chord
 name: 双侧键 3×2 和弦引擎
@@ -62,10 +73,60 @@ capabilities:
     - resources
 targets:
   ${TARGET_KEY}:
-    path: ${LIB_REL}
+    path: ${SIDE_REL}
     format: dylib
-    sha256: "${SHA256}"
+    sha256: "${SIDE_SHA}"
 EOF
 
-echo "Built $OUT_PATH"
-echo "Manifest updated: $PLUGIN_DIR/nsgo-extension.yaml (sha256=${SHA256})"
+echo "Built $SIDE_OUT"
+echo "Manifest updated: $SIDE_DIR/nsgo-extension.yaml (sha256=${SIDE_SHA})"
+
+# 2. Build Plugin #2: mouse-dpi (HID++ 2.0)
+DPI_DIR="$ROOT_DIR/plugins/mouse-dpi"
+DPI_INC="$DPI_DIR/include"
+sync_header "$DPI_INC"
+
+DPI_REL="lib/${ARCH_DIR}/libmouse_dpi.dylib"
+DPI_OUT="$DPI_DIR/$DPI_REL"
+mkdir -p "$(dirname "$DPI_OUT")"
+
+clang -shared -fPIC -O2 -fobjc-arc \
+  -Wall -Wextra -Werror \
+  -I"$DPI_INC" \
+  -I"$DPI_DIR/src" \
+  -framework Foundation \
+  -framework CoreFoundation \
+  -framework IOKit \
+  -install_name "@rpath/libmouse_dpi.dylib" \
+  -o "$DPI_OUT" \
+  "$DPI_DIR/src/hidpp20.c" \
+  "$DPI_DIR/src/hid_transport.m" \
+  "$DPI_DIR/src/plugin_entry.m"
+
+DPI_SHA="$(shasum -a 256 "$DPI_OUT" | awk '{print $1}')"
+
+cat > "$DPI_DIR/nsgo-extension.yaml" <<EOF
+schema_version: 1
+id: dev.grinzero.tuck.mouse-dpi
+name: 鼠标 DPI（HID++ 2.0）
+version: 0.1.0
+abi:
+  major: 1
+  minor: 0
+unload_policy: resident
+capabilities:
+  required:
+    - host_service
+  optional:
+    - log
+    - engine_post
+    - resources
+targets:
+  ${TARGET_KEY}:
+    path: ${DPI_REL}
+    format: dylib
+    sha256: "${DPI_SHA}"
+EOF
+
+echo "Built $DPI_OUT"
+echo "Manifest updated: $DPI_DIR/nsgo-extension.yaml (sha256=${DPI_SHA})"

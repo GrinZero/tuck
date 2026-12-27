@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nsgo-dev/nsgo"
@@ -35,12 +36,15 @@ type Controller struct {
 	appCfg        config.AppConfig
 	frontmostSnap plugin.FrontmostSnapshot
 	trialTimer    *time.Timer
+	closed        atomic.Bool
+	autoApplied   bool
 
 	// Appearance state synced across main window, 3D stage, and tray panel.
 	Appearance *core.Signal[core.Appearance]
 	IsDark     *core.Signal[bool]
 
 	// Spatial UI & 3D interaction signals
+	ActiveTab     *core.Signal[WorkspaceTab]
 	ExpandedGroup *core.Signal[GroupID]
 	HoverMask     *core.Signal[int]
 	TrialMask     *core.Signal[int]
@@ -59,6 +63,15 @@ type Controller struct {
 	BannerNotice     *core.Signal[string]
 	ActivityLog      *core.Signal[[]string]
 	ConfigReloadNote *core.Signal[string]
+
+	// Mouse DPI (HID++ 2.0) reactive signals
+	DPIConfig      *core.Signal[config.MouseDPIConfig]
+	DPIDevices     *core.Signal[[]DPIDevice]
+	SelectedDPIKey *core.Signal[string]
+	DraftDPI       *core.Signal[float64]
+	DPIBusy        *core.Signal[bool]
+	DPIStatusNote  *core.Signal[string]
+	DPIErrorNote   *core.Signal[string]
 
 	// Editable draft state for the currently expanded group drawer (L2)
 	DraftTapKind  *core.Signal[config.SlotKind]
@@ -84,6 +97,12 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		cfg.SetSideChord(sc)
 	}
 	sc := cfg.SideChord()
+	md := cfg.MouseDPI()
+
+	initTab := opts.InitialTab
+	if initTab != TabMouseDPI {
+		initTab = TabSideChord
+	}
 
 	initAppearance := opts.InitialAppearance
 	initDark := true
@@ -106,6 +125,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		appCfg:           cfg,
 		Appearance:       core.NewSignal(cx, initAppearance),
 		IsDark:           core.NewSignal(cx, initDark),
+		ActiveTab:        core.NewSignal(cx, initTab),
 		ExpandedGroup:    core.NewSignal(cx, GroupNone),
 		HoverMask:        core.NewSignal(cx, 0),
 		TrialMask:        core.NewSignal(cx, 0),
@@ -122,6 +142,13 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		BannerNotice:     core.NewSignal(cx, ""),
 		ActivityLog:      core.NewSignalFunc(cx, []string(nil), slices.Equal),
 		ConfigReloadNote: core.NewSignal(cx, fmt.Sprintf("配置文件：%s", opts.ConfigPath)),
+		DPIConfig:        core.NewSignalFunc(cx, md, func(a, b config.MouseDPIConfig) bool { return false }),
+		DPIDevices:       core.NewSignalFunc(cx, []DPIDevice(nil), func(a, b []DPIDevice) bool { return false }),
+		SelectedDPIKey:   core.NewSignal(cx, ""),
+		DraftDPI:         core.NewSignal(cx, 400.0),
+		DPIBusy:          core.NewSignal(cx, false),
+		DPIStatusNote:    core.NewSignal(cx, "正在通过 HID++ 2.0 读取鼠标硬件灵敏度…"),
+		DPIErrorNote:     core.NewSignal(cx, ""),
 		DraftTapKind:     core.NewSignal(cx, config.SlotKindKey),
 		DraftTapKey:      core.NewSignal(cx, "return"),
 		DraftHoldKind:    core.NewSignal(cx, config.SlotKindHold),
@@ -176,6 +203,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.refreshPlugins()
 	c.RefreshSideChordStatus()
 	c.ProbeDevices()
+	c.RefreshDPIDevices()
 	c.RefreshPermissions()
 	c.RefreshFrontmostApp()
 
@@ -215,6 +243,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	}()
 
 	cx.Cleanup(func() {
+		c.closed.Store(true)
 		close(stopPoll)
 		c.mu.Lock()
 		if c.trialTimer != nil {
@@ -258,7 +287,7 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 func (c *Controller) setupTray(app *core.Scope) {
 	panel := desktop.OpenPanel(app, desktop.PanelOptions{
 		Width:      320,
-		Height:     246,
+		Height:     306,
 		HideOnBlur: true,
 	}, func(cx *core.Scope) core.Node {
 		return TrayPanelView(cx, c, func() {
@@ -363,6 +392,354 @@ func (c *Controller) PrimaryDevice() (HIDDevice, bool) {
 	return devs[0], true
 }
 
+// SetActiveTab switches the right-side workspace between Side-Buttons and Mouse DPI.
+func (c *Controller) SetActiveTab(tab WorkspaceTab) {
+	if tab != TabMouseDPI {
+		tab = TabSideChord
+	}
+	c.ShowToolbox.Set(false)
+	c.ShowSettings.Set(false)
+	if tab == TabMouseDPI {
+		c.ExpandedGroup.Set(GroupNone)
+		c.HoverMask.Set(0)
+	}
+	c.ActiveTab.Set(tab)
+}
+
+// SelectedDPIDevice returns the currently selected HID++ 2.0 mouse (or the first one available).
+func (c *Controller) SelectedDPIDevice() (DPIDevice, bool) {
+	devs := c.DPIDevices.Get()
+	if len(devs) == 0 {
+		return DPIDevice{}, false
+	}
+	sel := c.SelectedDPIKey.Get()
+	for _, d := range devs {
+		if d.DeviceKey == sel {
+			return d, true
+		}
+	}
+	return devs[0], true
+}
+
+// StageDeviceDisplay returns the product name, transport text, and optional live DPI
+// to display above the left 3D whale stage.
+func (c *Controller) StageDeviceDisplay() (product string, transport string, liveDPI int, connected bool) {
+	if c.ActiveTab.Get() == TabMouseDPI {
+		if d, ok := c.SelectedDPIDevice(); ok {
+			dpi := 0
+			if d.HIDPPSupported && d.CurrentDPI > 0 {
+				dpi = d.CurrentDPI
+			}
+			return d.Product, FriendlyTransport(d.Transport), dpi, true
+		}
+	}
+	if d, ok := c.PrimaryDevice(); ok {
+		dpi := 0
+		for _, dd := range c.DPIDevices.Get() {
+			if dd.HIDPPSupported && dd.CurrentDPI > 0 &&
+				(dd.Product == d.Product || (dd.VendorIDHex == d.VendorIDHex && dd.ProductIDHex == d.ProductIDHex)) {
+				dpi = dd.CurrentDPI
+				break
+			}
+		}
+		return d.Product, FriendlyTransport(d.Transport), dpi, true
+	}
+	if d, ok := c.SelectedDPIDevice(); ok {
+		dpi := 0
+		if d.HIDPPSupported && d.CurrentDPI > 0 {
+			dpi = d.CurrentDPI
+		}
+		return d.Product, FriendlyTransport(d.Transport), dpi, true
+	}
+	return "未检测到鼠标", "仍可预览与试按手势", 0, false
+}
+
+// SelectDPIDevice switches the active mouse in the Mouse DPI workspace.
+func (c *Controller) SelectDPIDevice(deviceKey string) {
+	devs := c.DPIDevices.Get()
+	for _, d := range devs {
+		if d.DeviceKey == deviceKey {
+			c.SelectedDPIKey.Set(d.DeviceKey)
+			if d.HIDPPSupported && d.CurrentDPI > 0 {
+				c.DraftDPI.Set(float64(d.CurrentDPI))
+				c.DPIErrorNote.Set("")
+				c.DPIStatusNote.Set("已通过 HID++ 2.0 直连读取硬件档位，无需安装 Logi Options+。")
+			} else if d.Error != "" {
+				c.DPIErrorNote.Set(d.Error)
+			}
+			return
+		}
+	}
+}
+
+// RefreshDPIDevices queries live Logitech HID++ 2.0 mice asynchronously without blocking the UI.
+func (c *Controller) RefreshDPIDevices() {
+	if c.DPIBusy.Get() {
+		return
+	}
+	c.DPIBusy.Set(true)
+	c.DPIErrorNote.Set("")
+	c.DPIStatusNote.Set("正在通过 HID++ 2.0 读取鼠标硬件灵敏度…")
+	go func() {
+		out, err := c.manager.Invoke(brand.MouseDPIPluginID, "list_devices", nil)
+		if c.closed.Load() {
+			return
+		}
+		c.scope.Post(func() {
+			if c.closed.Load() {
+				return
+			}
+			c.applyDPIListResult(out, err)
+		})
+	}()
+}
+
+// RefreshDPIDevicesSync synchronously refreshes HID++ 2.0 devices (used in deterministic tests).
+func (c *Controller) RefreshDPIDevicesSync() {
+	out, err := c.manager.Invoke(brand.MouseDPIPluginID, "list_devices", nil)
+	c.applyDPIListResult(out, err)
+}
+
+func (c *Controller) applyDPIListResult(out []byte, err error) {
+	c.DPIBusy.Set(false)
+	if err != nil {
+		c.DPIErrorNote.Set("读取鼠标 DPI 失败：" + err.Error())
+		c.DPIStatusNote.Set("HID++ 2.0 读取未完成，请确认蓝牙连接或点击重新读取。")
+		c.appendLog("鼠标 DPI 读取失败：" + err.Error())
+		return
+	}
+	var resp DPIListResponse
+	if uerr := json.Unmarshal(out, &resp); uerr != nil {
+		c.DPIErrorNote.Set("DPI 数据解析失败：" + uerr.Error())
+		return
+	}
+	c.DPIDevices.Set(resp.Devices)
+	if len(resp.Devices) == 0 {
+		c.SelectedDPIKey.Set("")
+		c.DPIErrorNote.Set("")
+		c.DPIStatusNote.Set("未检测到支持 HID++ 2.0 的罗技鼠标，请确认蓝牙已连接或轻移鼠标唤醒。")
+		return
+	}
+
+	curSel := c.SelectedDPIKey.Get()
+	chosen := resp.Devices[0]
+	for _, d := range resp.Devices {
+		if d.DeviceKey == curSel {
+			chosen = d
+			break
+		}
+	}
+	c.SelectedDPIKey.Set(chosen.DeviceKey)
+	if chosen.HIDPPSupported && chosen.CurrentDPI > 0 {
+		c.DraftDPI.Set(float64(chosen.CurrentDPI))
+		c.DPIErrorNote.Set("")
+		c.DPIStatusNote.Set("已通过 HID++ 2.0 直连读取硬件档位，无需安装 Logi Options+。")
+		c.appendLog(fmt.Sprintf("已读取 %s 硬件 DPI：%d", chosen.Product, chosen.CurrentDPI))
+	} else {
+		c.DPIErrorNote.Set(chosen.Error)
+		c.DPIStatusNote.Set("设备已连接，但当前未返回可调 DPI 信息（可轻移鼠标唤醒后重试）。")
+	}
+
+	// Optional opt-in auto-apply on startup (OFF by default for safe isolation).
+	c.mu.Lock()
+	shouldAuto := !c.autoApplied && c.appCfg.MouseDPI().AutoApplyOnLaunch
+	var autoTargets []struct {
+		key string
+		dpi int
+	}
+	if shouldAuto {
+		c.autoApplied = true
+		prefs := c.appCfg.MouseDPI().PreferredDPI
+		for _, d := range resp.Devices {
+			if !d.HIDPPSupported {
+				continue
+			}
+			pref := prefs[d.DeviceKey]
+			if pref == 0 {
+				pref = prefs[d.ModelKey]
+			}
+			if pref > 0 {
+				snapped := SnapDPIFor(d, pref)
+				if snapped != d.CurrentDPI {
+					autoTargets = append(autoTargets, struct {
+						key string
+						dpi int
+					}{key: d.DeviceKey, dpi: snapped})
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if len(autoTargets) > 0 {
+		t := autoTargets[0]
+		c.ApplyDPIForDevice(t.key, t.dpi, false)
+	}
+}
+
+// ApplyDraftDPI writes the current DraftDPI to the selected mouse via HID++ 2.0.
+func (c *Controller) ApplyDraftDPI() {
+	dev, ok := c.SelectedDPIDevice()
+	if !ok || !dev.HIDPPSupported {
+		return
+	}
+	target := SnapDPIFor(dev, int(c.DraftDPI.Get()+0.5))
+	c.DraftDPI.Set(float64(target))
+	c.ApplyDPIForDevice(dev.DeviceKey, target, true)
+}
+
+// ApplyPresetDPI immediately applies a clicked preset DPI to the selected mouse.
+func (c *Controller) ApplyPresetDPI(dpi int) {
+	dev, ok := c.SelectedDPIDevice()
+	if !ok || !dev.HIDPPSupported {
+		return
+	}
+	snapped := SnapDPIFor(dev, dpi)
+	c.DraftDPI.Set(float64(snapped))
+	c.ApplyDPIForDevice(dev.DeviceKey, snapped, true)
+}
+
+// StepSelectedDPI adjusts the selected mouse DPI by deltaSteps * hardware step and applies immediately.
+func (c *Controller) StepSelectedDPI(deltaSteps int) {
+	dev, ok := c.SelectedDPIDevice()
+	if !ok || !dev.HIDPPSupported {
+		return
+	}
+	var target int
+	if dev.IsRange && dev.Step > 0 {
+		target = SnapDPIFor(dev, dev.CurrentDPI+deltaSteps*dev.Step)
+	} else if len(dev.DiscreteDPIs) > 0 {
+		idx := 0
+		for i, v := range dev.DiscreteDPIs {
+			if v == dev.CurrentDPI {
+				idx = i
+				break
+			}
+		}
+		next := idx + deltaSteps
+		if next < 0 {
+			next = 0
+		}
+		if next >= len(dev.DiscreteDPIs) {
+			next = len(dev.DiscreteDPIs) - 1
+		}
+		target = dev.DiscreteDPIs[next]
+	} else {
+		target = dev.CurrentDPI + deltaSteps*100
+	}
+	if target == dev.CurrentDPI {
+		return
+	}
+	c.DraftDPI.Set(float64(target))
+	c.ApplyDPIForDevice(dev.DeviceKey, target, true)
+}
+
+// ResetSelectedDPIDefault restores the selected mouse to its hardware default DPI.
+func (c *Controller) ResetSelectedDPIDefault() {
+	dev, ok := c.SelectedDPIDevice()
+	if !ok || !dev.HIDPPSupported {
+		return
+	}
+	defDPI := dev.DefaultDPI
+	if defDPI <= 0 {
+		defDPI = SnapDPIFor(dev, 400)
+	}
+	c.DraftDPI.Set(float64(defDPI))
+	c.ApplyDPIForDevice(dev.DeviceKey, defDPI, true)
+}
+
+// ApplyDPIForDevice writes DPI to hardware via plugin #2 asynchronously and verifies readback.
+func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) {
+	if c.DPIBusy.Get() {
+		return
+	}
+	c.DPIBusy.Set(true)
+	c.DPIErrorNote.Set("")
+	c.DPIStatusNote.Set(fmt.Sprintf("正在写入 %d DPI 并回读硬件校验…", dpi))
+
+	payload, _ := json.Marshal(map[string]any{
+		"device_key": deviceKey,
+		"dpi":        dpi,
+	})
+	go func() {
+		out, err := c.manager.Invoke(brand.MouseDPIPluginID, "set_dpi", payload)
+		if c.closed.Load() {
+			return
+		}
+		c.scope.Post(func() {
+			if c.closed.Load() {
+				return
+			}
+			c.DPIBusy.Set(false)
+			if err != nil {
+				c.DPIErrorNote.Set("写入 DPI 失败：" + err.Error())
+				c.DPIStatusNote.Set("写入未生效，请轻移鼠标唤醒后重试。")
+				c.appendLog("写入鼠标 DPI 失败：" + err.Error())
+				return
+			}
+			var resp DPISetResponse
+			if uerr := json.Unmarshal(out, &resp); uerr != nil {
+				c.DPIErrorNote.Set("写入结果解析失败：" + uerr.Error())
+				return
+			}
+			if !resp.OK {
+				c.DPIErrorNote.Set(resp.Error)
+				c.DPIStatusNote.Set("硬件拒绝或未响应，请轻移鼠标唤醒后重试。")
+				c.appendLog("写入鼠标 DPI 失败：" + resp.Error)
+				return
+			}
+			if resp.Device != nil {
+				updated := slices.Clone(c.DPIDevices.Get())
+				replaced := false
+				for i := range updated {
+					if updated[i].DeviceKey == resp.Device.DeviceKey {
+						updated[i] = *resp.Device
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					updated = append(updated, *resp.Device)
+				}
+				c.DPIDevices.Set(updated)
+				if c.SelectedDPIKey.Get() == "" || c.SelectedDPIKey.Get() == resp.Device.DeviceKey {
+					c.SelectedDPIKey.Set(resp.Device.DeviceKey)
+					c.DraftDPI.Set(float64(resp.AppliedDPI))
+				}
+				c.DPIErrorNote.Set("")
+				c.DPIStatusNote.Set(fmt.Sprintf("已写入 %s 硬件 DPI：%d（已回读确认）", resp.Device.Product, resp.AppliedDPI))
+				c.appendLog(fmt.Sprintf("已设置 %s 硬件 DPI：%d → %d", resp.Device.Product, resp.PreviousDPI, resp.AppliedDPI))
+
+				if persist {
+					c.mu.Lock()
+					md := c.appCfg.MouseDPI()
+					if md.PreferredDPI == nil {
+						md.PreferredDPI = map[string]int{}
+					}
+					md.PreferredDPI[resp.Device.DeviceKey] = resp.AppliedDPI
+					md.PreferredDPI[resp.Device.ModelKey] = resp.AppliedDPI
+					c.appCfg.SetMouseDPI(md)
+					cfgCopy := c.appCfg
+					c.mu.Unlock()
+					c.commitConfig(cfgCopy, fmt.Sprintf("已记录 %s 常用档位 %d DPI", resp.Device.Product, resp.AppliedDPI))
+				}
+			}
+		})
+	}()
+}
+
+// ToggleDPIAutoApply updates whether Tuck reapplies saved DPI preferences on startup.
+func (c *Controller) ToggleDPIAutoApply(enable bool) {
+	c.mu.Lock()
+	md := c.appCfg.MouseDPI()
+	md.AutoApplyOnLaunch = enable
+	c.appCfg.SetMouseDPI(md)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+
+	c.commitConfig(cfgCopy, fmt.Sprintf("启动自动应用 DPI 已%s", boolText(enable, "开启", "关闭")))
+}
+
 // SetAppearance updates the root NSGo appearance across all windows & panels.
 func (c *Controller) SetAppearance(a core.Appearance) {
 	c.Appearance.Set(a)
@@ -401,6 +778,7 @@ func (c *Controller) ExpandGroup(g GroupID) {
 		c.ExpandedGroup.Set(GroupNone)
 		return
 	}
+	c.ActiveTab.Set(TabSideChord)
 	c.ShowSettings.Set(false)
 	c.ShowToolbox.Set(false)
 	sc := c.SideConfig.Get()
@@ -644,6 +1022,7 @@ func (c *Controller) ReloadConfigFromDisk() {
 
 func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	sc := cfg.SideChord()
+	md := cfg.MouseDPI()
 	if c.opts.ConflictStatus.Detected {
 		sc.LiveCapture = false
 		cfg.SetSideChord(sc)
@@ -653,6 +1032,7 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.mu.Unlock()
 
 	c.SideConfig.Set(sc)
+	c.DPIConfig.Set(md)
 	if g := c.ExpandedGroup.Get(); g != GroupNone {
 		c.ExpandGroup(g)
 	}
@@ -675,7 +1055,9 @@ func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
 		c.watcher.MarkSaved(cfg)
 	}
 	sc := cfg.SideChord()
+	md := cfg.MouseDPI()
 	c.SideConfig.Set(sc)
+	c.DPIConfig.Set(md)
 	if err := c.manager.ApplyAppConfig(cfg); err != nil {
 		c.BannerNotice.Set("配置应用提示：" + err.Error())
 	} else {

@@ -193,6 +193,42 @@ func (c *SideChordConfig) Normalize() {
 	}
 }
 
+// MouseDPIConfig configures plugin #2 (HID++ 2.0 hardware DPI controller).
+type MouseDPIConfig struct {
+	Enabled           bool           `json:"enabled"`
+	AutoApplyOnLaunch bool           `json:"auto_apply_on_launch"`
+	PreferredDPI      map[string]int `json:"preferred_dpi,omitempty"`
+}
+
+// DefaultMouseDPIConfig returns the safe default DPI plugin configuration:
+// enabled for live hardware read/write, with auto-apply on startup OFF by default
+// so isolated runs never unexpectedly mutate hardware DPI.
+func DefaultMouseDPIConfig() MouseDPIConfig {
+	return MouseDPIConfig{
+		Enabled:           true,
+		AutoApplyOnLaunch: false,
+		PreferredDPI:      map[string]int{},
+	}
+}
+
+// Normalize ensures PreferredDPI is non-nil and removes out-of-range entries.
+func (c *MouseDPIConfig) Normalize() {
+	if c.PreferredDPI == nil {
+		c.PreferredDPI = map[string]int{}
+	}
+	for k, v := range c.PreferredDPI {
+		tk := strings.TrimSpace(k)
+		if tk == "" || v < 50 || v > 32000 {
+			delete(c.PreferredDPI, k)
+			continue
+		}
+		if tk != k {
+			delete(c.PreferredDPI, k)
+			c.PreferredDPI[tk] = v
+		}
+	}
+}
+
 // PluginRecord stores generic per-plugin enablement and raw JSON config.
 type PluginRecord struct {
 	Enabled bool            `json:"enabled"`
@@ -210,7 +246,9 @@ type AppConfig struct {
 // DefaultAppConfig constructs a ready-to-use default configuration.
 func DefaultAppConfig() AppConfig {
 	sc := DefaultSideChordConfig()
-	raw, _ := json.Marshal(sc)
+	rawSC, _ := json.Marshal(sc)
+	md := DefaultMouseDPIConfig()
+	rawMD, _ := json.Marshal(md)
 	return AppConfig{
 		SchemaVersion: 1,
 		LaunchHidden:  true,
@@ -218,7 +256,11 @@ func DefaultAppConfig() AppConfig {
 		Plugins: map[string]PluginRecord{
 			brand.SideChordPluginID: {
 				Enabled: sc.Enabled,
-				Config:  raw,
+				Config:  rawSC,
+			},
+			brand.MouseDPIPluginID: {
+				Enabled: md.Enabled,
+				Config:  rawMD,
 			},
 		},
 	}
@@ -255,6 +297,37 @@ func (a *AppConfig) SetSideChord(sc SideChordConfig) {
 	}
 }
 
+// MouseDPI extracts and normalizes plugin #2's configuration.
+func (a *AppConfig) MouseDPI() MouseDPIConfig {
+	md := DefaultMouseDPIConfig()
+	if a == nil || a.Plugins == nil {
+		return md
+	}
+	rec, ok := a.Plugins[brand.MouseDPIPluginID]
+	if !ok {
+		return md
+	}
+	if len(rec.Config) > 0 {
+		_ = json.Unmarshal(rec.Config, &md)
+	}
+	md.Enabled = rec.Enabled
+	md.Normalize()
+	return md
+}
+
+// SetMouseDPI writes plugin #2's configuration back into the generic map.
+func (a *AppConfig) SetMouseDPI(md MouseDPIConfig) {
+	md.Normalize()
+	if a.Plugins == nil {
+		a.Plugins = make(map[string]PluginRecord)
+	}
+	raw, _ := json.Marshal(md)
+	a.Plugins[brand.MouseDPIPluginID] = PluginRecord{
+		Enabled: md.Enabled,
+		Config:  raw,
+	}
+}
+
 // EnsureAndLoad reads config from path, creating defaults if missing.
 func EnsureAndLoad(path string) (AppConfig, error) {
 	data, err := os.ReadFile(path)
@@ -278,9 +351,11 @@ func EnsureAndLoad(path string) (AppConfig, error) {
 	if cfg.Plugins == nil {
 		cfg.Plugins = DefaultAppConfig().Plugins
 	}
-	// Ensure plugin #1 record is normalized.
+	// Ensure built-in plugin records are normalized.
 	sc := cfg.SideChord()
 	cfg.SetSideChord(sc)
+	md := cfg.MouseDPI()
+	cfg.SetMouseDPI(md)
 	return cfg, nil
 }
 

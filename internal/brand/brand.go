@@ -25,6 +25,7 @@ const (
 
 	// Built-in plugin IDs.
 	SideChordPluginID = "dev.grinzero.tuck.side-chord"
+	MouseDPIPluginID  = "dev.grinzero.tuck.mouse-dpi"
 )
 
 // ConfigDir returns the active configuration directory (~/.config/tuck by default).
