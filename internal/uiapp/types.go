@@ -4,9 +4,37 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 
 	"github.com/GrinZero/tuck/internal/safety"
+	"github.com/GrinZero/tuck/internal/whale3d"
 )
 
-// LaunchOptions configures how Tuck starts (used by main.go and tests).
+// PageID identifies the active destination in the left 88pt plugin rail.
+type PageID string
+
+const (
+	PageOverview  PageID = "overview"
+	PageMenuBar   PageID = "menubar"
+	PageCapture   PageID = "capture"
+	PageKeepAwake PageID = "keepawake"
+	PageSideChord PageID = "sidechord"
+)
+
+// StageMode maps a PageID to its corresponding 3D Tuck Whale stage prop mode.
+func (p PageID) StageMode() whale3d.SceneMode {
+	switch p {
+	case PageMenuBar:
+		return whale3d.SceneMenuBar
+	case PageCapture:
+		return whale3d.SceneCapture
+	case PageKeepAwake:
+		return whale3d.SceneKeepAwake
+	case PageSideChord:
+		return whale3d.SceneSideChord
+	default:
+		return whale3d.SceneOverview
+	}
+}
+
+// LaunchOptions configures how Tuck v3 starts (used by main.go and tests).
 type LaunchOptions struct {
 	ConfigPath        string
 	PluginDirs        []string
@@ -15,11 +43,14 @@ type LaunchOptions struct {
 	EnableLiveHook    bool
 	SkipTray          bool
 	InitialAppearance core.Appearance // core.AppearanceSystem / Dark / Light
-	InitialExpand     GroupID         // Optional initial expanded drawer group
+	InitialPage       PageID          // Optional initial rail destination
+	InitialExpand     GroupID         // Optional initial expanded side-chord drawer group
+	DemoCaptureHUD    bool            // Open Capture Selection & Annotation HUD in isolated preview mode
+	DemoPin           bool            // Open a floating desktop Pin window on launch
 	ConflictStatus    safety.ConflictDaemonStatus
 }
 
-// SideChordStatus mirrors the JSON returned by plugin #1's get_status / apply_config.
+// SideChordStatus mirrors the JSON returned by the side-chord .dylib plugin's get_status / apply_config.
 type SideChordStatus struct {
 	Active                  bool   `json:"active"`
 	LiveCaptureRequested    bool   `json:"live_capture_requested"`
@@ -36,7 +67,7 @@ type SideChordStatus struct {
 	Applied                 bool   `json:"applied,omitempty"`
 }
 
-// HIDDevice mirrors one entry from plugin #1's read-only IOKit probe_devices JSON.
+// HIDDevice mirrors one entry from the side-chord plugin's read-only IOKit probe_devices JSON.
 type HIDDevice struct {
 	Product        string `json:"product"`
 	Manufacturer   string `json:"manufacturer"`
@@ -58,7 +89,7 @@ type SimAction struct {
 	AtMs       uint64 `json:"at_ms"`
 }
 
-// SimResponse mirrors the JSON returned by plugin #1's simulate_event method.
+// SimResponse mirrors the JSON returned by the side-chord plugin's simulate_event method.
 type SimResponse struct {
 	DryRun                  bool        `json:"dry_run"`
 	MiddleButtonPassthrough bool        `json:"middle_button_passthrough"`

@@ -16,6 +16,9 @@ var (
 	parsedOnce  sync.Once
 	parsedScene *Scene
 	parsedErr   error
+
+	propsOnce sync.Once
+	propParts []PropPart
 )
 
 func loadEmbeddedScene() (*Scene, error) {
@@ -25,24 +28,44 @@ func loadEmbeddedScene() (*Scene, error) {
 	return parsedScene, parsedErr
 }
 
-// StageProps drives the real-time 3D Tuck Whale & dual side-keycap Metal view.
+func loadSceneProps() []PropPart {
+	propsOnce.Do(func() {
+		propParts = BuildSceneProps()
+	})
+	return propParts
+}
+
+// StageProps drives the real-time 3D Tuck Whale & multi-plugin prop Metal view.
 type StageProps struct {
-	IsDark       func() bool
-	HoverMask    func() int // bit 0 = up key, bit 1 = down key
-	SelectedMask func() int // bit 0 = up key, bit 1 = down key
-	Style        core.Style
-	Children     []core.Node
-	TestID       string
+	IsDark          func() bool
+	SceneMode       func() SceneMode
+	KeepAwakeActive func() bool
+	HoverMask       func() int // bit 0 = up key, bit 1 = down key (used in SceneSideChord)
+	SelectedMask    func() int // bit 0 = up key, bit 1 = down key (used in SceneSideChord)
+	Style           core.Style
+	Children        []core.Node
+	TestID          string
 }
 
 type gpuDrawItem struct {
 	nodeIdx    int
 	meshIdx    int
 	primIdx    int
+	isKeyNode  bool
+	isEyeNode  bool
 	vbuf       *gpu.Buffer
 	ibuf       *gpu.Buffer
 	indexCount uint32
 	mat        Material
+	ubo        *gpu.Buffer
+	bindGroup  *gpu.BindGroup
+}
+
+type gpuPropItem struct {
+	part       PropPart
+	vbuf       *gpu.Buffer
+	ibuf       *gpu.Buffer
+	indexCount uint32
 	ubo        *gpu.Buffer
 	bindGroup  *gpu.BindGroup
 }
@@ -58,15 +81,17 @@ type rendererState struct {
 	meshLayout *gpu.BindGroupLayout
 	meshPipe   *gpu.Pipeline
 	draws      []gpuDrawItem
+	props      []gpuPropItem
 
-	progress [2]float32
-	pressed  [2]float32
-	lastAt   time.Time
-
-	encodeSRGB float32
-	stopRAF    func()
-	scheduled  bool
-	suspended  bool
+	progress    [2]float32
+	pressed     [2]float32
+	lastMode    SceneMode
+	propPop     float32
+	lastAt      time.Time
+	encodeSRGB  float32
+	stopRAF     func()
+	scheduled   bool
+	suspended   bool
 }
 
 func packFloat32Slice(vals []float32) []byte {
@@ -93,8 +118,7 @@ func isSRGBSurfaceFormat(f gpu.TextureFormat) bool {
 	return f == gpu.FormatRGBA8UnormSRGB || f == gpu.FormatBGRA8UnormSRGB
 }
 
-// StageView mounts the native NSGo gpu.View hosting the 3D whale scene.
-// When GPU is unavailable (e.g. headless nsgotest), Children still render cleanly.
+// StageView mounts the native NSGo gpu.View hosting the 3D Tuck Whale and 5 in-place plugin prop sets.
 func StageView(cx *core.Scope, props StageProps) core.Node {
 	scene, err := loadEmbeddedScene()
 	if err != nil {
@@ -108,22 +132,20 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 	st := &rendererState{
 		scene:      scene,
 		encodeSRGB: 1.0,
+		propPop:    1.0,
 	}
 
-	// Compute square 3D viewport transform matching DESIGN_SPEC_V2.md:
-	// Left stage is 388 x 592; square 3D viewport sits at (0, 89, 388, 388).
+	// Compute square 3D viewport inside the 324pt x 606pt stage column.
 	computeViewportNDC := func(w, h int) [4]float32 {
 		if w <= 0 || h <= 0 {
-			return [4]float32{0, 0.04, 1, 0.655}
+			return [4]float32{0, 0.02, 1, 0.56}
 		}
 		fw, fh := float32(w), float32(h)
-		// Square side fills stage width (or height if abnormally short).
-		side := fw
-		if side > fh*0.72 {
-			side = fh * 0.72
+		side := fw * 1.02
+		if side > fh*0.66 {
+			side = fh * 0.66
 		}
-		// Top offset proportional to 89 / 592 = 0.150338
-		topPx := fh * (89.0 / 592.0)
+		topPx := fh * 0.175
 		centerX := fw * 0.5
 		centerY := topPx + side*0.5
 
@@ -165,13 +187,31 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		}
 		st.lastAt = at
 
-		hover := 0
-		if props.HoverMask != nil {
-			hover = props.HoverMask()
+		mode := SceneOverview
+		if props.SceneMode != nil {
+			if m := props.SceneMode(); m != "" {
+				mode = m
+			}
 		}
+		if st.lastMode != "" && st.lastMode != mode {
+			st.propPop = 0.84
+		}
+		st.lastMode = mode
+
+		keepAwakeOn := false
+		if props.KeepAwakeActive != nil {
+			keepAwakeOn = props.KeepAwakeActive()
+		}
+
+		hover := 0
 		held := 0
-		if props.SelectedMask != nil {
-			held = props.SelectedMask()
+		if mode == SceneSideChord {
+			if props.HoverMask != nil {
+				hover = props.HoverMask()
+			}
+			if props.SelectedMask != nil {
+				held = props.SelectedMask()
+			}
 		}
 		dark := true
 		if props.IsDark != nil {
@@ -183,6 +223,17 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		}
 
 		moving := false
+		// Smooth pop-in animation when switching props
+		if st.propPop < 0.999 {
+			stepPop := float32(1.0 - math.Exp(float64(-16.0*dt)))
+			st.propPop += (1.0 - st.propPop) * stepPop
+			if 1.0-st.propPop < 0.002 {
+				st.propPop = 1.0
+			} else {
+				moving = true
+			}
+		}
+
 		for j := 0; j < 2; j++ {
 			bit := 1 << j
 			goalA := float32(0.0)
@@ -216,14 +267,19 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		w, h := st.dev.SurfaceSize()
 		vp := computeViewportNDC(w, h)
 
-		// Update background uniform buffer
+		accent := SceneAccentRGB(mode, keepAwakeOn)
+		sideChordFlag := float32(0.0)
+		if mode == SceneSideChord {
+			sideChordFlag = 1.0
+		}
 		bgData := []float32{
 			lightMode, st.progress[0], st.progress[1], st.encodeSRGB,
-			float32(w), float32(h), 0, 0,
+			float32(w), float32(h), sideChordFlag, 1.0,
+			accent[0], accent[1], accent[2], 1.0,
 		}
 		st.dev.WriteBuffer(st.bgUBO, 0, packFloat32Slice(bgData))
 
-		// Traverse glTF node hierarchy and compute world matrices with live spring offsets
+		// Traverse glTF node hierarchy and compute world matrices
 		worldMats := make([]Mat4, len(st.scene.Nodes))
 		a0, a1 := st.progress[0], st.progress[1]
 		maxA := a0
@@ -235,6 +291,12 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			maxP = st.pressed[1]
 		}
 
+		// Slight upward lift in KeepAwake so steam pearls below have extra breathing room.
+		whaleLiftY := float32(0.0)
+		if mode == SceneKeepAwake {
+			whaleLiftY = 0.06
+		}
+
 		var traverse func(idx int, parent Mat4)
 		traverse = func(idx int, parent Mat4) {
 			n := st.scene.Nodes[idx]
@@ -242,10 +304,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			switch n.Name {
 			case "Whale":
 				m[12] += 0.105 * (a1 - a0)
-				m[13] -= 0.064 * maxA
+				m[13] += whaleLiftY - 0.064*maxA
 				m = Mat4Mul(m, Mat4RotateZDeg(8.0*(a0-a1)))
 			case "Jet":
-				m = Mat4Mul(m, Mat4Scale(1.0+0.19*maxP, 1.0+0.22*maxP, 1.0+0.19*maxP))
+				boost := float32(0.0)
+				if mode == SceneKeepAwake && keepAwakeOn {
+					boost = 0.08
+				}
+				m = Mat4Mul(m, Mat4Scale(1.0+0.19*maxP+boost, 1.0+0.22*maxP+boost, 1.0+0.19*maxP+boost))
 			case "UpCap":
 				m = Mat4Mul(m, Mat4Translate(0, 0.043*a0-0.144*st.pressed[0], 0))
 			case "DownCap":
@@ -260,26 +326,62 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			traverse(rootIdx, Mat4Identity())
 		}
 
-		// Upload per-primitive uniforms (44 float32 = 176 bytes each)
+		// Upload whale + keycap uniforms
 		var ubuf [44]float32
 		for i := range st.draws {
 			d := &st.draws[i]
+			if d.isKeyNode && mode != SceneSideChord {
+				continue
+			}
 			m := worldMats[d.nodeIdx]
 			copy(ubuf[0:16], m[:])
 			nm := NormalMatrixCols(m)
 			copy(ubuf[16:28], nm[:])
 			ubuf[28], ubuf[29], ubuf[30], ubuf[31] = d.mat.BaseColor[0], d.mat.BaseColor[1], d.mat.BaseColor[2], d.mat.Roughness
-			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = d.mat.Emissive[0], d.mat.Emissive[1], d.mat.Emissive[2], lightMode
-
+			em := d.mat.Emissive
 			shine := float32(0.0)
+			if d.isEyeNode && mode == SceneKeepAwake && keepAwakeOn {
+				// Subtle awake sparkle in the whale's eyes when KeepAwake is active
+				shine = 0.35
+				em = [3]float32{em[0] + 0.12, em[1] + 0.22, em[2] + 0.28}
+			}
 			if d.mat.Name == "Up" {
 				shine = a0 * 0.45
 			} else if d.mat.Name == "Down" {
 				shine = a1 * 0.45
 			}
+			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = em[0], em[1], em[2], lightMode
 			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = shine, st.encodeSRGB, 0, 0
 			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
 			st.dev.WriteBuffer(d.ubo, 0, packFloat32Slice(ubuf[:]))
+		}
+
+		// Upload active scene's procedural prop uniforms
+		popPivot := Mat4Mul(
+			Mat4Translate(0, -1.28, 0.82),
+			Mat4Mul(Mat4Scale(st.propPop, st.propPop, st.propPop), Mat4Translate(0, 1.28, -0.82)),
+		)
+		for i := range st.props {
+			pr := &st.props[i]
+			if pr.part.Scene != mode {
+				continue
+			}
+			mat := pr.part.Mat
+			if !dark && pr.part.LightMat != nil {
+				mat = *pr.part.LightMat
+			}
+			if mode == SceneKeepAwake && !keepAwakeOn && pr.part.InactiveMat != nil {
+				mat = *pr.part.InactiveMat
+			}
+			m := Mat4Mul(popPivot, pr.part.Transform)
+			copy(ubuf[0:16], m[:])
+			nm := NormalMatrixCols(m)
+			copy(ubuf[16:28], nm[:])
+			ubuf[28], ubuf[29], ubuf[30], ubuf[31] = mat.BaseColor[0], mat.BaseColor[1], mat.BaseColor[2], mat.Roughness
+			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = mat.Emissive[0], mat.Emissive[1], mat.Emissive[2], lightMode
+			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = 0, st.encodeSRGB, 0, 0
+			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
+			st.dev.WriteBuffer(pr.ubo, 0, packFloat32Slice(ubuf[:]))
 		}
 
 		frame := st.dev.BeginFrame(at)
@@ -297,19 +399,32 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			},
 		})
 
-		// Pass 1: seamless radial gradient + keycap shadows + active halo
+		// Pass 1: radial gradient + scene mood halo + soft ground shadow
 		pass.SetPipeline(st.bgPipe)
 		pass.SetBindGroup(0, st.bgGroup)
 		pass.Draw(3, 0)
 
-		// Pass 2: multi-part 3D whale + floating keycaps with depth test
+		// Pass 2: Tuck Whale + active scene props
 		pass.SetPipeline(st.meshPipe)
 		for i := range st.draws {
 			d := &st.draws[i]
+			if d.isKeyNode && mode != SceneSideChord {
+				continue
+			}
 			pass.SetBindGroup(0, d.bindGroup)
 			pass.SetVertexBuffer(0, d.vbuf, 0)
 			pass.SetIndexBuffer(d.ibuf, gpu.IndexUint32, 0)
 			pass.DrawIndexed(d.indexCount, 0, 0)
+		}
+		for i := range st.props {
+			pr := &st.props[i]
+			if pr.part.Scene != mode {
+				continue
+			}
+			pass.SetBindGroup(0, pr.bindGroup)
+			pass.SetVertexBuffer(0, pr.vbuf, 0)
+			pass.SetIndexBuffer(pr.ibuf, gpu.IndexUint32, 0)
+			pass.DrawIndexed(pr.indexCount, 0, 0)
 		}
 
 		pass.End()
@@ -325,6 +440,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 	buildResources := func(dev *gpu.Device) {
 		st.dev = dev
 		st.draws = nil
+		st.props = nil
 		st.lastAt = time.Time{}
 		if isSRGBSurfaceFormat(dev.SurfaceFormat()) {
 			st.encodeSRGB = 0.0
@@ -364,7 +480,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		}
 		st.bgUBO, bErr = dev.CreateBuffer(nil, gpu.BufferDesc{
 			Usage: gpu.UsageUniform | gpu.UsageCopyDst,
-			Size:  32,
+			Size:  48, // 3 x vec4<f32>
 		})
 		if bErr != nil {
 			return
@@ -412,10 +528,12 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			return
 		}
 
-		// Upload all mesh primitives once and bind a dedicated uniform buffer per draw.
-		var collect func(idx int)
-		collect = func(idx int) {
+		// Upload glTF whale + side-keycap meshes, tagging keycap subtree so it renders only in SceneSideChord.
+		var collect func(idx int, underKey bool)
+		collect = func(idx int, underKey bool) {
 			n := st.scene.Nodes[idx]
+			inKey := underKey || n.Name == "UpKey" || n.Name == "DownKey"
+			isEye := n.Name == "EyeL" || n.Name == "EyeR"
 			if n.MeshIndex >= 0 && n.MeshIndex < len(st.scene.Meshes) {
 				mesh := st.scene.Meshes[n.MeshIndex]
 				for pIdx, prim := range mesh.Primitives {
@@ -448,6 +566,8 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 						nodeIdx:    idx,
 						meshIdx:    n.MeshIndex,
 						primIdx:    pIdx,
+						isKeyNode:  inKey,
+						isEyeNode:  isEye,
 						vbuf:       vb,
 						ibuf:       ib,
 						indexCount: uint32(len(prim.Indices)),
@@ -458,14 +578,46 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 				}
 			}
 			for _, child := range n.Children {
-				collect(child)
+				collect(child, inKey)
 			}
 		}
 		for _, rootIdx := range st.scene.RootNodes {
-			collect(rootIdx)
+			collect(rootIdx, false)
 		}
 
-		// Snap initial spring values to current selected state so first frame is exact.
+		// Upload procedural 3D props for Overview, MenuBar, Capture, KeepAwake.
+		for _, part := range loadSceneProps() {
+			vb, err1 := dev.CreateBuffer(nil, gpu.BufferDesc{
+				Usage: gpu.UsageVertex,
+				Data:  packFloat32Slice(part.Prim.Vertices),
+			})
+			ib, err2 := dev.CreateBuffer(nil, gpu.BufferDesc{
+				Usage: gpu.UsageIndex,
+				Data:  packUint32Slice(part.Prim.Indices),
+			})
+			ubo, err3 := dev.CreateBuffer(nil, gpu.BufferDesc{
+				Usage: gpu.UsageUniform | gpu.UsageCopyDst,
+				Size:  44 * 4,
+			})
+			if err1 != nil || err2 != nil || err3 != nil {
+				continue
+			}
+			bg, err4 := dev.CreateBindGroup(nil, st.meshLayout, []gpu.BindGroupEntry{
+				{Binding: 0, Buffer: ubo},
+			})
+			if err4 != nil {
+				continue
+			}
+			st.props = append(st.props, gpuPropItem{
+				part:       part,
+				vbuf:       vb,
+				ibuf:       ib,
+				indexCount: uint32(len(part.Prim.Indices)),
+				ubo:        ubo,
+				bindGroup:  bg,
+			})
+		}
+
 		if props.SelectedMask != nil {
 			sel := props.SelectedMask()
 			for j := 0; j < 2; j++ {
@@ -478,10 +630,15 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		wake()
 	}
 
-	// Reactively wake animation loop whenever theme, hover, or selection changes.
 	cx.Effect(func() {
 		if props.IsDark != nil {
 			_ = props.IsDark()
+		}
+		if props.SceneMode != nil {
+			_ = props.SceneMode()
+		}
+		if props.KeepAwakeActive != nil {
+			_ = props.KeepAwakeActive()
 		}
 		if props.HoverMask != nil {
 			_ = props.HoverMask()

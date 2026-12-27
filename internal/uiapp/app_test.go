@@ -18,7 +18,7 @@ import (
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }
 
-func TestTuckV2SpatialUIAppearanceDrawerAndHotReload(t *testing.T) {
+func TestTuckV3MultiPluginUIConsistencyAndAllFourTools(t *testing.T) {
 	if !nativeext.Supported {
 		t.Skip("desktop nativeext required")
 	}
@@ -36,24 +36,27 @@ func TestTuckV2SpatialUIAppearanceDrawerAndHotReload(t *testing.T) {
 			PluginDirs:        []string{pluginsDir},
 			SkipTray:          true,
 			InitialAppearance: core.AppearanceDark,
+			InitialPage:       uiapp.PageOverview,
 			ConflictStatus: safety.ConflictDaemonStatus{
 				Detected: true,
 			},
 		})
 		return uiapp.SettingsRootView(cx, ctrl)
-	}, nsgotest.Size(980, 650))
+	}, nsgotest.Size(1040, 660))
 
+	// 1. Overview shell + QA Fix #3 state consistency:
+	// Default: MenuBar=ON, Capture=ON, KeepAwake=OFF, SideChord=Preview(not live) => RunningPluginCount == 2!
 	if got := app.Find("id:brand-title").Text; got != brand.AppName {
 		t.Fatalf("brand title = %q, want %q", got, brand.AppName)
 	}
-	if got := app.Find("id:middle-locked-text").Text; got != "保留系统默认操作" {
-		t.Fatalf("middle locked text = %q, want 保留系统默认操作", got)
+	if got := app.Find("id:overview-filter-text-running").Text; got != "运行中 (2)" {
+		t.Fatalf("running filter text = %q, want 运行中 (2) (strictly aligned with active switches & rail dots)", got)
 	}
-	if !strings.Contains(app.Find("id:workspace-subtitle").Text, "同类输入工具") {
-		t.Fatalf("expected generic conflict avoidance subtitle, got %q", app.Find("id:workspace-subtitle").Text)
+	if ctrl.IsPluginRunning(uiapp.PageSideChord) {
+		t.Fatalf("side-chord in safe preview mode must not report running=true")
 	}
 
-	// Dark / Light appearance toggle must update reactive state immediately.
+	// Dark / Light live toggle
 	if !ctrl.IsDark.Get() {
 		t.Fatal("expected initial dark mode")
 	}
@@ -66,46 +69,96 @@ func TestTuckV2SpatialUIAppearanceDrawerAndHotReload(t *testing.T) {
 		t.Fatal("expected dark mode after second toggle")
 	}
 
-	// Trigger dry-run simulation through real .dylib plugin.
+	// 2. MenuBar page: toggle expanded & move chip
+	app.Press("id:rail-menubar")
+	if got := app.Find("id:workspace-title").Text; got != "顶栏收纳" {
+		t.Fatalf("menubar title = %q", got)
+	}
+	app.Press("id:menubar-mode-expanded")
+	if ctrl.MenuBarConfig.Get().Collapsed {
+		t.Fatalf("expected menubar collapsed=false after clicking 全部展开")
+	}
+	app.Press("id:menubar-chip-Docker")
+	if len(ctrl.MenuBarConfig.Get().HiddenItems) != 6 {
+		t.Fatalf("expected 6 hidden items after moving Docker to visible, got %d", len(ctrl.MenuBarConfig.Get().HiddenItems))
+	}
+
+	// 3. Capture page: QA Fix #5 (no duplicate CTA in stage footer) + sample Pin creation
+	app.Press("id:rail-capture")
+	if got := app.Find("id:workspace-title").Text; got != "截图与贴图" {
+		t.Fatalf("capture title = %q", got)
+	}
+	if got := app.Find("id:stage-guide-text").Text; strings.Contains(got, "立即区域截图") {
+		t.Fatalf("stage footer should not duplicate primary CTA: %q", got)
+	}
+	app.Press("id:btn-demo-pin")
+	if len(ctrl.CaptureStatus.Get().Pins) != 1 {
+		t.Fatalf("expected 1 pin after clicking + 新建示例贴图, got %d", len(ctrl.CaptureStatus.Get().Pins))
+	}
+
+	// 4. KeepAwake page: QA Fix #1 LidClosePolicy present & safe assertion handling
+	app.Press("id:rail-keepawake")
+	if got := app.Find("id:workspace-title").Text; got != "防休眠" {
+		t.Fatalf("keepawake title = %q", got)
+	}
+	if app.Find("id:keepawake-lid-policy") == nil {
+		t.Fatalf("expected keepawake-lid-policy control (QA Fix #1)")
+	}
+	app.PostTest(func() {
+		ctrl.UpdateKeepAwakeConfig(func(k *config.KeepAwakeConfig) {
+			k.LidClosePolicy = "ac_only"
+		}, "test lid policy")
+	})
+	app.Settle()
+	if got := ctrl.KeepAwakeConfig.Get().LidClosePolicy; got != "ac_only" {
+		t.Fatalf("lid close policy = %q, want ac_only", got)
+	}
+
+	// 5. SideChord page (QA Fix #2): preserved 3x2 rows, inline drawer, middle locked row, dry-run sim & hot reload
+	app.Press("id:rail-sidechord")
+	if got := app.Find("id:middle-locked-text").Text; got != "保留系统默认操作" {
+		t.Fatalf("middle locked text = %q, want 保留系统默认操作", got)
+	}
+	if !strings.Contains(app.Find("id:workspace-subtitle").Text, "同类输入工具") {
+		t.Fatalf("expected conflict avoidance subtitle, got %q", app.Find("id:workspace-subtitle").Text)
+	}
+
 	app.PostTest(func() { ctrl.RunSimulation("up_tap") })
 	app.Settle()
 	if got := app.Find("id:sim-output").Text; !strings.Contains(got, "上侧键轻点 → 回车") {
-		t.Fatalf("sim-output for up_tap = %q, want 上侧键轻点 → 回车", got)
+		t.Fatalf("sim-output for up_tap = %q", got)
 	}
-
 	app.PostTest(func() { ctrl.RunSimulation("middle_click") })
 	app.Settle()
 	if got := app.Find("id:sim-output").Text; !strings.Contains(got, "保留系统默认操作") {
-		t.Fatalf("sim-output for middle_click = %q, want middle passthrough", got)
+		t.Fatalf("sim-output for middle_click = %q", got)
 	}
 
-	// Click Up side-button row -> expands inline spatial drawer, selects Fast preset (150ms), saves.
+	// Expand inline drawer -> fast preset -> custom cmd+c -> save -> verify persisted
 	app.Press("id:gesture-row-up")
 	if ctrl.ExpandedGroup.Get() != uiapp.GroupUp {
 		t.Fatalf("expected GroupUp expanded, got %q", ctrl.ExpandedGroup.Get())
 	}
 	if got := app.Find("id:stage-guide-text").Text; got != "正在编辑上侧键" {
-		t.Fatalf("stage guide text while editing = %q, want 正在编辑上侧键", got)
+		t.Fatalf("stage guide text while editing = %q", got)
 	}
 	app.Press("id:preset-fast")
-	app.PostTest(func() {
-		ctrl.DraftTapKey.Set("cmd+c")
-	})
+	app.PostTest(func() { ctrl.DraftTapKey.Set("cmd+c") })
 	app.Settle()
 	app.Press("id:btn-save-group")
-
 	if ctrl.ExpandedGroup.Get() != uiapp.GroupNone {
-		t.Fatalf("expected drawer to close after save, got %q", ctrl.ExpandedGroup.Get())
+		t.Fatalf("expected drawer to close after save")
 	}
+
 	persisted, err := config.EnsureAndLoad(cfgPath)
 	if err != nil {
 		t.Fatalf("reload saved config: %v", err)
 	}
 	if persisted.SideChord().Slots.UpTap != "cmd+c" || persisted.SideChord().UpHoldMs != 150 {
-		t.Fatalf("persisted config mismatch: %+v", persisted.SideChord())
+		t.Fatalf("persisted side-chord mismatch: %+v", persisted.SideChord())
 	}
 
-	// External edit to config.json hot-reloads UI cleanly.
+	// External config hot-reload
 	sc := persisted.SideChord()
 	sc.Slots.ChordTap = "f2"
 	persisted.SetSideChord(sc)
@@ -121,6 +174,72 @@ func TestTuckV2SpatialUIAppearanceDrawerAndHotReload(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if got := app.Find("id:row-tap-chord-cap").Text; got != "F2" {
-		t.Fatalf("UI did not hot-reload external config change: chord tap cap = %q, want F2", got)
+		t.Fatalf("UI did not hot-reload external config: chord tap cap = %q, want F2", got)
 	}
+
+	// 6. Plugin Hub sheet ("+ 插件")
+	app.Press("id:btn-open-plugin-hub")
+	if app.Find("id:plugin-hub-modal") == nil {
+		t.Fatalf("expected plugin-hub-modal to open")
+	}
+	app.Press("id:btn-close-plugin-hub")
+}
+
+func TestTrayPopoverAndCaptureHUDAndPinViews(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	// Tray Popover (344x432)
+	t.Run("TrayPopover", func(t *testing.T) {
+		var ctrl *uiapp.Controller
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+				ConfigPath:        cfgPath,
+				PluginDirs:        []string{pluginsDir},
+				SkipTray:          true,
+				InitialAppearance: core.AppearanceDark,
+				ConflictStatus:    safety.ConflictDaemonStatus{Detected: true},
+			})
+			return uiapp.TrayPanelView(cx, ctrl, func() {}, func() {})
+		}, nsgotest.Size(344, 432))
+
+		if got := app.Find("id:tray-brand-title").Text; got != brand.AppName {
+			t.Fatalf("tray brand = %q", got)
+		}
+		app.Press("id:tray-btn-theme")
+		if ctrl.IsDark.Get() {
+			t.Fatalf("expected tray theme toggle to switch to light mode")
+		}
+	})
+
+	// Capture Overlay HUD + Floating Pin View
+	t.Run("CaptureHUDAndPin", func(t *testing.T) {
+		var ctrl *uiapp.Controller
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+				ConfigPath:        cfgPath,
+				PluginDirs:        []string{pluginsDir},
+				SkipTray:          true,
+				InitialAppearance: core.AppearanceDark,
+			})
+			ctrl.OpenCaptureOverlayDemo()
+			return uiapp.CaptureOverlayView(cx, ctrl)
+		}, nsgotest.Size(960, 640))
+
+		if got := app.Find("id:hud-size-pill").Text; !strings.Contains(got, "712 × 414") {
+			t.Fatalf("unexpected hud size pill: %q", got)
+		}
+		app.Press("id:hud-btn-undo")
+		app.Press("id:hud-btn-redo")
+		app.Press("id:hud-btn-pin")
+		if len(ctrl.CaptureStatus.Get().Pins) != 1 {
+			t.Fatalf("expected 1 pin created from HUD, got %d", len(ctrl.CaptureStatus.Get().Pins))
+		}
+	})
 }

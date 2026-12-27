@@ -15,7 +15,7 @@ import (
 )
 
 // DefaultPluginSearchDirs returns plugin directories ordered by precedence:
-// explicit env override -> workspace ./plugins -> app bundle Resources/plugins -> user config plugins.
+// explicit env override -> workspace ./plugins -> app bundle Resources/plugins -> user config plugins (~/.config/tuck/plugins).
 func DefaultPluginSearchDirs() []string {
 	var dirs []string
 	if envDir := os.Getenv("TUCK_PLUGINS_DIR"); envDir != "" {
@@ -42,11 +42,12 @@ type managedEntry struct {
 }
 
 // Manager orchestrates discovery, lifecycle, hot-reloaded configuration, and
-// dispatch across all registered plugin runtime tracks.
+// dispatch across both first-class built-in plugins and external nativeext (.dylib) plugins.
 type Manager struct {
 	backends  map[RuntimeTrack]PluginBackend
 	searchDir []string
 	callbacks HostCallbacks
+	hostCaps  HostCapabilities
 
 	mu        sync.RWMutex
 	entries   map[string]*managedEntry
@@ -54,7 +55,7 @@ type Manager struct {
 	onRefresh func()
 }
 
-// NewManager creates a plugin manager with the given runtime backends.
+// NewManager creates a unified native plugin manager with the given runtime backends.
 func NewManager(searchDirs []string, callbacks HostCallbacks, backends ...PluginBackend) *Manager {
 	if len(searchDirs) == 0 {
 		searchDirs = DefaultPluginSearchDirs()
@@ -69,8 +70,19 @@ func NewManager(searchDirs []string, callbacks HostCallbacks, backends ...Plugin
 		backends:  bm,
 		searchDir: searchDirs,
 		callbacks: callbacks,
+		hostCaps:  DefaultHostCapabilities(),
 		entries:   make(map[string]*managedEntry),
 	}
+}
+
+// HostCapabilities returns the unsandboxed capabilities offered by this host.
+func (m *Manager) HostCapabilities() HostCapabilities {
+	return m.hostCaps
+}
+
+// SearchDirs returns the configured external .dylib plugin search directories.
+func (m *Manager) SearchDirs() []string {
+	return slices.Clone(m.searchDir)
 }
 
 // SetRefreshHook registers a callback triggered whenever plugin state changes.
@@ -89,9 +101,9 @@ func (m *Manager) notifyRefresh() {
 	}
 }
 
-// DiscoverAndLoad scans all registered backends and loads plugins according to cfg.
+// DiscoverAndLoad mounts built-in native plugins first, then scans external .dylib plugin directories.
 func (m *Manager) DiscoverAndLoad(ctx context.Context, cfg config.AppConfig) error {
-	for _, track := range []RuntimeTrack{TrackNativeExt, TrackTSX} {
+	for _, track := range []RuntimeTrack{TrackBuiltin, TrackNativeExt} {
 		backend, ok := m.backends[track]
 		if !ok {
 			continue
@@ -106,6 +118,34 @@ func (m *Manager) DiscoverAndLoad(ctx context.Context, cfg config.AppConfig) err
 	}
 	m.notifyRefresh()
 	return nil
+}
+
+// RescanExternal scans search directories again for newly dropped external .dylib plugins.
+// Returns the count of newly discovered & loaded plugins.
+func (m *Manager) RescanExternal(ctx context.Context, cfg config.AppConfig) (int, error) {
+	backend, ok := m.backends[TrackNativeExt]
+	if !ok {
+		return 0, nil
+	}
+	found, err := backend.Discover(m.searchDir)
+	if err != nil {
+		return 0, err
+	}
+	added := 0
+	for _, disc := range found {
+		m.mu.RLock()
+		_, exists := m.entries[disc.ID]
+		m.mu.RUnlock()
+		if exists {
+			continue
+		}
+		m.loadSingle(ctx, backend, disc, cfg)
+		added++
+	}
+	if added > 0 {
+		m.notifyRefresh()
+	}
+	return added, nil
 }
 
 func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc DiscoveredPlugin, cfg config.AppConfig) {
@@ -133,6 +173,14 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 
 	rec, hasRec := cfg.Plugins[disc.ID]
 	shouldEnable := !hasRec || rec.Enabled
+	if len(rec.Config) > 0 {
+		// Always sync config first so plugins know their settings even when starting deactivated (e.g. KeepAwake).
+		if err := inst.ApplyConfig(rec.Config); err != nil {
+			m.mu.Lock()
+			entry.lastError = fmt.Sprintf("apply_config: %v", err)
+			m.mu.Unlock()
+		}
+	}
 	if shouldEnable {
 		if err := inst.Activate(); err != nil {
 			m.mu.Lock()
@@ -151,7 +199,7 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 }
 
 // ApplyAppConfig reconciles plugin enablement and pushes hot-reloaded JSON config
-// to every active plugin.
+// to every managed plugin.
 func (m *Manager) ApplyAppConfig(cfg config.AppConfig) error {
 	m.mu.RLock()
 	ids := slices.Clone(m.order)
@@ -177,8 +225,13 @@ func (m *Manager) ApplyAppConfig(cfg config.AppConfig) error {
 			if err == nil && len(rec.Config) > 0 {
 				err = entry.inst.ApplyConfig(rec.Config)
 			}
-		} else if entry.inst.State() == StateActive {
-			err = entry.inst.Deactivate()
+		} else {
+			if len(rec.Config) > 0 {
+				_ = entry.inst.ApplyConfig(rec.Config)
+			}
+			if entry.inst.State() == StateActive {
+				err = entry.inst.Deactivate()
+			}
 		}
 		m.mu.Lock()
 		if err != nil {
@@ -211,8 +264,13 @@ func (m *Manager) SetEnabled(id string, enabled bool, rawCfg json.RawMessage) er
 		if err == nil && len(rawCfg) > 0 {
 			err = entry.inst.ApplyConfig(rawCfg)
 		}
-	} else if entry.inst.State() == StateActive {
-		err = entry.inst.Deactivate()
+	} else {
+		if len(rawCfg) > 0 {
+			_ = entry.inst.ApplyConfig(rawCfg)
+		}
+		if entry.inst.State() == StateActive {
+			err = entry.inst.Deactivate()
+		}
 	}
 	m.mu.Lock()
 	if err != nil {
@@ -223,6 +281,16 @@ func (m *Manager) SetEnabled(id string, enabled bool, rawCfg json.RawMessage) er
 	m.mu.Unlock()
 	m.notifyRefresh()
 	return err
+}
+
+// Instance returns the raw PluginInstance for direct typed access by the host.
+func (m *Manager) Instance(id string) PluginInstance {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if e := m.entries[id]; e != nil {
+		return e.inst
+	}
+	return nil
 }
 
 // Invoke calls a method on a loaded plugin by ID.
@@ -254,6 +322,7 @@ func (m *Manager) Snapshots() []Snapshot {
 			Track:        e.disc.Track,
 			ManifestPath: e.disc.ManifestPath,
 			LastError:    e.lastError,
+			HostCaps:     m.hostCaps,
 		}
 		if e.inst != nil {
 			meta := e.inst.Meta()
@@ -269,8 +338,7 @@ func (m *Manager) Snapshots() []Snapshot {
 			snap.Enabled = snap.State == StateActive
 			snap.Resident = e.inst.Resident()
 			snap.RestartRequired = e.inst.RestartRequired()
-		} else if e.disc.Track == TrackTSX {
-			snap.State = StatePlanned
+			snap.Rail = meta.Rail
 		} else if e.lastError != "" {
 			snap.State = StateError
 		} else {

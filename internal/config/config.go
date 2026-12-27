@@ -106,7 +106,7 @@ func DefaultChordSlots() ChordSlots {
 	}
 }
 
-// SideChordConfig configures plugin #1 (nativeext side-button 3x2 chord engine).
+// SideChordConfig configures the side-button 3x2 chord engine plugin.
 type SideChordConfig struct {
 	Enabled          bool       `json:"enabled"`
 	LiveCapture      bool       `json:"live_capture"`
@@ -193,6 +193,162 @@ func (c *SideChordConfig) Normalize() {
 	}
 }
 
+// MenuBarConfig configures the macOS top menu bar organizer plugin.
+type MenuBarConfig struct {
+	Enabled         bool     `json:"enabled"`
+	Collapsed       bool     `json:"collapsed"`
+	ExpandTrigger   string   `json:"expand_trigger"`    // "click", "hover", "scroll"
+	AutoCollapse    bool     `json:"auto_collapse"`     // auto re-collapse after mouse leaves
+	AutoCollapseSec int      `json:"auto_collapse_sec"` // 3, 5, 10, 15
+	SeparatorStyle  string   `json:"separator_style"`   // "chevron", "dots", "whale"
+	AlwaysVisible   []string `json:"always_visible"`
+	HiddenItems     []string `json:"hidden_items"`
+}
+
+// DefaultMenuBarConfig returns sensible defaults for top menu bar organization.
+func DefaultMenuBarConfig() MenuBarConfig {
+	return MenuBarConfig{
+		Enabled:         true,
+		Collapsed:       true,
+		ExpandTrigger:   "click",
+		AutoCollapse:    true,
+		AutoCollapseSec: 5,
+		SeparatorStyle:  "chevron",
+		AlwaysVisible:   []string{"Tuck", "Wi-Fi", "电池", "控制中心", "输入法"},
+		HiddenItems:     []string{"Docker", "Clash", "Raycast", "飞书", "微信", "Dropbox", "OneDrive"},
+	}
+}
+
+// Normalize ensures MenuBarConfig fields hold valid values.
+func (c *MenuBarConfig) Normalize() {
+	switch c.ExpandTrigger {
+	case "click", "hover", "scroll":
+	default:
+		c.ExpandTrigger = "click"
+	}
+	if c.AutoCollapseSec < 2 {
+		c.AutoCollapseSec = 5
+	}
+	if c.AutoCollapseSec > 60 {
+		c.AutoCollapseSec = 60
+	}
+	switch c.SeparatorStyle {
+	case "chevron", "dots", "whale":
+	default:
+		c.SeparatorStyle = "chevron"
+	}
+	if len(c.AlwaysVisible) == 0 && len(c.HiddenItems) == 0 {
+		def := DefaultMenuBarConfig()
+		c.AlwaysVisible = append([]string(nil), def.AlwaysVisible...)
+		c.HiddenItems = append([]string(nil), def.HiddenItems...)
+	}
+}
+
+// CaptureConfig configures the lightweight screenshot, annotation & pin plugin.
+type CaptureConfig struct {
+	Enabled          bool   `json:"enabled"`
+	RegionHotkey     string `json:"region_hotkey"` // e.g. "cmd+shift+a"
+	PinHotkey        string `json:"pin_hotkey"`    // e.g. "cmd+shift+p"
+	TogglePinsHotkey string `json:"toggle_pins_hotkey"`
+	DefaultTool      string `json:"default_tool"` // rect, ellipse, arrow, pen, mosaic, text, number
+	DefaultColor     string `json:"default_color"`
+	DefaultStroke    int    `json:"default_stroke"` // 0=thin(2pt), 1=medium(3.5pt), 2=thick(5.5pt)
+	SaveDir          string `json:"save_dir"`
+	SaveFormat       string `json:"save_format"` // "png", "jpg"
+	AutoWindowSnap   bool   `json:"auto_window_snap"`
+}
+
+// DefaultCaptureConfig returns defaults for the capture & pin plugin.
+func DefaultCaptureConfig() CaptureConfig {
+	return CaptureConfig{
+		Enabled:          true,
+		RegionHotkey:     "cmd+shift+a",
+		PinHotkey:        "cmd+shift+p",
+		TogglePinsHotkey: "cmd+shift+h",
+		DefaultTool:      "arrow",
+		DefaultColor:     "#FF5C72",
+		DefaultStroke:    1,
+		SaveDir:          brand.DefaultScreenshotsDir(),
+		SaveFormat:       "png",
+		AutoWindowSnap:   true,
+	}
+}
+
+// Normalize clamps and validates CaptureConfig fields.
+func (c *CaptureConfig) Normalize() {
+	if strings.TrimSpace(c.RegionHotkey) == "" {
+		c.RegionHotkey = "cmd+shift+a"
+	}
+	if strings.TrimSpace(c.PinHotkey) == "" {
+		c.PinHotkey = "cmd+shift+p"
+	}
+	if strings.TrimSpace(c.TogglePinsHotkey) == "" {
+		c.TogglePinsHotkey = "cmd+shift+h"
+	}
+	switch c.DefaultTool {
+	case "rect", "ellipse", "arrow", "pen", "mosaic", "text", "number":
+	default:
+		c.DefaultTool = "arrow"
+	}
+	if strings.TrimSpace(c.DefaultColor) == "" {
+		c.DefaultColor = "#FF5C72"
+	}
+	if c.DefaultStroke < 0 || c.DefaultStroke > 2 {
+		c.DefaultStroke = 1
+	}
+	if strings.TrimSpace(c.SaveDir) == "" {
+		c.SaveDir = brand.DefaultScreenshotsDir()
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SaveFormat)) {
+	case "jpg", "jpeg":
+		c.SaveFormat = "jpg"
+	default:
+		c.SaveFormat = "png"
+	}
+}
+
+// KeepAwakeConfig configures the IOKit power-assertion KeepAwake plugin.
+type KeepAwakeConfig struct {
+	Enabled             bool   `json:"enabled"`
+	DefaultDurationMin  int    `json:"default_duration_min"` // 0 means indefinite (∞), otherwise 15/30/60/120/300
+	LowBatteryDisable   bool   `json:"low_battery_disable"`
+	LowBatteryThreshold int    `json:"low_battery_threshold"` // 10, 15, 20, 30
+	AllowDisplaySleep   bool   `json:"allow_display_sleep"`   // true => PreventUserIdleSystemSleep only
+	AutoEnableOnAC      bool   `json:"auto_enable_on_ac"`     // auto activate when AC power connected
+	LidClosePolicy      string `json:"lid_close_policy"`      // "system_default", "ac_only", "keep_background"
+}
+
+// DefaultKeepAwakeConfig returns safe defaults (starts inactive so it never conflicts with external KeepAwake apps).
+func DefaultKeepAwakeConfig() KeepAwakeConfig {
+	return KeepAwakeConfig{
+		Enabled:             false,
+		DefaultDurationMin:  60,
+		LowBatteryDisable:   true,
+		LowBatteryThreshold: 20,
+		AllowDisplaySleep:   false,
+		AutoEnableOnAC:      false,
+		LidClosePolicy:      "system_default",
+	}
+}
+
+// Normalize clamps KeepAwakeConfig fields.
+func (c *KeepAwakeConfig) Normalize() {
+	if c.DefaultDurationMin < 0 {
+		c.DefaultDurationMin = 60
+	}
+	if c.LowBatteryThreshold < 5 {
+		c.LowBatteryThreshold = 20
+	}
+	if c.LowBatteryThreshold > 50 {
+		c.LowBatteryThreshold = 50
+	}
+	switch c.LidClosePolicy {
+	case "system_default", "ac_only", "keep_background":
+	default:
+		c.LidClosePolicy = "system_default"
+	}
+}
+
 // PluginRecord stores generic per-plugin enablement and raw JSON config.
 type PluginRecord struct {
 	Enabled bool            `json:"enabled"`
@@ -207,24 +363,22 @@ type AppConfig struct {
 	Plugins       map[string]PluginRecord `json:"plugins"`
 }
 
-// DefaultAppConfig constructs a ready-to-use default configuration.
+// DefaultAppConfig constructs a ready-to-use default v3 configuration with all 4 built-in plugins.
 func DefaultAppConfig() AppConfig {
-	sc := DefaultSideChordConfig()
-	raw, _ := json.Marshal(sc)
-	return AppConfig{
-		SchemaVersion: 1,
+	cfg := AppConfig{
+		SchemaVersion: 2,
 		LaunchHidden:  true,
 		ShowTrayTitle: true,
-		Plugins: map[string]PluginRecord{
-			brand.SideChordPluginID: {
-				Enabled: sc.Enabled,
-				Config:  raw,
-			},
-		},
+		Plugins:       make(map[string]PluginRecord),
 	}
+	cfg.SetMenuBar(DefaultMenuBarConfig())
+	cfg.SetCapture(DefaultCaptureConfig())
+	cfg.SetKeepAwake(DefaultKeepAwakeConfig())
+	cfg.SetSideChord(DefaultSideChordConfig())
+	return cfg
 }
 
-// SideChord extracts and normalizes plugin #1's configuration.
+// SideChord extracts and normalizes the side-chord plugin's configuration.
 func (a *AppConfig) SideChord() SideChordConfig {
 	sc := DefaultSideChordConfig()
 	if a == nil || a.Plugins == nil {
@@ -242,7 +396,7 @@ func (a *AppConfig) SideChord() SideChordConfig {
 	return sc
 }
 
-// SetSideChord writes plugin #1's configuration back into the generic map.
+// SetSideChord writes the side-chord plugin's configuration back into the generic map.
 func (a *AppConfig) SetSideChord(sc SideChordConfig) {
 	sc.Normalize()
 	if a.Plugins == nil {
@@ -251,6 +405,99 @@ func (a *AppConfig) SetSideChord(sc SideChordConfig) {
 	raw, _ := json.Marshal(sc)
 	a.Plugins[brand.SideChordPluginID] = PluginRecord{
 		Enabled: sc.Enabled,
+		Config:  raw,
+	}
+}
+
+// MenuBar extracts and normalizes the menu bar organizer plugin's configuration.
+func (a *AppConfig) MenuBar() MenuBarConfig {
+	mc := DefaultMenuBarConfig()
+	if a == nil || a.Plugins == nil {
+		return mc
+	}
+	rec, ok := a.Plugins[brand.MenuBarPluginID]
+	if !ok {
+		return mc
+	}
+	if len(rec.Config) > 0 {
+		_ = json.Unmarshal(rec.Config, &mc)
+	}
+	mc.Enabled = rec.Enabled
+	mc.Normalize()
+	return mc
+}
+
+// SetMenuBar writes the menu bar organizer configuration back into the map.
+func (a *AppConfig) SetMenuBar(mc MenuBarConfig) {
+	mc.Normalize()
+	if a.Plugins == nil {
+		a.Plugins = make(map[string]PluginRecord)
+	}
+	raw, _ := json.Marshal(mc)
+	a.Plugins[brand.MenuBarPluginID] = PluginRecord{
+		Enabled: mc.Enabled,
+		Config:  raw,
+	}
+}
+
+// Capture extracts and normalizes the screenshot & pin plugin's configuration.
+func (a *AppConfig) Capture() CaptureConfig {
+	cc := DefaultCaptureConfig()
+	if a == nil || a.Plugins == nil {
+		return cc
+	}
+	rec, ok := a.Plugins[brand.CapturePluginID]
+	if !ok {
+		return cc
+	}
+	if len(rec.Config) > 0 {
+		_ = json.Unmarshal(rec.Config, &cc)
+	}
+	cc.Enabled = rec.Enabled
+	cc.Normalize()
+	return cc
+}
+
+// SetCapture writes the screenshot & pin configuration back into the map.
+func (a *AppConfig) SetCapture(cc CaptureConfig) {
+	cc.Normalize()
+	if a.Plugins == nil {
+		a.Plugins = make(map[string]PluginRecord)
+	}
+	raw, _ := json.Marshal(cc)
+	a.Plugins[brand.CapturePluginID] = PluginRecord{
+		Enabled: cc.Enabled,
+		Config:  raw,
+	}
+}
+
+// KeepAwake extracts and normalizes the KeepAwake plugin's configuration.
+func (a *AppConfig) KeepAwake() KeepAwakeConfig {
+	kc := DefaultKeepAwakeConfig()
+	if a == nil || a.Plugins == nil {
+		return kc
+	}
+	rec, ok := a.Plugins[brand.KeepAwakePluginID]
+	if !ok {
+		return kc
+	}
+	if len(rec.Config) > 0 {
+		_ = json.Unmarshal(rec.Config, &kc)
+	}
+	kc.Enabled = rec.Enabled
+	kc.Normalize()
+	return kc
+}
+
+// SetKeepAwake writes the KeepAwake configuration back into the map.
+func (a *AppConfig) SetKeepAwake(kc KeepAwakeConfig) {
+	kc.Normalize()
+	if a.Plugins == nil {
+		a.Plugins = make(map[string]PluginRecord)
+	}
+	raw, _ := json.Marshal(kc)
+	a.Plugins[brand.KeepAwakePluginID] = PluginRecord{
+		Enabled: kc.Enabled,
 		Config:  raw,
 	}
 }
@@ -272,15 +519,17 @@ func EnsureAndLoad(path string) (AppConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return DefaultAppConfig(), fmt.Errorf("parse config %s: %w", path, err)
 	}
-	if cfg.SchemaVersion == 0 {
-		cfg.SchemaVersion = 1
+	if cfg.SchemaVersion < 2 {
+		cfg.SchemaVersion = 2
 	}
 	if cfg.Plugins == nil {
-		cfg.Plugins = DefaultAppConfig().Plugins
+		cfg.Plugins = make(map[string]PluginRecord)
 	}
-	// Ensure plugin #1 record is normalized.
-	sc := cfg.SideChord()
-	cfg.SetSideChord(sc)
+	// Ensure all 4 built-in plugin records are normalized & present.
+	cfg.SetMenuBar(cfg.MenuBar())
+	cfg.SetCapture(cfg.Capture())
+	cfg.SetKeepAwake(cfg.KeepAwake())
+	cfg.SetSideChord(cfg.SideChord())
 	return cfg, nil
 }
 

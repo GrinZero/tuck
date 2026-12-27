@@ -43,3 +43,37 @@ func TestWGSLShadersCompile(t *testing.T) {
 		t.Fatalf("WGSL shader compilation failed: %v", err)
 	}
 }
+
+func TestProceduralScenePropsAndQAInvariants(t *testing.T) {
+	parts := whale3d.BuildSceneProps()
+	counts := map[whale3d.SceneMode]int{}
+	hasLightMenuBarHidden := false
+	steamCount := 0
+	for _, p := range parts {
+		counts[p.Scene]++
+		if len(p.Prim.Vertices) == 0 || len(p.Prim.Indices) == 0 {
+			t.Fatalf("empty procedural mesh for scene=%s tag=%s", p.Scene, p.Tag)
+		}
+		if p.Tag == "menubar_hidden_dot" && p.LightMat != nil {
+			hasLightMenuBarHidden = true
+		}
+		if p.Tag == "coffee_steam" {
+			steamCount++
+			// QA Fix #5: steam pearls stay comfortably below the whale's chin (y <= -0.80).
+			if p.Transform[13] > -0.80 {
+				t.Fatalf("coffee steam pearl too high (y=%.3f), must stay <= -0.80 below whale chin", p.Transform[13])
+			}
+		}
+	}
+	for _, mode := range []whale3d.SceneMode{whale3d.SceneOverview, whale3d.SceneMenuBar, whale3d.SceneCapture, whale3d.SceneKeepAwake} {
+		if counts[mode] == 0 {
+			t.Fatalf("missing procedural 3D props for scene %s", mode)
+		}
+	}
+	if !hasLightMenuBarHidden {
+		t.Fatalf("expected Light-mode contrast override for MenuBar 3D hidden dots (QA Fix #4)")
+	}
+	if steamCount != 3 {
+		t.Fatalf("expected 3 steam pearls on KeepAwake coffee cup, got %d", steamCount)
+	}
+}

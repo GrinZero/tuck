@@ -11,7 +11,7 @@ const (
 	Slug           = "tuck"
 	BundleID       = "dev.grinzero.tuck"
 	InstanceKey    = "dev.grinzero.tuck.singleton"
-	Version        = "0.1.0"
+	Version        = "0.3.0"
 	License        = "MIT"
 	ConfigDirName  = "tuck"
 	ConfigFileName = "config.json"
@@ -23,7 +23,10 @@ const (
 	// lock file paths for strictly READ-ONLY conflict detection & safe avoidance.
 	ConflictLocksEnv = "TUCK_CONFLICT_LOCKS"
 
-	// Built-in plugin IDs.
+	// Built-in native plugin IDs.
+	MenuBarPluginID   = "dev.grinzero.tuck.menubar"
+	CapturePluginID   = "dev.grinzero.tuck.capture"
+	KeepAwakePluginID = "dev.grinzero.tuck.keepawake"
 	SideChordPluginID = "dev.grinzero.tuck.side-chord"
 )
 
@@ -45,7 +48,21 @@ func ConfigPath() string {
 	return filepath.Join(ConfigDir(), ConfigFileName)
 }
 
-// UserPluginsDir returns the per-user plugins directory (~/.config/tuck/plugins).
+// UserPluginsDir returns the per-user external native plugins directory (~/.config/tuck/plugins).
 func UserPluginsDir() string {
 	return filepath.Join(ConfigDir(), "plugins")
+}
+
+// PluginDataDir returns the unsandboxed per-plugin data directory (~/.config/tuck/data/<plugin-id>).
+func PluginDataDir(pluginID string) string {
+	return filepath.Join(ConfigDir(), "data", pluginID)
+}
+
+// DefaultScreenshotsDir returns the default capture save directory (~/Desktop/Screenshots).
+func DefaultScreenshotsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join("Desktop", "Screenshots")
+	}
+	return filepath.Join(home, "Desktop", "Screenshots")
 }

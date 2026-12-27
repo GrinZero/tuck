@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> Step 1: Building nativeext plugin (.dylib + SHA-256 manifest)"
+echo "==> Step 1: Building nativeext & purego system libraries (.dylib)"
 ./scripts/build-plugins.sh
 
 echo "==> Step 2: Building macOS arm64 Tuck.app bundle with nsgo"
@@ -17,15 +17,20 @@ if [[ -z "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
-echo "==> Step 3: Embedding built-in nativeext plugins into $APP_BUNDLE/Contents/Resources/plugins"
+echo "==> Step 3: Embedding built-in native plugins & system bridge into $APP_BUNDLE/Contents/Resources/plugins"
 DEST_PLUGIN="$APP_BUNDLE/Contents/Resources/plugins/side-chord"
 rm -rf "$DEST_PLUGIN"
 mkdir -p "$DEST_PLUGIN/lib/macos-arm64"
 cp "$ROOT_DIR/plugins/side-chord/nsgo-extension.yaml" "$DEST_PLUGIN/nsgo-extension.yaml"
 cp "$ROOT_DIR/plugins/side-chord/lib/macos-arm64/libside_chord.dylib" "$DEST_PLUGIN/lib/macos-arm64/libside_chord.dylib"
 
-echo "==> Step 4: Re-applying ad-hoc codesign after embedding plugins"
+DEST_SYS="$APP_BUNDLE/Contents/Resources/plugins/tuck-sys"
+rm -rf "$DEST_SYS"
+mkdir -p "$DEST_SYS/lib/macos-arm64"
+cp "$ROOT_DIR/plugins/tuck-sys/lib/macos-arm64/libtuck_sys.dylib" "$DEST_SYS/lib/macos-arm64/libtuck_sys.dylib"
+
+echo "==> Step 4: Re-applying ad-hoc codesign after embedding native libraries"
 codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "==> Build complete: $APP_BUNDLE"
-ls -la "$APP_BUNDLE/Contents/MacOS" "$DEST_PLUGIN"
+ls -la "$APP_BUNDLE/Contents/MacOS" "$DEST_PLUGIN" "$DEST_SYS/lib/macos-arm64"

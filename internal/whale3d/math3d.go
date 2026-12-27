@@ -41,6 +41,30 @@ func Mat4Scale(x, y, z float32) Mat4 {
 	}
 }
 
+func Mat4RotateXDeg(deg float32) Mat4 {
+	rad := float64(deg) * math.Pi / 180.0
+	c := float32(math.Cos(rad))
+	s := float32(math.Sin(rad))
+	return Mat4{
+		1, 0, 0, 0,
+		0, c, s, 0,
+		0, -s, c, 0,
+		0, 0, 0, 1,
+	}
+}
+
+func Mat4RotateYDeg(deg float32) Mat4 {
+	rad := float64(deg) * math.Pi / 180.0
+	c := float32(math.Cos(rad))
+	s := float32(math.Sin(rad))
+	return Mat4{
+		c, 0, -s, 0,
+		0, 1, 0, 0,
+		s, 0, c, 0,
+		0, 0, 0, 1,
+	}
+}
+
 func Mat4RotateZDeg(deg float32) Mat4 {
 	rad := float64(deg) * math.Pi / 180.0
 	c := float32(math.Cos(rad))
@@ -81,8 +105,6 @@ func Mat4ComposeTRS(t [3]float32, q [4]float32, s [3]float32) Mat4 {
 // NormalMatrixCols computes transpose(inverse(mat3(m))) packed as 3 vec4 columns
 // for WGSL uniform buffer alignment.
 func NormalMatrixCols(m Mat4) [12]float32 {
-	// Upper-left 3x3 columns of m:
-	// col0 = (a00, a10, a20), col1 = (a01, a11, a21), col2 = (a02, a12, a22)
 	a00, a10, a20 := m[0], m[1], m[2]
 	a01, a11, a21 := m[4], m[5], m[6]
 	a02, a12, a22 := m[8], m[9], m[10]
@@ -108,8 +130,6 @@ func NormalMatrixCols(m Mat4) [12]float32 {
 		}
 	}
 	invDet := 1.0 / det
-	// transpose(inverse(A)) = cofactor(A) / det
-	// Column 0 of cofactor(A) is (c00, c10, c20), etc.
 	return [12]float32{
 		c00 * invDet, c10 * invDet, c20 * invDet, 0,
 		c01 * invDet, c11 * invDet, c21 * invDet, 0,

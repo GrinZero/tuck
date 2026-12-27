@@ -4,28 +4,35 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
 
 	"github.com/GrinZero/tuck/internal/brand"
 	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/GrinZero/tuck/internal/plugins/keepawake"
 	"github.com/GrinZero/tuck/internal/safety"
 	"github.com/GrinZero/tuck/internal/uiapp"
 )
 
 func main() {
 	var (
-		showWindow     = flag.Bool("show-window", false, "open the settings window immediately on launch (default starts hidden in menu bar)")
-		showTrayPanel  = flag.Bool("show-tray-panel", false, "open the menu bar tray status panel immediately on launch")
+		showWindow     = flag.Bool("show-window", false, "open the main window immediately on launch (default starts hidden in menu bar)")
+		showTrayPanel  = flag.Bool("show-tray-panel", false, "open the menu bar tray popover immediately on launch")
 		configPath     = flag.String("config", "", "override config.json path")
-		pluginsDir     = flag.String("plugins-dir", "", "override plugins directory")
+		pluginsDir     = flag.String("plugins-dir", "", "override external .dylib plugins directory")
 		lockPath       = flag.String("lock-file", brand.LockFilePath, "isolated single-instance lock path")
 		enableLiveHook = flag.Bool("enable-live-hook", false, "explicitly enable live side-button interception on startup (default false for safe isolation)")
 		appearanceFlag = flag.String("appearance", "system", "initial appearance: system, dark, or light")
-		expandFlag     = flag.String("expand", "", "initial expanded gesture group drawer: up, down, or chord")
-		windowHeight   = flag.Float64("window-height", 650, "initial settings window height in points")
+		pageFlag       = flag.String("page", "overview", "initial page: overview, menubar, capture, keepawake, or sidechord")
+		expandFlag     = flag.String("expand", "", "initial expanded side-chord gesture drawer: up, down, or chord")
+		demoCaptureHUD = flag.Bool("demo-capture-hud", false, "open the capture selection & annotation HUD showcase window on launch")
+		demoPin        = flag.Bool("demo-pin", false, "open a floating desktop Pin showcase window on launch")
+		windowWidth    = flag.Float64("window-width", 1040, "initial main window width in points")
+		windowHeight   = flag.Float64("window-height", 660, "initial main window height in points")
 	)
 	flag.Parse()
 
@@ -34,16 +41,33 @@ func main() {
 	}
 
 	conflictLocks := safety.ConflictLockPathsFromEnv()
+	// Always include the known external helper lock in read-only conflict avoidance
+	// so Tuck never accidentally fights an existing mouse helper daemon.
+	conflictLocks = append(conflictLocks, "/tmp/m575-voice-helper.lock")
+
 	lock, err := safety.AcquireInstanceLock(*lockPath, conflictLocks...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[%s] single-instance lock error: %v\n", brand.Slug, err)
 		os.Exit(1)
 	}
-	defer func() { _ = lock.Release() }()
+	defer func() {
+		keepawake.ReleaseAllAssertions()
+		_ = lock.Release()
+	}()
+
+	// QA Fix #1: Guarantee IOPMAssertionRelease on SIGINT / SIGTERM before exiting.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		keepawake.ReleaseAllAssertions()
+		_ = lock.Release()
+		os.Exit(0)
+	}()
 
 	conflictStatus := safety.DetectConflictDaemon(conflictLocks)
 	if conflictStatus.Detected {
-		fmt.Fprintf(os.Stderr, "[%s] detected another active input daemon; staying in isolated safe mode unless live capture is explicitly enabled.\n",
+		fmt.Fprintf(os.Stderr, "[%s] detected another active input daemon; staying in isolated safe preview mode.\n",
 			brand.Slug)
 	}
 
@@ -60,6 +84,18 @@ func main() {
 		initAppearance = core.AppearanceDark
 	case "light":
 		initAppearance = core.AppearanceLight
+	}
+
+	initPage := uiapp.PageOverview
+	switch strings.ToLower(strings.TrimSpace(*pageFlag)) {
+	case "menubar":
+		initPage = uiapp.PageMenuBar
+	case "capture":
+		initPage = uiapp.PageCapture
+	case "keepawake":
+		initPage = uiapp.PageKeepAwake
+	case "sidechord":
+		initPage = uiapp.PageSideChord
 	}
 
 	initExpand := uiapp.GroupNone
@@ -79,16 +115,19 @@ func main() {
 		ShowTrayPanel:     *showTrayPanel,
 		EnableLiveHook:    *enableLiveHook,
 		InitialAppearance: initAppearance,
+		InitialPage:       initPage,
 		InitialExpand:     initExpand,
+		DemoCaptureHUD:    *demoCaptureHUD,
+		DemoPin:           *demoPin,
 		ConflictStatus:    conflictStatus,
 	}
 
 	nsgoOpts := []nsgo.Option{
-		nsgo.WindowSize(980, core.Points(*windowHeight)),
-		nsgo.WindowTitleBar(core.TitleBarHidden, 58),
+		nsgo.WindowSize(core.Points(*windowWidth), core.Points(*windowHeight)),
+		nsgo.WindowTitleBar(core.TitleBarHidden, 54),
 		nsgo.WindowConstraints(core.WindowConstraints{
-			MinWidth:  820,
-			MinHeight: 580,
+			MinWidth:  980,
+			MinHeight: 620,
 		}),
 		nsgo.HideDock(),
 	}

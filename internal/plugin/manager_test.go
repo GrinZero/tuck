@@ -14,6 +14,9 @@ import (
 	"github.com/GrinZero/tuck/internal/brand"
 	"github.com/GrinZero/tuck/internal/config"
 	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/GrinZero/tuck/internal/plugins/capture"
+	"github.com/GrinZero/tuck/internal/plugins/keepawake"
+	"github.com/GrinZero/tuck/internal/plugins/menubar"
 )
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }
@@ -70,34 +73,43 @@ func invokeSim(t *testing.T, app *nsgotest.App, mgr *plugin.Manager, req any) si
 	return resp
 }
 
-func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
+type noopPowerBackend struct{}
+
+func (noopPowerBackend) Acquire(_, _ string) (uint32, error) { return 1, nil }
+func (noopPowerBackend) Release(uint32) error                { return nil }
+func (noopPowerBackend) ReadPowerInfo() keepawake.PowerInfo {
+	return keepawake.PowerInfo{HasBattery: true, BatteryPercent: 85, OnACPower: true}
+}
+
+func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 	if !nativeext.Supported {
 		t.Skip("desktop nativeext required")
 	}
 
 	pluginsDir := repoPluginsDir(t)
 
-	// Also add a temporary phase-2 TSX plugin directory to test dual-track discovery.
-	tsxRoot := t.TempDir()
-	tsxPluginDir := filepath.Join(tsxRoot, "demo-tsx")
-	if err := os.MkdirAll(tsxPluginDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tsxPluginDir, "toolkit-tsx-plugin.yaml"), []byte("name: Demo TSX\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	var mgr *plugin.Manager
 	var backend *plugin.NativeExtBackend
 	cfg := config.DefaultAppConfig()
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		builtin := plugin.NewBuiltinBackend()
+		builtin.Register(menubar.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
+			return menubar.New(cb, false)
+		})
+		builtin.Register(capture.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
+			return capture.New(cb)
+		})
+		builtin.Register(keepawake.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
+			return keepawake.New(cb, noopPowerBackend{})
+		})
+
 		backend = plugin.NewNativeExtBackend(cx)
 		mgr = plugin.NewManager(
-			[]string{pluginsDir, tsxRoot},
+			[]string{pluginsDir},
 			plugin.HostCallbacks{},
+			builtin,
 			backend,
-			plugin.NewTSXBackendStub(),
 		)
 		if err := mgr.DiscoverAndLoad(context.Background(), cfg); err != nil {
 			t.Errorf("DiscoverAndLoad: %v", err)
@@ -105,15 +117,26 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		return core.Text{Content: "host-ready"}
 	}, nsgotest.Size(400, 300))
 
+	caps := mgr.HostCapabilities()
+	if !caps.SystemAPI || !caps.FileAccess || !caps.TrayWidget || !caps.Stage3DScene {
+		t.Fatalf("expected unsandboxed unified host capabilities, got %+v", caps)
+	}
+
 	snaps := mgr.Snapshots()
-	if len(snaps) != 2 {
-		t.Fatalf("expected 2 discovered plugins (1 nativeext + 1 tsx stub), got %d: %+v", len(snaps), snaps)
+	if len(snaps) != 4 {
+		t.Fatalf("expected 4 unified native plugins (3 builtin + 1 nativeext), got %d: %+v", len(snaps), snaps)
 	}
-	if snaps[0].ID != brand.SideChordPluginID || snaps[0].Track != plugin.TrackNativeExt || snaps[0].State != plugin.StateActive {
-		t.Fatalf("unexpected nativeext snapshot: %+v", snaps[0])
+	if snaps[0].ID != brand.MenuBarPluginID || snaps[0].Track != plugin.TrackBuiltin || snaps[0].State != plugin.StateActive {
+		t.Fatalf("unexpected menubar snapshot: %+v", snaps[0])
 	}
-	if snaps[1].Track != plugin.TrackTSX || snaps[1].State != plugin.StatePlanned {
-		t.Fatalf("unexpected phase-2 tsx stub snapshot: %+v", snaps[1])
+	if snaps[1].ID != brand.CapturePluginID || snaps[1].Track != plugin.TrackBuiltin || snaps[1].State != plugin.StateActive {
+		t.Fatalf("unexpected capture snapshot: %+v", snaps[1])
+	}
+	if snaps[2].ID != brand.KeepAwakePluginID || snaps[2].Track != plugin.TrackBuiltin || snaps[2].State != plugin.StateLoaded {
+		t.Fatalf("unexpected keepawake snapshot (should start safely inactive): %+v", snaps[2])
+	}
+	if snaps[3].ID != brand.SideChordPluginID || snaps[3].Track != plugin.TrackNativeExt || snaps[3].State != plugin.StateActive {
+		t.Fatalf("unexpected side-chord nativeext snapshot: %+v", snaps[3])
 	}
 
 	// 1. Default ▲ tap -> Enter (return)
@@ -124,7 +147,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 2. Default ▲ hold >=190ms -> hold:fn down + up (never fires return)
+	// 2. Default ▲ hold >=190ms -> hold:fn down + up
 	t.Run("UpHoldFn", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{"scenario": "up_hold"})
 		if len(resp.Actions) != 2 ||
@@ -142,7 +165,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 4. Default ▼ hold >=240ms -> repeat:delete (~22ch/s, 45ms interval), stops cleanly on release
+	// 4. Default ▼ hold >=240ms -> repeat:delete
 	t.Run("DownHoldRepeatDelete", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{"scenario": "down_hold"})
 		if len(resp.Actions) < 4 {
@@ -158,7 +181,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 5. Default ▲+▼ tap (<240ms) -> F1 once (releasing second button emits nothing)
+	// 5. Default ▲+▼ tap -> F1
 	t.Run("ChordTapF1", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{"scenario": "chord_tap"})
 		if len(resp.Actions) != 1 || resp.Actions[0].Slot != "chord_tap" || resp.Actions[0].Expr != "f1" {
@@ -166,7 +189,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 6. Default ▲+▼ hold (>=240ms) -> ESC once (releasing buttons emits nothing)
+	// 6. Default ▲+▼ hold -> ESC
 	t.Run("ChordHoldESC", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{"scenario": "chord_hold"})
 		if len(resp.Actions) != 1 || resp.Actions[0].Slot != "chord_hold" || resp.Actions[0].Expr != "escape" {
@@ -174,7 +197,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 7. Middle wheel click buttonNumber == 2 -> 100% passthrough, 0 actions
+	// 7. Middle wheel click buttonNumber == 2 -> 100% passthrough
 	t.Run("MiddleButtonZeroIntercept", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{"scenario": "middle_click"})
 		if len(resp.Actions) != 0 {
@@ -182,14 +205,14 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 8. Regression guard: pressing ▼ while ▲ is already holding Fn must be consumed cleanly
+	// 8. Overlap guard
 	t.Run("OverlapGuardUpHoldConsumesDown", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{
 			"events": []map[string]any{
 				{"type": "down", "button": 4, "at_ms": 0},
-				{"type": "down", "button": 3, "at_ms": 220}, // ▲ already entered hold:fn at 190ms
-				{"type": "up", "button": 3, "at_ms": 260},   // must NOT emit delete
-				{"type": "up", "button": 4, "at_ms": 300},   // emits hold_up(fn)
+				{"type": "down", "button": 3, "at_ms": 220},
+				{"type": "up", "button": 3, "at_ms": 260},
+				{"type": "up", "button": 4, "at_ms": 300},
 			},
 		})
 		if len(resp.Actions) != 2 || resp.Actions[0].Kind != "hold_down" || resp.Actions[1].Kind != "hold_up" {
@@ -197,7 +220,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 9. Reset releases active hold modifiers without broadcasting ESC
+	// 9. Reset releases hold without broadcasting ESC
 	t.Run("ResetReleasesHoldWithoutESC", func(t *testing.T) {
 		resp := invokeSim(t, app, mgr, map[string]any{
 			"events": []map[string]any{
@@ -242,7 +265,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 11. Read-only IOKit HID probe returns valid JSON array
+	// 11. Read-only IOKit HID probe
 	t.Run("ReadOnlyHIDProbe", func(t *testing.T) {
 		var raw []byte
 		var probeErr error
@@ -259,7 +282,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 12. Deactivate -> Reactivate -> Close resident lifecycle
+	// 12. Deactivate -> Reactivate -> Close lifecycle
 	t.Run("PluginLifecycle", func(t *testing.T) {
 		var err error
 		app.PostTest(func() { err = mgr.SetEnabled(brand.SideChordPluginID, false, nil) })
@@ -267,7 +290,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("deactivate failed: %v", err)
 		}
-		if got := mgr.Snapshots()[0].State; got != plugin.StateDeactivated {
+		if got := mgr.Snapshots()[3].State; got != plugin.StateDeactivated {
 			t.Fatalf("state after deactivate = %s, want deactivated", got)
 		}
 
@@ -276,7 +299,7 @@ func TestNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reactivate failed: %v", err)
 		}
-		if got := mgr.Snapshots()[0].State; got != plugin.StateActive {
+		if got := mgr.Snapshots()[3].State; got != plugin.StateActive {
 			t.Fatalf("state after reactivate = %s, want active", got)
 		}
 

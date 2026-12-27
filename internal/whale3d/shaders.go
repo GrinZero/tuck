@@ -12,14 +12,15 @@ func ValidateShaders() error {
 }
 
 // bgWGSL renders the full-stage elliptical radial gradient background plus the
-// two soft ground shadows under the keycaps and subtle glow halos when active,
-// ensuring zero seam between the 3D square viewport and the left stage column.
+// soft ground shadow under the active 3D prop and subtle scene mood halo (uAccent).
 const bgWGSL = `
 struct BgUniforms {
 	// x: lightMode (0 dark, 1 light), y: upProgress, z: downProgress, w: encodeSRGB
 	params: vec4<f32>,
-	// xy: stage size in pixels, zw: unused
+	// xy: stage size in pixels, z: sideChordMode (1 = dual shadow, 0 = centered prop shadow), w: accentStrength
 	stageSize: vec4<f32>,
+	// rgb: scene mood accent color (linear/srgb tint), a: unused
+	accent: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> bg: BgUniforms;
@@ -39,7 +40,6 @@ fn vs_bg(@builtin(vertex_index) vid: u32) -> BgOut {
 	let clip = p[vid];
 	var out: BgOut;
 	out.pos = vec4<f32>(clip, 0.9999, 1.0);
-	// uv (0,0) top-left -> (1,1) bottom-right matching CSS stage coordinates
 	out.uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
 	return out;
 }
@@ -63,7 +63,7 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
 	let uv = in.uv;
 	let lightMode = bg.params.x;
 
-	// Dark gradient: center (0.51, 0.46), radii (0.97, 0.65)
+	// Dark deep-ocean gradient
 	let dDark = length((uv - vec2<f32>(0.51, 0.46)) / vec2<f32>(0.97, 0.65));
 	let darkCol = evalStop3(
 		clamp(dDark, 0.0, 1.0), 0.44, 0.79,
@@ -73,7 +73,7 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
 		vec3<f32>(0.0824, 0.1216, 0.2235), // #151F39
 	);
 
-	// Light gradient: center (0.46, 0.40), radii (1.01, 0.66)
+	// Light crisp-snow gradient
 	let dLight = length((uv - vec2<f32>(0.46, 0.40)) / vec2<f32>(1.01, 0.66));
 	let lightCol = evalStop3(
 		clamp(dLight, 0.0, 1.0), 0.47, 0.81,
@@ -85,42 +85,54 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
 
 	var col = mix(darkCol, lightCol, lightMode);
 
-	// Soft keycap shadows centered at (131/388, 445.5/592) and (257/388, 445.5/592)
-	let shCenterL = vec2<f32>(131.0 / 388.0, 445.5 / 592.0);
-	let shCenterR = vec2<f32>(257.0 / 388.0, 445.5 / 592.0);
-	let shRadii = vec2<f32>(74.0 / 388.0, 18.0 / 592.0);
-	let shL = exp(-2.2 * dot((uv - shCenterL) / shRadii, (uv - shCenterL) / shRadii));
-	let shR = exp(-2.2 * dot((uv - shCenterR) / shRadii, (uv - shCenterR) / shRadii));
-	let shCol = mix(vec3<f32>(0.0118, 0.0471, 0.1961), vec3<f32>(0.2431, 0.3529, 0.7137), lightMode);
-	let shAlpha = mix(0.62, 0.30, lightMode);
-	col = mix(col, shCol, clamp((shL + shR) * shAlpha, 0.0, 0.75));
+	// Soft scene mood ambient halo around the prop zone
+	let accentStr = bg.stageSize.w;
+	if (accentStr > 0.001) {
+		let dMood = (uv - vec2<f32>(0.50, 0.60)) / vec2<f32>(0.55, 0.36);
+		let gMood = exp(-1.8 * dot(dMood, dMood)) * accentStr * mix(0.22, 0.12, lightMode);
+		col = mix(col, bg.accent.xyz, clamp(gMood, 0.0, 0.35));
+	}
 
-	// Subtle glow halo behind active keycaps
-	let haloRadii = vec2<f32>(72.0 / 388.0, 52.0 / 592.0);
+	// Ground shadow: dual shadow in sidechord mode, centered wide shadow for other 4 prop sets
+	let shCol = mix(vec3<f32>(0.0118, 0.0471, 0.1961), vec3<f32>(0.2431, 0.3529, 0.7137), lightMode);
+	let shAlpha = mix(0.60, 0.28, lightMode);
+	if (bg.stageSize.z > 0.5) {
+		let shCenterL = vec2<f32>(0.34, 0.76);
+		let shCenterR = vec2<f32>(0.66, 0.76);
+		let shRadii = vec2<f32>(0.19, 0.032);
+		let shL = exp(-2.2 * dot((uv - shCenterL) / shRadii, (uv - shCenterL) / shRadii));
+		let shR = exp(-2.2 * dot((uv - shCenterR) / shRadii, (uv - shCenterR) / shRadii));
+		col = mix(col, shCol, clamp((shL + shR) * shAlpha, 0.0, 0.75));
+	} else {
+		let shCenter = vec2<f32>(0.50, 0.77);
+		let shRadii = vec2<f32>(0.34, 0.036);
+		let shC = exp(-2.0 * dot((uv - shCenter) / shRadii, (uv - shCenter) / shRadii));
+		col = mix(col, shCol, clamp(shC * shAlpha, 0.0, 0.70));
+	}
+
+	// Subtle glow halo behind active keycaps in sidechord mode
+	let haloRadii = vec2<f32>(0.20, 0.09);
 	let upA = bg.params.y;
 	let dnA = bg.params.z;
 	if (upA > 0.001) {
-		let dU = (uv - vec2<f32>(131.0 / 388.0, 401.0 / 592.0)) / haloRadii;
+		let dU = (uv - vec2<f32>(0.34, 0.68)) / haloRadii;
 		let gU = exp(-1.9 * dot(dU, dU)) * upA * mix(0.45, 0.22, lightMode);
 		col = mix(col, vec3<f32>(0.1608, 0.7059, 1.0), clamp(gU, 0.0, 0.6));
 	}
 	if (dnA > 0.001) {
-		let dD = (uv - vec2<f32>(257.0 / 388.0, 401.0 / 592.0)) / haloRadii;
+		let dD = (uv - vec2<f32>(0.66, 0.68)) / haloRadii;
 		let gD = exp(-1.9 * dot(dD, dD)) * dnA * mix(0.42, 0.20, lightMode);
 		col = mix(col, vec3<f32>(0.5804, 0.4392, 1.0), clamp(gD, 0.0, 0.6));
 	}
 
 	if (bg.params.w < 0.5) {
-		// Swapchain is sRGB-encoded hardware format, so output linear values.
 		return vec4<f32>(srgbToLinear(col), 1.0);
 	}
 	return vec4<f32>(col, 1.0);
 }
 `
 
-// whaleWGSL implements the 5-light PBR-lite shader ported 1:1 from Tuck-UI-v2-3D-Preview.html,
-// mapping the orthographic 3D viewport into the stage's square (0, 89, 388, 388) box
-// with Metal [0, 1] clip depth.
+// whaleWGSL implements the 5-light PBR-lite shader with ACES Filmic tone mapping.
 const whaleWGSL = `
 struct DrawUniforms {
 	model: mat4x4<f32>,
@@ -149,10 +161,8 @@ fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>) -> VsOut {
 	out.worldPos = wp;
 	out.worldNormal = nmat * n;
 
-	// Orthographic camera half-extent 2.115 mapped into the square 3D viewport inside the stage.
 	let ortho = wp.xy / 2.115;
 	let clipXY = ortho * u.viewport.zw + u.viewport.xy;
-	// Metal clip Z is [0, 1]: +Z toward viewer maps to smaller depth values.
 	let clipZ = clamp(0.5 - wp.z / 8.0, 0.0, 1.0);
 	out.pos = vec4<f32>(clipXY, clipZ, 1.0);
 	return out;
@@ -193,7 +203,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 	}
 
 	if (u.extra.y < 0.5) {
-		// Hardware sRGB swapchain will apply linear->sRGB automatically.
 		return vec4<f32>(pow(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), 1.0);
 	}
 	return vec4<f32>(srgb, 1.0);

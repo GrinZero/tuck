@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -18,39 +20,60 @@ import (
 	"github.com/GrinZero/tuck/internal/brand"
 	"github.com/GrinZero/tuck/internal/config"
 	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/GrinZero/tuck/internal/plugins/capture"
+	"github.com/GrinZero/tuck/internal/plugins/keepawake"
+	"github.com/GrinZero/tuck/internal/plugins/menubar"
 )
 
-// Controller holds all reactive state, the plugin manager, config watcher,
-// 3D stage interaction signals, and desktop integrations.
+// Controller holds all reactive state, the unified native plugin host, config watcher,
+// 3D stage signals, tray popover, capture HUD, and floating Pin windows.
 type Controller struct {
-	opts      LaunchOptions
-	scope     *core.Scope
-	backend   *plugin.NativeExtBackend
-	manager   *plugin.Manager
-	watcher   *config.Watcher
-	tray      *desktop.Tray
-	stopGuide func()
+	opts           LaunchOptions
+	scope          *core.Scope
+	builtinBackend *plugin.BuiltinBackend
+	nativeBackend  *plugin.NativeExtBackend
+	manager        *plugin.Manager
+	watcher        *config.Watcher
+	tray           *desktop.Tray
+	trayPanel      *core.Window
+	stopGuide      func()
+
+	menuBarPlugin   *menubar.Plugin
+	capturePlugin   *capture.Plugin
+	keepAwakePlugin *keepawake.Plugin
 
 	mu            sync.Mutex
 	appCfg        config.AppConfig
 	frontmostSnap plugin.FrontmostSnapshot
 	trialTimer    *time.Timer
+	pinWindows    map[string]*core.Window
+	overlayWin    *core.Window
 
-	// Appearance state synced across main window, 3D stage, and tray panel.
+	// Appearance state synced across main window, 3D stage, tray panel, HUD, and Pins.
 	Appearance *core.Signal[core.Appearance]
 	IsDark     *core.Signal[bool]
 
-	// Spatial UI & 3D interaction signals
+	// Multi-plugin navigation & sheets
+	ActivePage     *core.Signal[PageID]
+	OverviewFilter *core.Signal[string] // "all" or "running"
+	ShowPluginHub  *core.Signal[bool]
+	ShowSettings   *core.Signal[bool]
+
+	// 3D & SideChord spatial signals
 	ExpandedGroup *core.Signal[GroupID]
 	HoverMask     *core.Signal[int]
 	TrialMask     *core.Signal[int]
-	ShowToolbox   *core.Signal[bool]
-	ShowSettings  *core.Signal[bool]
 	SimScenario   *core.Signal[string]
 	SimResultText *core.Signal[string]
 
-	// Core domain signals
+	// Core domain signals across all 4 built-in plugins + external .dylibs
 	Plugins          *core.Signal[[]plugin.Snapshot]
+	MenuBarConfig    *core.Signal[config.MenuBarConfig]
+	MenuBarStatus    *core.Signal[menubar.Status]
+	CaptureConfig    *core.Signal[config.CaptureConfig]
+	CaptureStatus    *core.Signal[capture.Status]
+	KeepAwakeConfig  *core.Signal[config.KeepAwakeConfig]
+	KeepAwakeStatus  *core.Signal[keepawake.Status]
 	SideConfig       *core.Signal[config.SideChordConfig]
 	SideStatus       *core.Signal[SideChordStatus]
 	Devices          *core.Signal[[]HIDDevice]
@@ -60,16 +83,19 @@ type Controller struct {
 	ActivityLog      *core.Signal[[]string]
 	ConfigReloadNote *core.Signal[string]
 
-	// Editable draft state for the currently expanded group drawer (L2)
+	// SideChord inline editor draft state (L2)
 	DraftTapKind  *core.Signal[config.SlotKind]
 	DraftTapKey   *core.Signal[string]
 	DraftHoldKind *core.Signal[config.SlotKind]
 	DraftHoldKey  *core.Signal[string]
 	DraftHoldMs   *core.Signal[float64]
 	DraftRepeatMs *core.Signal[float64]
+
+	// Active Capture Selection & Annotation HUD session
+	CaptureSession *CaptureOverlayState
 }
 
-// NewController initializes the reactive plugin host inside an NSGo scope.
+// NewController initializes the unified native multi-plugin host inside an NSGo scope.
 func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = brand.ConfigPath()
@@ -78,11 +104,21 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	if err != nil {
 		cfg = config.DefaultAppConfig()
 	}
-	if opts.EnableLiveHook {
+	if opts.EnableLiveHook && !opts.ConflictStatus.Detected {
 		sc := cfg.SideChord()
 		sc.LiveCapture = true
 		cfg.SetSideChord(sc)
 	}
+	// Safety invariant: when a conflicting external daemon is present, never auto-enable live capture.
+	if opts.ConflictStatus.Detected {
+		sc := cfg.SideChord()
+		sc.LiveCapture = false
+		cfg.SetSideChord(sc)
+	}
+
+	mc := cfg.MenuBar()
+	cc := cfg.Capture()
+	kc := cfg.KeepAwake()
 	sc := cfg.SideChord()
 
 	initAppearance := opts.InitialAppearance
@@ -100,20 +136,38 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		cx.SetAppearance(initAppearance)
 	}
 
+	initPage := opts.InitialPage
+	if initPage == "" {
+		if opts.InitialExpand != GroupNone {
+			initPage = PageSideChord
+		} else {
+			initPage = PageOverview
+		}
+	}
+
 	c := &Controller{
 		opts:             opts,
 		scope:            cx,
 		appCfg:           cfg,
+		pinWindows:       make(map[string]*core.Window),
 		Appearance:       core.NewSignal(cx, initAppearance),
 		IsDark:           core.NewSignal(cx, initDark),
+		ActivePage:       core.NewSignal(cx, initPage),
+		OverviewFilter:   core.NewSignal(cx, "all"),
+		ShowPluginHub:    core.NewSignal(cx, false),
+		ShowSettings:     core.NewSignal(cx, false),
 		ExpandedGroup:    core.NewSignal(cx, GroupNone),
 		HoverMask:        core.NewSignal(cx, 0),
 		TrialMask:        core.NewSignal(cx, 0),
-		ShowToolbox:      core.NewSignal(cx, false),
-		ShowSettings:     core.NewSignal(cx, false),
 		SimScenario:      core.NewSignal(cx, ""),
 		SimResultText:    core.NewSignal(cx, "只显示结果，不会发送按键。"),
-		Plugins:          core.NewSignalFunc(cx, []plugin.Snapshot(nil), slices.Equal),
+		Plugins:          core.NewSignalFunc(cx, []plugin.Snapshot(nil), func(a, b []plugin.Snapshot) bool { return false }),
+		MenuBarConfig:    core.NewSignalFunc(cx, mc, func(a, b config.MenuBarConfig) bool { return false }),
+		MenuBarStatus:    core.NewSignalFunc(cx, menubar.Status{Enabled: mc.Enabled, Collapsed: mc.Collapsed, AlwaysVisible: mc.AlwaysVisible, HiddenItems: mc.HiddenItems}, func(a, b menubar.Status) bool { return false }),
+		CaptureConfig:    core.NewSignal(cx, cc),
+		CaptureStatus:    core.NewSignalFunc(cx, capture.Status{Enabled: cc.Enabled}, func(a, b capture.Status) bool { return false }),
+		KeepAwakeConfig:  core.NewSignal(cx, kc),
+		KeepAwakeStatus:  core.NewSignal(cx, keepawake.Status{AssertionKind: "none", LidClosePolicy: kc.LidClosePolicy}),
 		SideConfig:       core.NewSignal(cx, sc),
 		SideStatus:       core.NewSignal(cx, SideChordStatus{MiddleButtonPassthrough: true, UpButton: sc.UpButton, DownButton: sc.DownButton}),
 		Devices:          core.NewSignalFunc(cx, []HIDDevice(nil), func(a, b []HIDDevice) bool { return false }),
@@ -128,6 +182,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		DraftHoldKey:     core.NewSignal(cx, "fn"),
 		DraftHoldMs:      core.NewSignal(cx, float64(sc.UpHoldMs)),
 		DraftRepeatMs:    core.NewSignal(cx, float64(sc.RepeatIntervalMs)),
+		CaptureSession:   NewCaptureOverlayState(cx),
 	}
 
 	// Keep IsDark in sync when following system appearance.
@@ -142,11 +197,51 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		}
 	})
 
-	c.backend = plugin.NewNativeExtBackend(cx)
-	tsxStub := plugin.NewTSXBackendStub()
+	// Register unified native backends: built-in first-class Go/ObjC++ + external .dylib nativeext.
+	c.builtinBackend = plugin.NewBuiltinBackend()
+	enableNativeStatusBar := !opts.SkipTray
+	c.builtinBackend.Register(menubar.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
+		p := menubar.New(cb, enableNativeStatusBar)
+		p.SetStatusListener(func(st menubar.Status) {
+			cx.Post(func() {
+				c.MenuBarStatus.Set(st)
+				c.mu.Lock()
+				mcCur := c.appCfg.MenuBar()
+				mcCur.Collapsed = st.Collapsed
+				c.appCfg.SetMenuBar(mcCur)
+				c.mu.Unlock()
+				c.MenuBarConfig.Set(mcCur)
+			})
+		})
+		c.menuBarPlugin = p
+		return p
+	})
+	c.builtinBackend.Register(capture.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
+		p := capture.New(cb)
+		p.SetStatusListener(func(st capture.Status) {
+			cx.Post(func() {
+				c.CaptureStatus.Set(st)
+				c.syncPinWindows(st)
+			})
+		})
+		c.capturePlugin = p
+		return p
+	})
+	c.builtinBackend.Register(keepawake.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
+		p := keepawake.New(cb, nil)
+		p.SetStatusListener(func(st keepawake.Status) {
+			cx.Post(func() {
+				c.KeepAwakeStatus.Set(st)
+			})
+		})
+		c.keepAwakePlugin = p
+		return p
+	})
+
+	c.nativeBackend = plugin.NewNativeExtBackend(cx)
 	c.manager = plugin.NewManager(opts.PluginDirs, plugin.HostCallbacks{
 		OnMetaRegistered: func(pluginID string, meta plugin.PluginMeta) {
-			c.appendLog(fmt.Sprintf("已载入插件：%s (%s v%s)", meta.Name, meta.Track, meta.Version))
+			c.appendLog(fmt.Sprintf("已挂载原生插件：%s (%s v%s)", meta.Name, meta.Track, meta.Version))
 			c.refreshPlugins()
 		},
 		OnEvent: func(ev plugin.PluginEvent) {
@@ -165,7 +260,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			defer c.mu.Unlock()
 			return c.frontmostSnap
 		},
-	}, c.backend, tsxStub)
+	}, c.builtinBackend, c.nativeBackend)
 	c.manager.SetRefreshHook(func() {
 		cx.Post(c.refreshPlugins)
 	})
@@ -174,13 +269,19 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.BannerNotice.Set("插件加载提示：" + err.Error())
 	}
 	c.refreshPlugins()
-	c.RefreshSideChordStatus()
+	c.RefreshAllPluginStatuses()
 	c.ProbeDevices()
 	c.RefreshPermissions()
 	c.RefreshFrontmostApp()
 
 	if opts.InitialExpand != GroupNone {
+		c.ActivePage.Set(PageSideChord)
 		c.ExpandGroup(opts.InitialExpand)
+	}
+
+	// Register global hotkeys when running in real desktop mode (not headless tests).
+	if !opts.SkipTray {
+		c.registerGlobalHotkeys(cx)
 	}
 
 	c.watcher = config.NewWatcher(opts.ConfigPath, 400*time.Millisecond,
@@ -199,7 +300,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 
 	stopPoll := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(2000 * time.Millisecond)
+		ticker := time.NewTicker(2500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -221,7 +322,23 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			c.trialTimer.Stop()
 			c.trialTimer = nil
 		}
+		wins := make([]*core.Window, 0, len(c.pinWindows))
+		for _, w := range c.pinWindows {
+			wins = append(wins, w)
+		}
+		c.pinWindows = make(map[string]*core.Window)
+		ov := c.overlayWin
+		c.overlayWin = nil
 		c.mu.Unlock()
+
+		for _, w := range wins {
+			if w != nil {
+				w.Close()
+			}
+		}
+		if ov != nil {
+			ov.Close()
+		}
 		if c.stopGuide != nil {
 			c.stopGuide()
 			c.stopGuide = nil
@@ -229,6 +346,8 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		if c.watcher != nil {
 			c.watcher.Stop()
 		}
+		// Strictly release any KeepAwake IOKit assertion & close all plugins cleanly.
+		keepawake.ReleaseAllAssertions()
 		_ = c.manager.Close()
 	})
 
@@ -252,13 +371,38 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 				w.Focus()
 			}
 		}
+		if opts.DemoPin {
+			ctrl.OpenSamplePin("Tuck v3 色板速查")
+		}
+		if opts.DemoCaptureHUD {
+			ctrl.OpenCaptureOverlayDemo()
+		}
 	}
+}
+
+func (c *Controller) registerGlobalHotkeys(cx *core.Scope) {
+	cc := c.CaptureConfig.Get()
+	desktop.RegisterHotKey(cx, cc.RegionHotkey, func() {
+		if c.CaptureConfig.Get().Enabled {
+			c.StartRegionCapture(false)
+		}
+	})
+	desktop.RegisterHotKey(cx, cc.PinHotkey, func() {
+		if c.CaptureConfig.Get().Enabled {
+			c.StartRegionCapture(true)
+		}
+	})
+	desktop.RegisterHotKey(cx, cc.TogglePinsHotkey, func() {
+		if c.CaptureConfig.Get().Enabled {
+			c.ToggleAllPins()
+		}
+	})
 }
 
 func (c *Controller) setupTray(app *core.Scope) {
 	panel := desktop.OpenPanel(app, desktop.PanelOptions{
-		Width:      320,
-		Height:     246,
+		Width:      344,
+		Height:     432,
 		HideOnBlur: true,
 	}, func(cx *core.Scope) core.Node {
 		return TrayPanelView(cx, c, func() {
@@ -266,8 +410,11 @@ func (c *Controller) setupTray(app *core.Scope) {
 				w.Show()
 				w.Focus()
 			}
+		}, func() {
+			desktop.RequestQuit(app)
 		})
 	})
+	c.trayPanel = panel
 	c.tray = desktop.NewTray(app, desktop.TrayOptions{
 		Icon:     assets.TrayTemplatePNG,
 		Template: true,
@@ -284,25 +431,24 @@ func (c *Controller) setupTray(app *core.Scope) {
 }
 
 func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
+	kaSt := c.KeepAwakeStatus.Get()
+	mbSt := c.MenuBarStatus.Get()
 	sc := c.SideConfig.Get()
-	st := c.SideStatus.Get()
-	modeLabel := "当前模式：仅预览"
-	if st.LiveTapActive {
-		modeLabel = "当前模式：已接管侧键"
-	} else if sc.LiveCapture {
-		modeLabel = "当前模式：等待辅助功能权限"
+
+	kaLabel := "开启防休眠（1 小时）"
+	if kaSt.Active {
+		kaLabel = fmt.Sprintf("停止防休眠（剩余 %s）", keepawake.FormatShortCountdown(kaSt))
 	}
-	items := []desktop.MenuItem{
-		{Label: fmt.Sprintf("%s %s", brand.AppName, brand.Version), Disabled: true},
-		{Label: modeLabel, Disabled: true},
+	mbLabel := "展开顶栏隐藏图标"
+	if !mbSt.Collapsed {
+		mbLabel = "收起顶栏隐藏图标"
 	}
-	if c.opts.ConflictStatus.Detected {
-		items = append(items, desktop.MenuItem{Label: "检测到同类工具运行，已保持仅预览", Disabled: true})
-	}
-	items = append(items,
-		desktop.MenuItem{Separator: true},
-		desktop.MenuItem{
-			Label: "打开设置…",
+
+	return []desktop.MenuItem{
+		{Label: fmt.Sprintf("%s %s · %d 个原生插件", brand.AppName, brand.Version, c.CorePluginCount()), Disabled: true},
+		{Separator: true},
+		{
+			Label: "打开 Tuck 主窗口…",
 			OnSelect: func() {
 				if w := app.MainWindow(); w != nil {
 					w.Show()
@@ -310,51 +456,430 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 				}
 			},
 		},
-		desktop.MenuItem{
-			Label:     "启用鼠标侧键",
-			Checkable: true,
-			Checked:   sc.Enabled,
-			OnSelect: func() {
-				c.ToggleSideChordEnabled(!sc.Enabled)
-			},
+		{
+			Label:    "区域截图与标注 (⌘⇧A)",
+			OnSelect: func() { c.StartRegionCapture(false) },
 		},
-		desktop.MenuItem{
-			Label:     "接管侧键",
+		{
+			Label:    kaLabel,
+			OnSelect: func() { c.ToggleKeepAwake(!kaSt.Active) },
+		},
+		{
+			Label:    mbLabel,
+			OnSelect: func() { c.ToggleMenuBarCollapsed() },
+		},
+		{
+			Label:     "接管鼠标侧键",
 			Checkable: true,
 			Checked:   sc.LiveCapture,
-			Disabled:  !sc.Enabled,
-			OnSelect: func() {
-				c.ToggleLiveCapture(!sc.LiveCapture)
-			},
+			OnSelect:  func() { c.ToggleLiveCapture(!sc.LiveCapture) },
 		},
-		desktop.MenuItem{Separator: true},
-		desktop.MenuItem{
-			Label: "切换深色 / 浅色外观",
-			OnSelect: func() {
-				c.ToggleAppearance()
-			},
+		{Separator: true},
+		{
+			Label:    "切换深色 / 浅色外观",
+			OnSelect: func() { c.ToggleAppearance() },
 		},
-		desktop.MenuItem{
-			Label: "打开辅助功能设置…",
-			OnSelect: func() {
-				c.StartAccessibilityGuide()
-			},
-		},
-		desktop.MenuItem{Separator: true},
-		desktop.MenuItem{Label: "退出 " + brand.AppName, Role: desktop.MenuQuit},
-	)
-	return items
+		{Separator: true},
+		{Label: "退出 " + brand.AppName, Role: desktop.MenuQuit},
+	}
 }
 
-// Active3DMask combines the currently expanded editing group and any brief trial pulse.
+// =========================================================================
+// Unified Runtime Semantics (QA Fix #3: 100% consistent across overview, rail dots, switches, and counter)
+// =========================================================================
+
+// CorePluginCount returns total mounted plugins (4 built-in + any external .dylibs).
+func (c *Controller) CorePluginCount() int {
+	snaps := c.Plugins.Get()
+	if len(snaps) < 4 {
+		return 4
+	}
+	return len(snaps)
+}
+
+// IsPluginRunning returns whether a core plugin is actively running right now.
+// Specifically, SideChord in safe "仅预览" mode is NOT running live takeover, so its
+// rail dot, overview switch, and top running counter stay strictly aligned with zero contradiction.
+func (c *Controller) IsPluginRunning(page PageID) bool {
+	switch page {
+	case PageMenuBar:
+		return c.MenuBarConfig.Get().Enabled
+	case PageCapture:
+		return c.CaptureConfig.Get().Enabled
+	case PageKeepAwake:
+		return c.KeepAwakeStatus.Get().Active
+	case PageSideChord:
+		return c.SideConfig.Get().Enabled && c.SideStatus.Get().LiveTapActive
+	default:
+		return false
+	}
+}
+
+// RunningPluginCount returns the exact count of currently running core plugins.
+func (c *Controller) RunningPluginCount() int {
+	n := 0
+	for _, p := range []PageID{PageMenuBar, PageCapture, PageKeepAwake, PageSideChord} {
+		if c.IsPluginRunning(p) {
+			n++
+		}
+	}
+	return n
+}
+
+// RefreshAllPluginStatuses syncs all 4 core plugin statuses into reactive signals.
+func (c *Controller) RefreshAllPluginStatuses() {
+	if c.menuBarPlugin != nil {
+		c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	}
+	if c.capturePlugin != nil {
+		c.CaptureStatus.Set(c.capturePlugin.Status())
+	}
+	if c.keepAwakePlugin != nil {
+		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+	}
+	c.RefreshSideChordStatus()
+}
+
+// Navigate switches the active page in the left plugin rail.
+func (c *Controller) Navigate(p PageID) {
+	c.ShowPluginHub.Set(false)
+	c.ShowSettings.Set(false)
+	if p != PageSideChord {
+		c.ExpandedGroup.Set(GroupNone)
+		c.HoverMask.Set(0)
+	}
+	c.ActivePage.Set(p)
+}
+
+// =========================================================================
+// MenuBar Organizer Actions
+// =========================================================================
+
+func (c *Controller) ToggleMenuBarEnabled(enabled bool) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.Enabled = enabled
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, "顶栏收纳已"+boolText(enabled, "启用", "停用"))
+}
+
+func (c *Controller) SetMenuBarCollapsed(collapsed bool) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.Collapsed = collapsed
+	if !mc.Enabled {
+		mc.Enabled = true
+	}
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, boolText(collapsed, "顶栏已收纳隐藏图标", "顶栏已展开全部图标"))
+}
+
+func (c *Controller) ToggleMenuBarCollapsed() {
+	c.SetMenuBarCollapsed(!c.MenuBarConfig.Get().Collapsed)
+}
+
+func (c *Controller) MoveMenuBarItem(name string, toHidden bool) {
+	c.mu.Lock()
+	mc := menubar.MoveItemBetweenZones(c.appCfg.MenuBar(), name, toHidden)
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	zone := "常显区"
+	if toHidden {
+		zone = "隐藏区"
+	}
+	c.commitConfig(cfgCopy, fmt.Sprintf("已将「%s」移至%s", name, zone))
+}
+
+func (c *Controller) SetMenuBarExpandTrigger(trigger string) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.ExpandTrigger = trigger
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, "已更新顶栏展开触发方式")
+}
+
+func (c *Controller) SetMenuBarAutoCollapse(enabled bool, sec int) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.AutoCollapse = enabled
+	if sec > 0 {
+		mc.AutoCollapseSec = sec
+	}
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, "已更新顶栏自动收起策略")
+}
+
+func (c *Controller) SetMenuBarSeparatorStyle(style string) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.SeparatorStyle = style
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, "已更新顶栏分隔符样式")
+}
+
+// =========================================================================
+// KeepAwake Actions (including QA Fix #1: LidClosePolicy + strict release)
+// =========================================================================
+
+func (c *Controller) ToggleKeepAwake(enable bool) {
+	if enable {
+		dur := c.KeepAwakeConfig.Get().DefaultDurationMin
+		c.StartKeepAwakeDuration(dur)
+		return
+	}
+	c.StopKeepAwake()
+}
+
+func (c *Controller) StartKeepAwakeDuration(minutes int) {
+	c.mu.Lock()
+	kc := c.appCfg.KeepAwake()
+	kc.Enabled = true
+	kc.DefaultDurationMin = minutes
+	c.appCfg.SetKeepAwake(kc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+
+	if c.keepAwakePlugin != nil {
+		raw, _ := json.Marshal(kc)
+		_ = c.keepAwakePlugin.ApplyConfig(raw)
+		if err := c.keepAwakePlugin.StartDuration(minutes); err != nil {
+			c.BannerNotice.Set("开启防休眠失败：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+		}
+		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+	}
+	c.KeepAwakeConfig.Set(kc)
+	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
+	if c.watcher != nil {
+		c.watcher.MarkSaved(cfgCopy)
+	}
+	c.appendLog(fmt.Sprintf("已开启防休眠（%s）", keepAwakeDurationLabel(minutes)))
+}
+
+func (c *Controller) AddKeepAwakeMinutes(minutes int) {
+	if c.keepAwakePlugin == nil {
+		return
+	}
+	c.keepAwakePlugin.AddMinutes(minutes)
+	c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+	c.appendLog(fmt.Sprintf("防休眠已延长 %d 分钟", minutes))
+}
+
+func (c *Controller) StopKeepAwake() {
+	if c.keepAwakePlugin != nil {
+		c.keepAwakePlugin.Stop("已停止防休眠并释放电源断言")
+		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+	}
+	c.mu.Lock()
+	kc := c.appCfg.KeepAwake()
+	kc.Enabled = false
+	c.appCfg.SetKeepAwake(kc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+
+	c.KeepAwakeConfig.Set(kc)
+	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
+	if c.watcher != nil {
+		c.watcher.MarkSaved(cfgCopy)
+	}
+	c.appendLog("已停止防休眠并释放 IOKit 电源断言")
+}
+
+func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig), note string) {
+	c.mu.Lock()
+	kc := c.appCfg.KeepAwake()
+	mutate(&kc)
+	kc.Normalize()
+	c.appCfg.SetKeepAwake(kc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+
+	c.KeepAwakeConfig.Set(kc)
+	if c.keepAwakePlugin != nil {
+		raw, _ := json.Marshal(kc)
+		_ = c.keepAwakePlugin.ApplyConfig(raw)
+		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+	}
+	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
+	if c.watcher != nil {
+		c.watcher.MarkSaved(cfgCopy)
+	}
+	c.appendLog(note)
+}
+
+func keepAwakeDurationLabel(min int) string {
+	switch min {
+	case 0:
+		return "直到手动关闭 ∞"
+	case 15:
+		return "15 分钟"
+	case 30:
+		return "30 分钟"
+	case 60:
+		return "1 小时"
+	case 120:
+		return "2 小时"
+	case 300:
+		return "5 小时"
+	default:
+		return fmt.Sprintf("%d 分钟", min)
+	}
+}
+
+// =========================================================================
+// Capture & Pin Actions
+// =========================================================================
+
+func (c *Controller) ToggleCaptureEnabled(enabled bool) {
+	c.mu.Lock()
+	cc := c.appCfg.Capture()
+	cc.Enabled = enabled
+	c.appCfg.SetCapture(cc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, "轻量截图与贴图已"+boolText(enabled, "启用", "停用"))
+}
+
+func (c *Controller) UpdateCaptureConfig(mutate func(*config.CaptureConfig), note string) {
+	c.mu.Lock()
+	cc := c.appCfg.Capture()
+	mutate(&cc)
+	cc.Normalize()
+	c.appCfg.SetCapture(cc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitConfig(cfgCopy, note)
+}
+
+func (c *Controller) ToggleAllPins() {
+	if c.capturePlugin == nil {
+		return
+	}
+	c.capturePlugin.ToggleAllPinsVisibility()
+	st := c.capturePlugin.Status()
+	c.CaptureStatus.Set(st)
+	c.syncPinWindows(st)
+}
+
+func (c *Controller) RemovePin(id string) {
+	if c.capturePlugin == nil {
+		return
+	}
+	c.capturePlugin.RemovePin(id)
+}
+
+func (c *Controller) TogglePinVisible(id string) {
+	if c.capturePlugin == nil {
+		return
+	}
+	c.capturePlugin.TogglePinVisible(id)
+}
+
+func (c *Controller) CopyPin(id string) {
+	if c.capturePlugin == nil {
+		return
+	}
+	if err := c.capturePlugin.CopyPinByID(id); err != nil {
+		c.BannerNotice.Set("复制贴图失败：" + err.Error())
+		return
+	}
+	c.BannerNotice.Set("")
+}
+
+func (c *Controller) AdjustPinScale(id string, delta int) {
+	if c.capturePlugin == nil {
+		return
+	}
+	c.capturePlugin.AdjustPinScale(id, delta)
+}
+
+func (c *Controller) CyclePinOpacity(id string) {
+	if c.capturePlugin == nil {
+		return
+	}
+	c.capturePlugin.CyclePinOpacity(id, 0)
+}
+
+func (c *Controller) RevealScreenshotsDir() {
+	dir := c.CaptureConfig.Get().SaveDir
+	_ = os.MkdirAll(dir, 0o755)
+	_ = exec.Command("open", dir).Start()
+}
+
+// OpenSamplePin creates a real floating desktop Pin window with a crisp Tuck preview image.
+func (c *Controller) OpenSamplePin(title string) {
+	if c.capturePlugin == nil {
+		return
+	}
+	img := capture.GeneratePreviewCanvas(420, 236, c.IsDark.Get())
+	if _, err := c.capturePlugin.AddPin(title, img); err != nil {
+		c.BannerNotice.Set("创建贴图失败：" + err.Error())
+	}
+}
+
+// PinImage creates a real floating Pin from any captured/annotated image.
+func (c *Controller) PinImage(title string, img image.Image) {
+	if c.capturePlugin == nil {
+		return
+	}
+	if _, err := c.capturePlugin.AddPin(title, img); err != nil {
+		c.BannerNotice.Set("置顶贴图失败：" + err.Error())
+	}
+}
+
+// =========================================================================
+// External Plugin Hub Actions
+// =========================================================================
+
+func (c *Controller) OpenUserPluginsDir() {
+	dir := brand.UserPluginsDir()
+	_ = os.MkdirAll(dir, 0o755)
+	_ = exec.Command("open", dir).Start()
+}
+
+func (c *Controller) RescanExternalPlugins() {
+	c.mu.Lock()
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	added, err := c.manager.RescanExternal(context.Background(), cfgCopy)
+	if err != nil {
+		c.BannerNotice.Set("扫描插件目录失败：" + err.Error())
+		return
+	}
+	c.refreshPlugins()
+	if added > 0 {
+		c.appendLog(fmt.Sprintf("热发现并载入 %d 个外部原生插件", added))
+	} else {
+		c.appendLog("已扫描 ~/.config/tuck/plugins/，暂无新增 .dylib 插件")
+	}
+}
+
+// =========================================================================
+// SideChord & Shared Controller Helpers (100% preserved v2 behavior)
+// =========================================================================
+
 func (c *Controller) Active3DMask() int {
+	if c.ActivePage.Get() != PageSideChord {
+		return 0
+	}
 	if tm := c.TrialMask.Get(); tm != 0 {
 		return tm
 	}
 	return GroupMask(c.ExpandedGroup.Get())
 }
 
-// PrimaryDevice returns the first detected mouse device (ERGO M575 preferred), if any.
 func (c *Controller) PrimaryDevice() (HIDDevice, bool) {
 	devs := c.Devices.Get()
 	if len(devs) == 0 {
@@ -363,7 +888,6 @@ func (c *Controller) PrimaryDevice() (HIDDevice, bool) {
 	return devs[0], true
 }
 
-// SetAppearance updates the root NSGo appearance across all windows & panels.
 func (c *Controller) SetAppearance(a core.Appearance) {
 	c.Appearance.Set(a)
 	c.scope.SetAppearance(a)
@@ -377,7 +901,6 @@ func (c *Controller) SetAppearance(a core.Appearance) {
 	}
 }
 
-// ToggleAppearance flips between Light and Dark appearances immediately.
 func (c *Controller) ToggleAppearance() {
 	if c.IsDark.Get() {
 		c.SetAppearance(core.AppearanceLight)
@@ -386,7 +909,6 @@ func (c *Controller) ToggleAppearance() {
 	}
 }
 
-// ToggleExpandGroup toggles a gesture group's inline spatial editor drawer.
 func (c *Controller) ToggleExpandGroup(g GroupID) {
 	if c.ExpandedGroup.Get() == g {
 		c.ExpandedGroup.Set(GroupNone)
@@ -395,14 +917,13 @@ func (c *Controller) ToggleExpandGroup(g GroupID) {
 	c.ExpandGroup(g)
 }
 
-// ExpandGroup opens group g's inline editor and loads its current settings into draft signals.
 func (c *Controller) ExpandGroup(g GroupID) {
 	if g == GroupNone {
 		c.ExpandedGroup.Set(GroupNone)
 		return
 	}
 	c.ShowSettings.Set(false)
-	c.ShowToolbox.Set(false)
+	c.ShowPluginHub.Set(false)
 	sc := c.SideConfig.Get()
 	var tapExpr, holdExpr string
 	var holdMs int
@@ -425,12 +946,10 @@ func (c *Controller) ExpandGroup(g GroupID) {
 	c.ExpandedGroup.Set(g)
 }
 
-// CancelEdit discards unsaved draft edits and collapses the drawer.
 func (c *Controller) CancelEdit() {
 	c.ExpandedGroup.Set(GroupNone)
 }
 
-// ResetCurrentGroupDraft restores the default preset for the expanded group in draft only.
 func (c *Controller) ResetCurrentGroupDraft() {
 	g := c.ExpandedGroup.Get()
 	if g == GroupNone {
@@ -457,7 +976,6 @@ func (c *Controller) ResetCurrentGroupDraft() {
 	c.DraftRepeatMs.Set(float64(def.RepeatIntervalMs))
 }
 
-// SaveCurrentGroupDraft merges the active group's draft into config.json, hot-applies it, and closes the drawer.
 func (c *Controller) SaveCurrentGroupDraft() {
 	g := c.ExpandedGroup.Get()
 	if g == GroupNone {
@@ -496,7 +1014,6 @@ func (c *Controller) SaveCurrentGroupDraft() {
 	c.ExpandedGroup.Set(GroupNone)
 }
 
-// Manager returns the underlying plugin manager (used in tests and diagnostics).
 func (c *Controller) Manager() *plugin.Manager {
 	return c.manager
 }
@@ -518,14 +1035,12 @@ func (c *Controller) appendLog(line string) {
 	})
 }
 
-// RefreshPermissions checks macOS Accessibility permission status.
 func (c *Controller) RefreshPermissions() {
 	c.scope.PermissionStatus(core.PermissionAccessibility, func(st core.PermissionStatus) {
 		c.Accessibility.Set(st)
 	})
 }
 
-// StartAccessibilityGuide triggers NSGo's native macOS desktop.GuidePermission panel.
 func (c *Controller) StartAccessibilityGuide() {
 	if c.stopGuide != nil {
 		c.stopGuide()
@@ -539,7 +1054,6 @@ func (c *Controller) StartAccessibilityGuide() {
 	})
 }
 
-// RefreshFrontmostApp reads the frontmost macOS application via NSGo desktop.FrontmostApp.
 func (c *Controller) RefreshFrontmostApp() {
 	info := desktop.FrontmostApp(c.scope)
 	snap := plugin.FrontmostSnapshot{
@@ -554,7 +1068,6 @@ func (c *Controller) RefreshFrontmostApp() {
 	c.Frontmost.Set(snap)
 }
 
-// RefreshSideChordStatus fetches runtime diagnostics from plugin #1 (.dylib).
 func (c *Controller) RefreshSideChordStatus() {
 	out, err := c.manager.Invoke(brand.SideChordPluginID, "get_status", nil)
 	if err != nil {
@@ -566,7 +1079,6 @@ func (c *Controller) RefreshSideChordStatus() {
 	}
 }
 
-// ProbeDevices triggers a strictly READ-ONLY IOKit HID probe in plugin #1.
 func (c *Controller) ProbeDevices() {
 	out, err := c.manager.Invoke(brand.SideChordPluginID, "probe_devices", nil)
 	if err != nil {
@@ -581,12 +1093,10 @@ func (c *Controller) ProbeDevices() {
 	c.Devices.Set(list)
 }
 
-// ToggleSideChordEnabled enables or disables plugin #1. Re-enabling always starts safely in preview mode.
 func (c *Controller) ToggleSideChordEnabled(enabled bool) {
 	c.mu.Lock()
 	sc := c.appCfg.SideChord()
 	sc.Enabled = enabled
-	// Per DESIGN_SPEC_V2: disabling releases takeover, re-enabling returns to preview.
 	sc.LiveCapture = false
 	c.appCfg.SetSideChord(sc)
 	cfgCopy := c.appCfg
@@ -595,7 +1105,6 @@ func (c *Controller) ToggleSideChordEnabled(enabled bool) {
 	c.commitConfig(cfgCopy, fmt.Sprintf("鼠标侧键已%s", boolText(enabled, "启用（仅预览）", "停用")))
 }
 
-// ToggleLiveCapture explicitly switches between preview mode and live side-button takeover.
 func (c *Controller) ToggleLiveCapture(enable bool) {
 	if enable && c.opts.ConflictStatus.Detected {
 		c.BannerNotice.Set("检测到已有同类输入工具运行，为避免冲突已保持仅预览模式。")
@@ -618,7 +1127,6 @@ func (c *Controller) ToggleLiveCapture(enable bool) {
 	c.commitConfig(cfgCopy, msg)
 }
 
-// ResetAllDefaults restores all 6 slots & thresholds to defaults while keeping current preview/live mode.
 func (c *Controller) ResetAllDefaults() {
 	c.mu.Lock()
 	cur := c.appCfg.SideChord()
@@ -632,7 +1140,6 @@ func (c *Controller) ResetAllDefaults() {
 	c.commitConfig(cfgCopy, "已恢复全部默认按键设置")
 }
 
-// ReloadConfigFromDisk forces an immediate reload of config.json.
 func (c *Controller) ReloadConfigFromDisk() {
 	cfg, err := config.EnsureAndLoad(c.opts.ConfigPath)
 	if err != nil {
@@ -652,7 +1159,11 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appCfg = cfg
 	c.mu.Unlock()
 
+	c.MenuBarConfig.Set(cfg.MenuBar())
+	c.CaptureConfig.Set(cfg.Capture())
+	c.KeepAwakeConfig.Set(cfg.KeepAwake())
 	c.SideConfig.Set(sc)
+
 	if g := c.ExpandedGroup.Get(); g != GroupNone {
 		c.ExpandGroup(g)
 	}
@@ -661,7 +1172,7 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	} else {
 		c.BannerNotice.Set("")
 	}
-	c.RefreshSideChordStatus()
+	c.RefreshAllPluginStatuses()
 	c.ConfigReloadNote.Set(fmt.Sprintf("已自动载入最新配置（%s）", time.Now().Format("15:04:05")))
 	c.appendLog("检测到配置文件变更，已自动热更新")
 }
@@ -674,19 +1185,21 @@ func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
 	if c.watcher != nil {
 		c.watcher.MarkSaved(cfg)
 	}
-	sc := cfg.SideChord()
-	c.SideConfig.Set(sc)
+	c.MenuBarConfig.Set(cfg.MenuBar())
+	c.CaptureConfig.Set(cfg.Capture())
+	c.KeepAwakeConfig.Set(cfg.KeepAwake())
+	c.SideConfig.Set(cfg.SideChord())
+
 	if err := c.manager.ApplyAppConfig(cfg); err != nil {
 		c.BannerNotice.Set("配置应用提示：" + err.Error())
 	} else {
 		c.BannerNotice.Set("")
 	}
-	c.RefreshSideChordStatus()
+	c.RefreshAllPluginStatuses()
 	c.ConfigReloadNote.Set(fmt.Sprintf("%s（%s）", note, time.Now().Format("15:04:05")))
 	c.appendLog(note)
 }
 
-// RunSimulation invokes the .dylib's isolated dry-run 3x2 FSM simulator and pulses the 3D whale keycap.
 func (c *Controller) RunSimulation(scenario string) {
 	if strings.TrimSpace(scenario) == "" {
 		return
@@ -707,7 +1220,6 @@ func (c *Controller) RunSimulation(scenario string) {
 	c.SimResultText.Set(msg)
 	c.appendLog("[试按] " + msg)
 
-	// Briefly pulse the matching 3D keycap(s) on the whale stage.
 	mask := 0
 	switch scenario {
 	case "up_tap", "up_hold":
@@ -732,7 +1244,6 @@ func (c *Controller) RunSimulation(scenario string) {
 	}
 }
 
-// RevealConfigInFinder opens config.json in Finder.
 func (c *Controller) RevealConfigInFinder() {
 	_ = exec.Command("open", "-R", c.opts.ConfigPath).Start()
 }
