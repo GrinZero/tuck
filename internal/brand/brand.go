@@ -9,8 +9,8 @@ import (
 const (
 	AppName        = "Tuck"
 	Slug           = "tuck"
-	BundleID       = "dev.grinzero.tuck"
-	InstanceKey    = "dev.grinzero.tuck.singleton"
+	BundleID       = "dev.pocketlake.tuck"
+	InstanceKey    = "dev.pocketlake.tuck.singleton"
 	Version        = "0.3.0"
 	License        = "AGPL-3.0"
 	ConfigDirName  = "tuck"
@@ -24,11 +24,11 @@ const (
 	ConflictLocksEnv = "TUCK_CONFLICT_LOCKS"
 
 	// Built-in native plugin IDs.
-	MenuBarPluginID   = "dev.grinzero.tuck.menubar"
-	CapturePluginID   = "dev.grinzero.tuck.capture"
-	KeepAwakePluginID = "dev.grinzero.tuck.keepawake"
-	SideChordPluginID = "dev.grinzero.tuck.side-chord"
-	MouseDPIPluginID  = "dev.grinzero.tuck.mouse-dpi"
+	MenuBarPluginID   = "dev.pocketlake.tuck.menubar"
+	CapturePluginID   = "dev.pocketlake.tuck.capture"
+	KeepAwakePluginID = "dev.pocketlake.tuck.keepawake"
+	SideChordPluginID = "dev.pocketlake.tuck.side-chord"
+	MouseDPIPluginID  = "dev.pocketlake.tuck.mouse-dpi"
 )
 
 // ConfigDir returns the active configuration directory (~/.config/tuck by default).

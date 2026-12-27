@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/GrinZero/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/config"
 )
 
 var (

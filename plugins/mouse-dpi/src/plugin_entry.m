@@ -98,7 +98,7 @@ static nsgo_nativeext_status_t mouse_dpi_activate(nsgo_nativeext_handle_t instan
 
     const char *meta_json =
         "{"
-        "\"id\":\"dev.grinzero.tuck.mouse-dpi\","
+        "\"id\":\"dev.pocketlake.tuck.mouse-dpi\","
         "\"name\":\"鼠标 DPI（HID++ 2.0）\","
         "\"version\":\"0.1.0\","
         "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，无需安装 Logi Options+\","
@@ -229,7 +229,7 @@ NSGO_NATIVEEXT_EXPORT nsgo_nativeext_status_t nsgo_nativeext_entry_v1(
     out->flags = 0;
     out->required_capabilities = NSGO_NATIVEEXT_CAP_HOST_SERVICE;
     out->optional_capabilities = NSGO_NATIVEEXT_CAP_LOG | NSGO_NATIVEEXT_CAP_ENGINE_POST | NSGO_NATIVEEXT_CAP_RESOURCES;
-    out->id = str_bytes("dev.grinzero.tuck.mouse-dpi");
+    out->id = str_bytes("dev.pocketlake.tuck.mouse-dpi");
     out->name = str_bytes("鼠标 DPI（HID++ 2.0）");
     out->version = str_bytes("0.1.0");
     out->initialize = mouse_dpi_init;

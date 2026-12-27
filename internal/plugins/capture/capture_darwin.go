@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/GrinZero/tuck/internal/sysbridge"
+	"github.com/pocketlake/tuck/internal/sysbridge"
 )
 
 // HasScreenCapturePermission checks macOS Screen Recording permission without prompting.

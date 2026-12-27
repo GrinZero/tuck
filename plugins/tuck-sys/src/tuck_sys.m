@@ -223,14 +223,14 @@ void tuck_menubar_set_controller(int32_t enabled, int32_t collapsed, const char 
         }
         if (gTuckSeparatorItem == nil) {
             gTuckSeparatorItem = [bar statusItemWithLength:NSVariableStatusItemLength];
-            gTuckSeparatorItem.autosaveName = @"dev.grinzero.tuck.menubar.separator";
+            gTuckSeparatorItem.autosaveName = @"dev.pocketlake.tuck.menubar.separator";
             gTuckSeparatorItem.button.target = gTuckSeparatorTarget;
             gTuckSeparatorItem.button.action = @selector(onSeparatorClick:);
             gTuckSeparatorItem.button.toolTip = @"Tuck 顶栏收纳（点击展开/收起隐藏图标）";
         }
         if (gTuckSpacerItem == nil) {
             gTuckSpacerItem = [bar statusItemWithLength:0.0];
-            gTuckSpacerItem.autosaveName = @"dev.grinzero.tuck.menubar.spacer";
+            gTuckSpacerItem.autosaveName = @"dev.pocketlake.tuck.menubar.spacer";
             gTuckSpacerItem.button.title = @"";
         }
 
@@ -253,7 +253,7 @@ static NSString *tuckIconCacheDir(void) {
     dispatch_once(&onceToken, ^{
         NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
         NSString *base = caches.firstObject ?: NSTemporaryDirectory();
-        dir = [base stringByAppendingPathComponent:@"dev.grinzero.tuck/menubar-icons"];
+        dir = [base stringByAppendingPathComponent:@"dev.pocketlake.tuck/menubar-icons"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     });
     return dir;
@@ -817,7 +817,7 @@ char *tuck_menubar_list_items_json(void) {
             }
             NSString *title = win[(id)kCGWindowName] ?: @"";
             if ([title containsString:@"menubar.spacer"] || [title isEqualToString:@"Ice.ControlItem.Hidden"] ||
-                [title isEqualToString:@"Ice.ControlItem.Visible"] || [title isEqualToString:@"dev.grinzero.tuck.menubar.separator"]) {
+                [title isEqualToString:@"Ice.ControlItem.Visible"] || [title containsString:@".tuck.menubar.separator"]) {
                 continue;
             }
             [rawWins addObject:@{
@@ -874,7 +874,7 @@ char *tuck_menubar_list_items_json(void) {
             pid_t axPID = matchedAX ? (pid_t)[matchedAX[@"pid"] intValue] : (pid_t)[w[@"pid"] intValue];
 
             // Exclude Tuck's own tray/control items from the managed icon strip to avoid self-clutter.
-            if ([axBundle isEqualToString:@"dev.grinzero.tuck"] || [axApp isEqualToString:@"Tuck"]) {
+            if ([axBundle isEqualToString:@"dev.pocketlake.tuck"] || [axApp isEqualToString:@"Tuck"]) {
                 continue;
             }
 

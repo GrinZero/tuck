@@ -11,9 +11,9 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
-	"github.com/GrinZero/tuck/internal/plugins/capture"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/plugins/capture"
 )
 
 func TestCaptureSelectionStateMachineWindowSnapHandlesAndNudge(t *testing.T) {

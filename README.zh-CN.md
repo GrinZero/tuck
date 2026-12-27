@@ -70,7 +70,7 @@ Tuck 目前提供源码本地构建，几步即可打包成独立的 macOS 原�
 ### 构建与启动
 
 ```sh
-git clone https://github.com/GrinZero/tuck.git
+git clone https://github.com/pocketlake/tuck.git
 cd tuck
 
 # 编译全部内置原生组件并打包为 Tuck.app

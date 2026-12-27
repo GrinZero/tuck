@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugin"
 )
 
 // PowerInfo captures battery & AC adapter status from IOKit.

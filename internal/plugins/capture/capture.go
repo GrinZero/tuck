@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugin"
 )
 
 // WindowBounds describes an on-screen macOS window rectangle used for auto-snapping.

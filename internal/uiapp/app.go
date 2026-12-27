@@ -17,14 +17,14 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
 
-	"github.com/GrinZero/tuck/assets"
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
-	"github.com/GrinZero/tuck/internal/plugins/capture"
-	"github.com/GrinZero/tuck/internal/plugins/keepawake"
-	"github.com/GrinZero/tuck/internal/plugins/menubar"
-	"github.com/GrinZero/tuck/internal/sysbridge"
+	"github.com/pocketlake/tuck/assets"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/plugins/capture"
+	"github.com/pocketlake/tuck/internal/plugins/keepawake"
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
+	"github.com/pocketlake/tuck/internal/sysbridge"
 )
 
 // Controller holds all reactive state, the unified native plugin host, config watcher,

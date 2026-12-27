@@ -12,8 +12,8 @@ import (
 	"github.com/nsgo-dev/nsgo/desktop"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 
-	"github.com/GrinZero/tuck/internal/plugins/capture"
-	"github.com/GrinZero/tuck/internal/sysbridge"
+	"github.com/pocketlake/tuck/internal/plugins/capture"
+	"github.com/pocketlake/tuck/internal/sysbridge"
 )
 
 type nativeCaptureEvent struct {

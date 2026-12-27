@@ -11,11 +11,11 @@ import (
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
 
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/plugin"
-	"github.com/GrinZero/tuck/internal/plugins/keepawake"
-	"github.com/GrinZero/tuck/internal/safety"
-	"github.com/GrinZero/tuck/internal/uiapp"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/plugins/keepawake"
+	"github.com/pocketlake/tuck/internal/safety"
+	"github.com/pocketlake/tuck/internal/uiapp"
 )
 
 func main() {

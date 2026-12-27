@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/brand"
 )
 
 func TestAcquireInstanceLockIsolationAndExclusion(t *testing.T) {

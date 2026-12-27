@@ -4,9 +4,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
-	"github.com/GrinZero/tuck/internal/plugins/menubar"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
 )
 
 func TestMenuBarZoneMovesAndToggle(t *testing.T) {

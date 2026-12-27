@@ -3,8 +3,8 @@ package whale3d_test
 import (
 	"testing"
 
-	"github.com/GrinZero/tuck/assets"
-	"github.com/GrinZero/tuck/internal/whale3d"
+	"github.com/pocketlake/tuck/assets"
+	"github.com/pocketlake/tuck/internal/whale3d"
 )
 
 func TestParseWhaleGLB(t *testing.T) {

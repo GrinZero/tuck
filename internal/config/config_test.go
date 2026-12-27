@@ -1,9 +1,13 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/pocketlake/tuck/internal/brand"
 )
 
 func TestDefaultsAndSlotParsing(t *testing.T) {
@@ -192,5 +196,50 @@ func TestCaptureHotkeysDefaultF1F3AndMigration(t *testing.T) {
 	}
 	if got := loadedCustom.Capture(); got.RegionHotkey != "alt+f2" || got.PinHotkey != "alt+f4" {
 		t.Fatalf("custom hotkeys were overwritten during migration: %+v", got)
+	}
+}
+
+func TestLegacyOrgPluginKeysMigrateToPocketlakeIDs(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	sc := DefaultSideChordConfig()
+	sc.Slots.UpTap = "cmd+k"
+	scRaw, err := json.Marshal(sc)
+	if err != nil {
+		t.Fatalf("marshal side-chord config: %v", err)
+	}
+
+	legacy := AppConfig{
+		SchemaVersion: 3,
+		LaunchHidden:  true,
+		ShowTrayTitle: true,
+		Plugins: map[string]PluginRecord{
+			"dev.legacyorg.tuck.side-chord": {
+				Enabled: true,
+				Config:  scRaw,
+			},
+		},
+	}
+	data, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal legacy app config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+
+	loaded, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+	if _, exists := loaded.Plugins["dev.legacyorg.tuck.side-chord"]; exists {
+		t.Fatalf("legacy plugin key was not cleaned up: %+v", loaded.Plugins)
+	}
+	if _, exists := loaded.Plugins[brand.SideChordPluginID]; !exists {
+		t.Fatalf("expected migrated key %q in plugins map", brand.SideChordPluginID)
+	}
+	if got := loaded.SideChord(); got.Slots.UpTap != "cmd+k" {
+		t.Fatalf("migrated side-chord UpTap = %q, want cmd+k", got.Slots.UpTap)
 	}
 }

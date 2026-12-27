@@ -3,8 +3,8 @@ package uiapp
 import (
 	"github.com/nsgo-dev/nsgo/core"
 
-	"github.com/GrinZero/tuck/internal/safety"
-	"github.com/GrinZero/tuck/internal/whale3d"
+	"github.com/pocketlake/tuck/internal/safety"
+	"github.com/pocketlake/tuck/internal/whale3d"
 )
 
 // PageID identifies the active destination in the left 88pt plugin rail.

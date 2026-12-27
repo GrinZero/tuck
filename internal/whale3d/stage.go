@@ -9,7 +9,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/gpu"
 
-	"github.com/GrinZero/tuck/assets"
+	"github.com/pocketlake/tuck/assets"
 )
 
 var (

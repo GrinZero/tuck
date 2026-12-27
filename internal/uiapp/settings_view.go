@@ -9,11 +9,11 @@ import (
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
 
-	"github.com/GrinZero/tuck/assets"
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugins/keepawake"
-	"github.com/GrinZero/tuck/internal/whale3d"
+	"github.com/pocketlake/tuck/assets"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugins/keepawake"
+	"github.com/pocketlake/tuck/internal/whale3d"
 )
 
 func vstack(style core.Style, children ...core.Node) core.Node {

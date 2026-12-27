@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/GrinZero/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/config"
 )
 
 // GroupID identifies one of the 3 side-button gesture groups.

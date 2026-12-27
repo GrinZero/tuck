@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/brand"
 )
 
 // SlotKind represents the four supported mapping behaviors for each of the 6 slots.
@@ -597,6 +597,7 @@ func EnsureAndLoad(path string) (AppConfig, error) {
 	if cfg.Plugins == nil {
 		cfg.Plugins = make(map[string]PluginRecord)
 	}
+	migrateBuiltInPluginKeys(cfg.Plugins)
 	// Ensure all built-in plugin records are normalized & present.
 	cfg.SetMenuBar(cfg.MenuBar())
 	cc := cfg.Capture()
@@ -614,6 +615,35 @@ func EnsureAndLoad(path string) (AppConfig, error) {
 	cfg.SetSideChord(cfg.SideChord())
 	cfg.SetMouseDPI(cfg.MouseDPI())
 	return cfg, nil
+}
+
+// migrateBuiltInPluginKeys re-keys built-in plugin entries saved under an older
+// reverse-DNS org prefix (e.g. "<old-org>.tuck.<plugin>") to the current brand IDs.
+func migrateBuiltInPluginKeys(plugins map[string]PluginRecord) {
+	if len(plugins) == 0 {
+		return
+	}
+	builtIns := []struct {
+		suffix string
+		target string
+	}{
+		{".tuck.menubar", brand.MenuBarPluginID},
+		{".tuck.capture", brand.CapturePluginID},
+		{".tuck.keepawake", brand.KeepAwakePluginID},
+		{".tuck.side-chord", brand.SideChordPluginID},
+		{".tuck.mouse-dpi", brand.MouseDPIPluginID},
+	}
+	for _, b := range builtIns {
+		for k, rec := range plugins {
+			if k == b.target || !strings.HasSuffix(k, b.suffix) {
+				continue
+			}
+			if _, exists := plugins[b.target]; !exists {
+				plugins[b.target] = rec
+			}
+			delete(plugins, k)
+		}
+	}
 }
 
 // SaveAtomic writes pretty-printed JSON via temp file + rename.

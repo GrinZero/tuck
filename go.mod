@@ -1,4 +1,4 @@
-module github.com/GrinZero/tuck
+module github.com/pocketlake/tuck
 
 go 1.27.5
 

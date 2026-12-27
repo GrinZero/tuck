@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GrinZero/tuck/internal/sysbridge"
+	"github.com/pocketlake/tuck/internal/sysbridge"
 )
 
 var (

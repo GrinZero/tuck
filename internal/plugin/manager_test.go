@@ -11,12 +11,12 @@ import (
 	"github.com/nsgo-dev/nsgo/nativeext"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/config"
-	"github.com/GrinZero/tuck/internal/plugin"
-	"github.com/GrinZero/tuck/internal/plugins/capture"
-	"github.com/GrinZero/tuck/internal/plugins/keepawake"
-	"github.com/GrinZero/tuck/internal/plugins/menubar"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugin"
+	"github.com/pocketlake/tuck/internal/plugins/capture"
+	"github.com/pocketlake/tuck/internal/plugins/keepawake"
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
 )
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }

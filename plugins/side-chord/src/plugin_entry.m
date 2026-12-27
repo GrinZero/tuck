@@ -252,7 +252,7 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
 
     const char *meta_json =
         "{"
-        "\"id\":\"dev.grinzero.tuck.side-chord\","
+        "\"id\":\"dev.pocketlake.tuck.side-chord\","
         "\"name\":\"双侧键 3×2 和弦引擎\","
         "\"version\":\"0.1.0\","
         "\"description\":\"鼠标双侧键 6 槽自定义和弦改键与只读 IOKit HID 探测（中键 btn2 100% 物理直通）\","
@@ -364,7 +364,7 @@ NSGO_NATIVEEXT_EXPORT nsgo_nativeext_status_t nsgo_nativeext_entry_v1(
     out->flags = 0;
     out->required_capabilities = NSGO_NATIVEEXT_CAP_HOST_SERVICE;
     out->optional_capabilities = NSGO_NATIVEEXT_CAP_LOG | NSGO_NATIVEEXT_CAP_ENGINE_POST | NSGO_NATIVEEXT_CAP_RESOURCES;
-    out->id = str_bytes("dev.grinzero.tuck.side-chord");
+    out->id = str_bytes("dev.pocketlake.tuck.side-chord");
     out->name = str_bytes("双侧键 3×2 和弦引擎");
     out->version = str_bytes("0.1.0");
     out->initialize = side_chord_init;

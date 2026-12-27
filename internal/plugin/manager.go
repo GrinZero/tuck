@@ -10,8 +10,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/GrinZero/tuck/internal/brand"
-	"github.com/GrinZero/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/config"
 )
 
 // DefaultPluginSearchDirs returns plugin directories ordered by precedence:

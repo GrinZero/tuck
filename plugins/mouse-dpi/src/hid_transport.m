@@ -78,7 +78,7 @@ static void hidpp_input_callback(
 static void hidpp_session_attach(IOHIDDeviceRef dev) {
     g_session.waiting = NO;
     g_session.received = NO;
-    CFStringRef mode = CFSTR("dev.grinzero.tuck.hidpp20.wait");
+    CFStringRef mode = CFSTR("dev.pocketlake.tuck.hidpp20.wait");
     IOHIDDeviceRegisterInputReportCallback(dev, g_session.in_buf, sizeof(g_session.in_buf),
                                            hidpp_input_callback, &g_session);
     IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), mode);
@@ -86,7 +86,7 @@ static void hidpp_session_attach(IOHIDDeviceRef dev) {
 
 static void hidpp_session_detach(IOHIDDeviceRef dev) {
     g_session.waiting = NO;
-    CFStringRef mode = CFSTR("dev.grinzero.tuck.hidpp20.wait");
+    CFStringRef mode = CFSTR("dev.pocketlake.tuck.hidpp20.wait");
     IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetCurrent(), mode);
     IOHIDDeviceRegisterInputReportCallback(dev, g_session.in_buf, sizeof(g_session.in_buf), NULL, NULL);
 }
@@ -115,7 +115,7 @@ static BOOL hidpp_exchange_once(
     g_session.error_code = 0;
     g_session.waiting = YES;
 
-    CFStringRef mode = CFSTR("dev.grinzero.tuck.hidpp20.wait");
+    CFStringRef mode = CFSTR("dev.pocketlake.tuck.hidpp20.wait");
     IOReturn kr = IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, HIDPP_REPORT_ID_LONG, req, sizeof(req));
     if (kr != kIOReturnSuccess) {
         g_session.waiting = NO;

@@ -70,7 +70,7 @@ Tuck currently distributes as source that you build locally into a native macOS 
 ### Build & Launch
 
 ```sh
-git clone https://github.com/GrinZero/tuck.git
+git clone https://github.com/pocketlake/tuck.git
 cd tuck
 
 # Package Tuck.app (builds all native tools and embeds them into the app bundle)

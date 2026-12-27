@@ -2,7 +2,7 @@
 
 package keepawake
 
-import "github.com/GrinZero/tuck/internal/sysbridge"
+import "github.com/pocketlake/tuck/internal/sysbridge"
 
 const (
 	assertionTypeDisplaySleep = "PreventUserIdleDisplaySleep"

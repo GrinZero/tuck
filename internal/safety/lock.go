@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/GrinZero/tuck/internal/brand"
+	"github.com/pocketlake/tuck/internal/brand"
 )
 
 var (

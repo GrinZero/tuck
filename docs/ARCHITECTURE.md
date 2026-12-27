@@ -21,7 +21,7 @@ Native plugins interact with the host solely through `nsgo_nativeext_host_v1`:
 
 ## Plugin #1: Side-Button 3×2 Chord Engine (`plugins/side-chord`)
 
-- Plugin ID: `dev.grinzero.tuck.side-chord`
+- Plugin ID: `dev.pocketlake.tuck.side-chord`
 - `src/chord_fsm.c`: pure C11 deterministic 3×2 state machine with virtual clock deadlines, overlap consumption guards, and 6-slot expression parsing (`key`, `hold:`, `repeat:`, `passthrough`).
 - `src/event_tap.m`: macOS `CGEventTap` + `CGEventKeyboard` synthesizer running on a dedicated `CFRunLoop` thread. **Hard invariant:** `buttonNumber == 2` (middle wheel click) returns immediately on the first line of the callback untouched.
 - `src/hid_probe.m`: strictly read-only `IOServiceMatching("IOHIDDevice")` property enumeration via `IORegistryEntryCreateCFProperty`. Never opens HID devices for write and never alters hardware DPI.
@@ -29,14 +29,14 @@ Native plugins interact with the host solely through `nsgo_nativeext_host_v1`:
 
 ## Plugin #2: Mouse DPI Controller (`plugins/mouse-dpi`)
 
-- Plugin ID: `dev.grinzero.tuck.mouse-dpi`
+- Plugin ID: `dev.pocketlake.tuck.mouse-dpi`
 - `src/hidpp20.c` / `src/hidpp20.h`: pure C11 HID++ 2.0 long-report codec (`0x11`), Feature Root (`0x0000`) lookup, Adjustable DPI (`0x2201`) range & discrete list parsing, DPI clamping/snapping, and error frame matching.
 - `src/hid_transport.m`: serialized non-exclusive macOS IOKit `IOHIDDevice` transport (`kIOHIDOptionsTypeNone`) with static session input buffer, per-transaction open/close lifecycle, direct BLE/USB (`0xFF`) and receiver slot (`0x01..0x06`) probing, and write-then-readback verification.
 - `src/plugin_entry.m`: exports `nsgo_nativeext_entry_v1` and handles `list_devices`, `set_dpi`, `apply_config`, `get_status`, and deterministic offline `test_codec`.
 
 ## Brand & Assets
 
-Brand metadata (`Tuck`, `dev.grinzero.tuck`, `~/.config/tuck/config.json`, `/tmp/tuck.lock`) lives in `internal/brand/brand.go` and `nsgo.yaml`. Icon sources and generated `.icns` assets live under `assets/icons/` and are embedded via `assets/embed.go`.
+Brand metadata (`Tuck`, `dev.pocketlake.tuck`, `~/.config/tuck/config.json`, `/tmp/tuck.lock`) lives in `internal/brand/brand.go` and `nsgo.yaml`. Icon sources and generated `.icns` assets live under `assets/icons/` and are embedded via `assets/embed.go`.
 
 ## Build & Verification Commands
 
