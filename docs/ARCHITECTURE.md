@@ -30,9 +30,9 @@ Native plugins interact with the host solely through `nsgo_nativeext_host_v1`:
 ## Plugin #2: Mouse DPI Controller (`plugins/mouse-dpi`)
 
 - Plugin ID: `dev.pocketlake.tuck.mouse-dpi`
-- `src/hidpp20.c` / `src/hidpp20.h`: pure C11 HID++ 2.0 long-report codec (`0x11`), Feature Root (`0x0000`) lookup, Adjustable DPI (`0x2201`) range & discrete list parsing, DPI clamping/snapping, and error frame matching.
-- `src/hid_transport.m`: serialized non-exclusive macOS IOKit `IOHIDDevice` transport (`kIOHIDOptionsTypeNone`) with static session input buffer, per-transaction open/close lifecycle, direct BLE/USB (`0xFF`) and receiver slot (`0x01..0x06`) probing, and write-then-readback verification.
-- `src/plugin_entry.m`: exports `nsgo_nativeext_entry_v1` and handles `list_devices`, `set_dpi`, `apply_config`, `get_status`, and deterministic offline `test_codec`.
+- `src/hidpp20.c` / `src/hidpp20.h`: pure C11 HID++ 2.0 long-report codec (`0x11`), Feature Root (`0x0000`) lookup, Adjustable DPI (`0x2201`) range & discrete list parsing, Onboard Profiles (`0x8100`) capability detection, DPI clamping/snapping, and error frame matching.
+- `src/hid_transport.m`: serialized non-exclusive macOS IOKit `IOHIDDevice` transport (`kIOHIDOptionsTypeNone`) with static session input buffer, per-transaction open/close lifecycle, explicit TCC Input Monitoring (`ListenEvent` / `kIOReturnNotPermitted`) detection with read-only IORegistry fallback probing and runtime app identity/signing inspection, direct BLE/USB (`0xFF`) and receiver slot (`0x01..0x06`) probing, strict write-then-readback verification, and a zero-interference read-only IORegistry (`IOServiceAddMatchingNotification`) + system wake (`IORegisterForSystemPower`) monitor thread.
+- `src/plugin_entry.m`: exports `nsgo_nativeext_entry_v1`, emits asynchronous `dpi_device_connected` / `dpi_device_disconnected` / `dpi_system_wake` host events, and handles `list_devices`, `set_dpi`, `request_input_monitoring`, `apply_config`, `get_status`, and deterministic offline `test_codec`.
 
 ## Brand & Assets
 

@@ -45,6 +45,7 @@ type Controller struct {
 	keepAwakePlugin *keepawake.Plugin
 
 	mu            sync.Mutex
+	dpiOpMu       sync.Mutex
 	appCfg        config.AppConfig
 	frontmostSnap plugin.FrontmostSnapshot
 	trialTimer    *time.Timer
@@ -53,6 +54,8 @@ type Controller struct {
 	overlayWin    *core.Window
 	closed        atomic.Bool
 	autoApplied   bool
+	dpiRestoreGen atomic.Uint64
+	dpiStopCh     chan struct{}
 
 	// Appearance state synced across main window, 3D stage, tray panel, HUD, and Pins.
 	Appearance *core.Signal[core.Appearance]
@@ -84,19 +87,24 @@ type Controller struct {
 	SideStatus       *core.Signal[SideChordStatus]
 	Devices          *core.Signal[[]HIDDevice]
 	Accessibility    *core.Signal[core.PermissionStatus]
+	InputMonitoring  *core.Signal[core.PermissionStatus]
 	Frontmost        *core.Signal[plugin.FrontmostSnapshot]
 	BannerNotice     *core.Signal[string]
 	ActivityLog      *core.Signal[[]string]
 	ConfigReloadNote *core.Signal[string]
 
 	// Mouse DPI (HID++ 2.0) reactive signals
-	DPIConfig      *core.Signal[config.MouseDPIConfig]
-	DPIDevices     *core.Signal[[]DPIDevice]
-	SelectedDPIKey *core.Signal[string]
-	DraftDPI       *core.Signal[float64]
-	DPIBusy        *core.Signal[bool]
-	DPIStatusNote  *core.Signal[string]
-	DPIErrorNote   *core.Signal[string]
+	DPIConfig             *core.Signal[config.MouseDPIConfig]
+	DPIDevices            *core.Signal[[]DPIDevice]
+	SelectedDPIKey        *core.Signal[string]
+	DraftDPI              *core.Signal[float64]
+	DPIBusy               *core.Signal[bool]
+	DPIStatusNote         *core.Signal[string]
+	DPIErrorNote          *core.Signal[string]
+	DPIPermissionDenied   *core.Signal[bool]
+	DPIPermissionIOReturn *core.Signal[string]
+	DPIAppIdentity        *core.Signal[AppIdentity]
+	DPILastRestoreNote    *core.Signal[string]
 
 	// SideChord inline editor draft state (L2)
 	DraftTapKind  *core.Signal[config.SlotKind]
@@ -169,10 +177,11 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c := &Controller{
 		opts:             opts,
 		scope:            cx,
-		appCfg:           cfg,
-		pinWindows:       make(map[string]*core.Window),
-		nativePinIDs:     make(map[string]bool),
-		Appearance:       core.NewSignal(cx, initAppearance),
+		appCfg:                cfg,
+		pinWindows:            make(map[string]*core.Window),
+		nativePinIDs:          make(map[string]bool),
+		dpiStopCh:             make(chan struct{}),
+		Appearance:            core.NewSignal(cx, initAppearance),
 		IsDark:           core.NewSignal(cx, initDark),
 		ActivePage:       core.NewSignal(cx, initPage),
 		ActiveTab:        core.NewSignal(cx, initTab),
@@ -193,19 +202,24 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		KeepAwakeStatus:  core.NewSignal(cx, keepawake.Status{AssertionKind: "none", LidClosePolicy: kc.LidClosePolicy}),
 		SideConfig:       core.NewSignal(cx, sc),
 		SideStatus:       core.NewSignal(cx, SideChordStatus{MiddleButtonPassthrough: true, UpButton: sc.UpButton, DownButton: sc.DownButton}),
-		Devices:          core.NewSignalFunc(cx, []HIDDevice(nil), func(a, b []HIDDevice) bool { return false }),
-		Accessibility:    core.NewSignal(cx, core.PermissionUnknown),
-		Frontmost:        core.NewSignal(cx, plugin.FrontmostSnapshot{}),
-		BannerNotice:     core.NewSignal(cx, ""),
-		ActivityLog:      core.NewSignalFunc(cx, []string(nil), slices.Equal),
-		ConfigReloadNote: core.NewSignal(cx, fmt.Sprintf("配置文件：%s", opts.ConfigPath)),
-		DPIConfig:        core.NewSignalFunc(cx, md, func(a, b config.MouseDPIConfig) bool { return false }),
-		DPIDevices:       core.NewSignalFunc(cx, []DPIDevice(nil), func(a, b []DPIDevice) bool { return false }),
-		SelectedDPIKey:   core.NewSignal(cx, ""),
-		DraftDPI:         core.NewSignal(cx, 400.0),
-		DPIBusy:          core.NewSignal(cx, false),
-		DPIStatusNote:    core.NewSignal(cx, "正在通过 HID++ 2.0 读取鼠标硬件灵敏度…"),
-		DPIErrorNote:     core.NewSignal(cx, ""),
+		Devices:               core.NewSignalFunc(cx, []HIDDevice(nil), func(a, b []HIDDevice) bool { return false }),
+		Accessibility:         core.NewSignal(cx, core.PermissionUnknown),
+		InputMonitoring:       core.NewSignal(cx, core.PermissionUnknown),
+		Frontmost:             core.NewSignal(cx, plugin.FrontmostSnapshot{}),
+		BannerNotice:          core.NewSignal(cx, ""),
+		ActivityLog:           core.NewSignalFunc(cx, []string(nil), slices.Equal),
+		ConfigReloadNote:      core.NewSignal(cx, fmt.Sprintf("配置文件：%s", opts.ConfigPath)),
+		DPIConfig:             core.NewSignalFunc(cx, md, func(a, b config.MouseDPIConfig) bool { return false }),
+		DPIDevices:            core.NewSignalFunc(cx, []DPIDevice(nil), func(a, b []DPIDevice) bool { return false }),
+		SelectedDPIKey:        core.NewSignal(cx, ""),
+		DraftDPI:              core.NewSignal(cx, 400.0),
+		DPIBusy:               core.NewSignal(cx, false),
+		DPIStatusNote:         core.NewSignal(cx, "正在通过 HID++ 2.0 读取鼠标硬件灵敏度…"),
+		DPIErrorNote:          core.NewSignal(cx, ""),
+		DPIPermissionDenied:   core.NewSignal(cx, false),
+		DPIPermissionIOReturn: core.NewSignal(cx, ""),
+		DPIAppIdentity:        core.NewSignal(cx, AppIdentity{BundleID: brand.BundleID, BundleName: brand.AppName}),
+		DPILastRestoreNote:    core.NewSignal(cx, ""),
 		DraftTapKind:     core.NewSignal(cx, config.SlotKindKey),
 		DraftTapKey:      core.NewSignal(cx, "return"),
 		DraftHoldKind:    core.NewSignal(cx, config.SlotKindHold),
@@ -297,6 +311,10 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		},
 		OnEvent: func(ev plugin.PluginEvent) {
 			cx.Post(func() {
+				if ev.PluginID == brand.MouseDPIPluginID {
+					c.HandleMouseDPIPluginEvent(ev)
+					return
+				}
 				c.appendLog(fmt.Sprintf("[%s] %s", ev.Kind, ev.Message))
 				c.RefreshSideChordStatus()
 			})
@@ -322,7 +340,11 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.refreshPlugins()
 	c.RefreshAllPluginStatuses()
 	c.ProbeDevices()
-	c.RefreshDPIDevices()
+	if opts.DemoDPIState != "" {
+		c.ApplyDemoDPIState(opts.DemoDPIState)
+	} else {
+		c.RefreshDPIDevices()
+	}
 	c.RefreshPermissions()
 	c.RefreshFrontmostApp()
 
@@ -371,6 +393,8 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 
 	cx.Cleanup(func() {
 		c.closed.Store(true)
+		c.dpiRestoreGen.Add(1)
+		close(c.dpiStopCh)
 		close(stopPoll)
 		if stopCapturePoll != nil {
 			stopCapturePoll()
@@ -1133,7 +1157,9 @@ func (c *Controller) RefreshDPIDevices() {
 	c.DPIErrorNote.Set("")
 	c.DPIStatusNote.Set("正在通过 HID++ 2.0 读取鼠标硬件灵敏度…")
 	go func() {
-		out, err := c.manager.Invoke(brand.MouseDPIPluginID, "list_devices", nil)
+		c.dpiOpMu.Lock()
+		out, err := c.invokeMouseDPI("list_devices", nil)
+		c.dpiOpMu.Unlock()
 		if c.closed.Load() {
 			return
 		}
@@ -1141,18 +1167,20 @@ func (c *Controller) RefreshDPIDevices() {
 			if c.closed.Load() {
 				return
 			}
-			c.applyDPIListResult(out, err)
+			c.applyDPIListResult(out, err, true)
 		})
 	}()
 }
 
 // RefreshDPIDevicesSync synchronously refreshes HID++ 2.0 devices (used in deterministic tests).
 func (c *Controller) RefreshDPIDevicesSync() {
-	out, err := c.manager.Invoke(brand.MouseDPIPluginID, "list_devices", nil)
-	c.applyDPIListResult(out, err)
+	c.dpiOpMu.Lock()
+	out, err := c.invokeMouseDPI("list_devices", nil)
+	c.dpiOpMu.Unlock()
+	c.applyDPIListResult(out, err, true)
 }
 
-func (c *Controller) applyDPIListResult(out []byte, err error) {
+func (c *Controller) applyDPIListResult(out []byte, err error, allowStartupAutoApply bool) {
 	c.DPIBusy.Set(false)
 	if err != nil {
 		c.DPIErrorNote.Set("读取鼠标 DPI 失败：" + err.Error())
@@ -1165,10 +1193,31 @@ func (c *Controller) applyDPIListResult(out []byte, err error) {
 		c.DPIErrorNote.Set("DPI 数据解析失败：" + uerr.Error())
 		return
 	}
+	c.applyDPIListResponse(resp, allowStartupAutoApply)
+}
+
+func (c *Controller) applyDPIListResponse(resp DPIListResponse, allowStartupAutoApply bool) {
+	if resp.AppIdentity.BundleID != "" || resp.AppIdentity.BundleName != "" || resp.AppIdentity.BundlePath != "" {
+		c.DPIAppIdentity.Set(resp.AppIdentity)
+	}
 	c.DPIDevices.Set(resp.Devices)
+
+	if resp.PermissionDenied {
+		if len(resp.Devices) > 0 {
+			c.SelectedDPIKey.Set(resp.Devices[0].DeviceKey)
+		} else {
+			c.SelectedDPIKey.Set("")
+		}
+		c.applyDPIPermissionDenied(resp.IOReturnHex, resp.AppIdentity, resp.Error)
+		return
+	}
+
+	c.DPIPermissionDenied.Set(false)
+	c.DPIPermissionIOReturn.Set("")
+
 	if len(resp.Devices) == 0 {
 		c.SelectedDPIKey.Set("")
-		c.DPIErrorNote.Set("")
+		c.DPIErrorNote.Set(resp.Error)
 		c.DPIStatusNote.Set("未检测到支持 HID++ 2.0 的罗技鼠标，请确认蓝牙已连接或轻移鼠标唤醒。")
 		return
 	}
@@ -1185,47 +1234,49 @@ func (c *Controller) applyDPIListResult(out []byte, err error) {
 	if chosen.HIDPPSupported && chosen.CurrentDPI > 0 {
 		c.DraftDPI.Set(float64(chosen.CurrentDPI))
 		c.DPIErrorNote.Set("")
-		c.DPIStatusNote.Set("已通过 HID++ 2.0 直连读取硬件档位，无需安装 Logi Options+。")
+		if c.DPIConfig.Get().AutoRestoreOnReconnect {
+			if saved, ok := c.SavedTargetDPI(chosen); ok {
+				c.DPIStatusNote.Set(fmt.Sprintf("已通过 HID++ 2.0 直连读取硬件档位 · 已开启重连自动恢复（目标 %d DPI）", saved))
+			} else {
+				c.DPIStatusNote.Set("已通过 HID++ 2.0 直连读取硬件档位，写入后将自动记录并在重连时恢复。")
+			}
+		} else {
+			c.DPIStatusNote.Set("已通过 HID++ 2.0 直连读取硬件档位，无需安装 Logi Options+。")
+		}
 		c.appendLog(fmt.Sprintf("已读取 %s 硬件 DPI：%d", chosen.Product, chosen.CurrentDPI))
 	} else {
 		c.DPIErrorNote.Set(chosen.Error)
 		c.DPIStatusNote.Set("设备已连接，但当前未返回可调 DPI 信息（可轻移鼠标唤醒后重试）。")
 	}
 
-	// Optional opt-in auto-apply on startup (OFF by default for safe isolation).
-	c.mu.Lock()
-	shouldAuto := !c.autoApplied && c.appCfg.MouseDPI().AutoApplyOnLaunch
-	var autoTargets []struct {
-		key string
-		dpi int
+	if !allowStartupAutoApply {
+		return
 	}
-	if shouldAuto {
+
+	// Startup auto-apply (only acts when user has explicitly persisted target DPIs).
+	c.mu.Lock()
+	md := c.appCfg.MouseDPI()
+	shouldAuto := !c.autoApplied && md.AutoApplyOnLaunch && len(md.PreferredDPI) > 0
+	if !c.autoApplied {
 		c.autoApplied = true
-		prefs := c.appCfg.MouseDPI().PreferredDPI
+	}
+	needLaunchRestore := false
+	if shouldAuto {
 		for _, d := range resp.Devices {
-			if !d.HIDPPSupported {
+			pref, ok := md.PreferredDPIFor(d.DeviceKey, d.ModelKey)
+			if !ok {
 				continue
 			}
-			pref := prefs[d.DeviceKey]
-			if pref == 0 {
-				pref = prefs[d.ModelKey]
-			}
-			if pref > 0 {
-				snapped := SnapDPIFor(d, pref)
-				if snapped != d.CurrentDPI {
-					autoTargets = append(autoTargets, struct {
-						key string
-						dpi int
-					}{key: d.DeviceKey, dpi: snapped})
-				}
+			if !d.HIDPPSupported || SnapDPIFor(d, pref) != d.CurrentDPI {
+				needLaunchRestore = true
+				break
 			}
 		}
 	}
 	c.mu.Unlock()
 
-	if len(autoTargets) > 0 {
-		t := autoTargets[0]
-		c.ApplyDPIForDevice(t.key, t.dpi, false)
+	if needLaunchRestore {
+		c.TriggerDPIAutoRestore("launch", "")
 	}
 }
 
@@ -1305,6 +1356,8 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 	if c.DPIBusy.Get() {
 		return
 	}
+	// Cancel any pending background auto-restore so manual user choice always wins.
+	c.dpiRestoreGen.Add(1)
 	c.DPIBusy.Set(true)
 	c.DPIErrorNote.Set("")
 	c.DPIStatusNote.Set(fmt.Sprintf("正在写入 %d DPI 并回读硬件校验…", dpi))
@@ -1314,7 +1367,9 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 		"dpi":        dpi,
 	})
 	go func() {
-		out, err := c.manager.Invoke(brand.MouseDPIPluginID, "set_dpi", payload)
+		c.dpiOpMu.Lock()
+		out, err := c.invokeMouseDPI("set_dpi", payload)
+		c.dpiOpMu.Unlock()
 		if c.closed.Load() {
 			return
 		}
@@ -1334,12 +1389,22 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 				c.DPIErrorNote.Set("写入结果解析失败：" + uerr.Error())
 				return
 			}
-			if !resp.OK {
-				c.DPIErrorNote.Set(resp.Error)
-				c.DPIStatusNote.Set("硬件拒绝或未响应，请轻移鼠标唤醒后重试。")
-				c.appendLog("写入鼠标 DPI 失败：" + resp.Error)
+			if resp.PermissionDenied {
+				c.applyDPIPermissionDenied(resp.IOReturnHex, resp.AppIdentity, resp.Error)
 				return
 			}
+			if !resp.OK || !resp.ReadbackVerified {
+				errText := resp.Error
+				if errText == "" {
+					errText = "硬件回读校验未通过，未保存本次目标档位"
+				}
+				c.DPIErrorNote.Set(errText)
+				c.DPIStatusNote.Set("写入未通过硬件回读确认，请轻移鼠标唤醒后重试。")
+				c.appendLog("写入鼠标 DPI 校验失败：" + errText)
+				return
+			}
+			c.DPIPermissionDenied.Set(false)
+			c.DPIPermissionIOReturn.Set("")
 			if resp.Device != nil {
 				updated := slices.Clone(c.DPIDevices.Get())
 				replaced := false
@@ -1360,20 +1425,16 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 				}
 				c.DPIErrorNote.Set("")
 				c.DPIStatusNote.Set(fmt.Sprintf("已写入 %s 硬件 DPI：%d（已回读确认）", resp.Device.Product, resp.AppliedDPI))
-				c.appendLog(fmt.Sprintf("已设置 %s 硬件 DPI：%d → %d", resp.Device.Product, resp.PreviousDPI, resp.AppliedDPI))
+				c.appendLog(fmt.Sprintf("已设置 %s 硬件 DPI：%d → %d（回读确认）", resp.Device.Product, resp.PreviousDPI, resp.AppliedDPI))
 
 				if persist {
 					c.mu.Lock()
 					md := c.appCfg.MouseDPI()
-					if md.PreferredDPI == nil {
-						md.PreferredDPI = map[string]int{}
-					}
-					md.PreferredDPI[resp.Device.DeviceKey] = resp.AppliedDPI
-					md.PreferredDPI[resp.Device.ModelKey] = resp.AppliedDPI
+					md.SetPreferredDPI(resp.Device.DeviceKey, resp.Device.ModelKey, resp.AppliedDPI)
 					c.appCfg.SetMouseDPI(md)
 					cfgCopy := c.appCfg
 					c.mu.Unlock()
-					c.commitConfig(cfgCopy, fmt.Sprintf("已记录 %s 常用档位 %d DPI", resp.Device.Product, resp.AppliedDPI))
+					c.commitConfig(cfgCopy, fmt.Sprintf("已保存 %s 目标档位 %d DPI", resp.Device.Product, resp.AppliedDPI))
 				}
 			}
 		})
@@ -1389,7 +1450,19 @@ func (c *Controller) ToggleDPIAutoApply(enable bool) {
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
 
-	c.commitConfig(cfgCopy, fmt.Sprintf("启动自动应用 DPI 已%s", boolText(enable, "开启", "关闭")))
+	c.commitConfig(cfgCopy, fmt.Sprintf("启动自动恢复 DPI 已%s", boolText(enable, "开启", "关闭")))
+}
+
+// ToggleDPIAutoRestore updates whether Tuck automatically replays saved DPI on Bluetooth/HID reconnect & wake.
+func (c *Controller) ToggleDPIAutoRestore(enable bool) {
+	c.mu.Lock()
+	md := c.appCfg.MouseDPI()
+	md.AutoRestoreOnReconnect = enable
+	c.appCfg.SetMouseDPI(md)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+
+	c.commitConfig(cfgCopy, fmt.Sprintf("蓝牙重连与唤醒自动恢复 DPI 已%s", boolText(enable, "开启", "关闭")))
 }
 
 // SetAppearance updates the root NSGo appearance across all windows & panels.
@@ -1544,6 +1617,15 @@ func (c *Controller) appendLog(line string) {
 func (c *Controller) RefreshPermissions() {
 	c.scope.PermissionStatus(core.PermissionAccessibility, func(st core.PermissionStatus) {
 		c.Accessibility.Set(st)
+	})
+	c.scope.PermissionStatus(core.PermissionInputMonitoring, func(st core.PermissionStatus) {
+		prev := c.InputMonitoring.Get()
+		c.InputMonitoring.Set(st)
+		if c.opts.DemoDPIState == "" && st == core.PermissionGranted && (prev != core.PermissionGranted || c.DPIPermissionDenied.Get()) {
+			if c.DPIPermissionDenied.Get() {
+				c.RefreshDPIDevices()
+			}
+		}
 	})
 }
 

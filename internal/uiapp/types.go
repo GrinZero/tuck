@@ -1,6 +1,8 @@
 package uiapp
 
 import (
+	"time"
+
 	"github.com/nsgo-dev/nsgo/core"
 
 	"github.com/pocketlake/tuck/internal/safety"
@@ -57,7 +59,28 @@ type LaunchOptions struct {
 	InitialTab        WorkspaceTab    // Optional initial mouse tab (default TabSideChord)
 	DemoCaptureHUD    bool            // Open Capture Selection & Annotation HUD in isolated preview mode
 	DemoPin           bool            // Open a floating desktop Pin window on launch
+	DemoDPIState      string          // Optional deterministic DPI showcase state ("tcc-denied" or "connected-restore")
+	DPIInvoker        func(method string, payload []byte) ([]byte, error) // Optional test hook replacing mouse-dpi plugin invoke
+	DPIRestoreTiming  *DPIRestoreTiming                                   // Optional test timing override for reconnect/wake retry
 	ConflictStatus    safety.ConflictDaemonStatus
+}
+
+// DPIRestoreTiming configures settle & retry/backoff delays for DPI reconnect auto-restore.
+type DPIRestoreTiming struct {
+	ReconnectSettle time.Duration
+	WakeSettle      time.Duration
+	RetryDelays     []time.Duration
+}
+
+// AppIdentity describes the running macOS app bundle and signing identity reported by native transport.
+type AppIdentity struct {
+	BundleID          string `json:"bundle_id"`
+	BundleName        string `json:"bundle_name"`
+	BundlePath        string `json:"bundle_path"`
+	ExecutablePath    string `json:"executable_path"`
+	IsBundledApp      bool   `json:"is_bundled_app"`
+	SigningMode       string `json:"signing_mode"` // "signed", "adhoc", "unsigned"
+	SigningIdentifier string `json:"signing_identifier"`
 }
 
 // SideChordStatus mirrors the JSON returned by the side-chord .dylib plugin's get_status / apply_config.
@@ -108,40 +131,60 @@ type SimResponse struct {
 
 // DPIDevice mirrors one Logitech HID++ 2.0 mouse reported by plugin #2 (mouse-dpi).
 type DPIDevice struct {
-	DeviceKey      string `json:"device_key"`
-	ModelKey       string `json:"model_key"`
-	Product        string `json:"product"`
-	Manufacturer   string `json:"manufacturer"`
-	VendorIDHex    string `json:"vendor_id_hex"`
-	ProductIDHex   string `json:"product_id_hex"`
-	Transport      string `json:"transport"`
-	BatteryPercent *int   `json:"battery_percent,omitempty"`
-	IsM575         bool   `json:"is_m575"`
-	DeviceIndex    int    `json:"device_index"`
-	HIDPPSupported bool   `json:"hidpp_supported"`
-	FeatureIndex   int    `json:"feature_index"`
-	CurrentDPI     int    `json:"current_dpi"`
-	DefaultDPI     int    `json:"default_dpi"`
-	IsRange        bool   `json:"is_range"`
-	MinDPI         int    `json:"min_dpi"`
-	MaxDPI         int    `json:"max_dpi"`
-	Step           int    `json:"step"`
-	DiscreteDPIs   []int  `json:"discrete_dpis,omitempty"`
-	Error          string `json:"error,omitempty"`
+	DeviceKey                string `json:"device_key"`
+	ModelKey                 string `json:"model_key"`
+	Product                  string `json:"product"`
+	Manufacturer             string `json:"manufacturer"`
+	VendorIDHex              string `json:"vendor_id_hex"`
+	ProductIDHex             string `json:"product_id_hex"`
+	Transport                string `json:"transport"`
+	BatteryPercent           *int   `json:"battery_percent,omitempty"`
+	IsM575                   bool   `json:"is_m575"`
+	DeviceIndex              int    `json:"device_index"`
+	HIDPPSupported           bool   `json:"hidpp_supported"`
+	FeatureIndex             int    `json:"feature_index"`
+	DPIFeatureVersion        int    `json:"dpi_feature_version,omitempty"`
+	OnboardProfilesSupported bool   `json:"onboard_profiles_supported,omitempty"`
+	CurrentDPI               int    `json:"current_dpi"`
+	DefaultDPI               int    `json:"default_dpi"`
+	IsRange                  bool   `json:"is_range"`
+	MinDPI                   int    `json:"min_dpi"`
+	MaxDPI                   int    `json:"max_dpi"`
+	Step                     int    `json:"step"`
+	DiscreteDPIs             []int  `json:"discrete_dpis,omitempty"`
+	PermissionDenied         bool   `json:"permission_denied,omitempty"`
+	IOReturn                 int    `json:"io_return,omitempty"`
+	IOReturnHex              string `json:"io_return_hex,omitempty"`
+	ReadOnlyFallback         bool   `json:"read_only_fallback,omitempty"`
+	Error                    string `json:"error,omitempty"`
 }
 
 // DPIListResponse mirrors plugin #2's list_devices response JSON.
 type DPIListResponse struct {
-	Devices []DPIDevice `json:"devices"`
+	Devices               []DPIDevice `json:"devices"`
+	PermissionDenied      bool        `json:"permission_denied,omitempty"`
+	PermissionKind        string      `json:"permission_kind,omitempty"`
+	InputMonitoringAccess string      `json:"input_monitoring_access,omitempty"`
+	IOReturn              int         `json:"io_return,omitempty"`
+	IOReturnHex           string      `json:"io_return_hex,omitempty"`
+	Error                 string      `json:"error,omitempty"`
+	AppIdentity           AppIdentity `json:"app_identity,omitempty"`
 }
 
 // DPISetResponse mirrors plugin #2's set_dpi response JSON.
 type DPISetResponse struct {
-	OK           bool       `json:"ok"`
-	RequestedDPI int        `json:"requested_dpi,omitempty"`
-	SnappedDPI   int        `json:"snapped_dpi,omitempty"`
-	AppliedDPI   int        `json:"applied_dpi,omitempty"`
-	PreviousDPI  int        `json:"previous_dpi,omitempty"`
-	Device       *DPIDevice `json:"device,omitempty"`
-	Error        string     `json:"error,omitempty"`
+	OK                    bool        `json:"ok"`
+	ReadbackVerified      bool        `json:"readback_verified,omitempty"`
+	PermissionDenied      bool        `json:"permission_denied,omitempty"`
+	PermissionKind        string      `json:"permission_kind,omitempty"`
+	InputMonitoringAccess string      `json:"input_monitoring_access,omitempty"`
+	IOReturn              int         `json:"io_return,omitempty"`
+	IOReturnHex           string      `json:"io_return_hex,omitempty"`
+	RequestedDPI          int         `json:"requested_dpi,omitempty"`
+	SnappedDPI            int         `json:"snapped_dpi,omitempty"`
+	AppliedDPI            int         `json:"applied_dpi,omitempty"`
+	PreviousDPI           int         `json:"previous_dpi,omitempty"`
+	Device                *DPIDevice  `json:"device,omitempty"`
+	Error                 string      `json:"error,omitempty"`
+	AppIdentity           AppIdentity `json:"app_identity,omitempty"`
 }

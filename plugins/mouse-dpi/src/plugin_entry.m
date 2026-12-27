@@ -7,8 +7,13 @@
 #include <string.h>
 
 /* Forward declarations from hid_transport.m */
-extern NSArray<NSDictionary *> *md_list_hidpp_devices(void);
+typedef void (*md_monitor_event_fn)(const char *kind, const char *message, const char *payload_json, void *ctx);
+extern NSDictionary *md_list_hidpp_devices_result(void);
 extern NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi);
+extern NSDictionary *md_check_input_monitoring_status(void);
+extern NSDictionary *md_request_input_monitoring_access(void);
+extern void md_monitor_start(md_monitor_event_fn callback, void *ctx);
+extern void md_monitor_stop(void);
 
 static nsgo_nativeext_bytes_v1 str_bytes(const char *s) {
     nsgo_nativeext_bytes_v1 b;
@@ -38,9 +43,37 @@ typedef struct mouse_dpi_plugin {
     nsgo_nativeext_handle_t meta_handle;
     bool active;
     bool auto_apply_on_launch;
+    bool auto_restore_on_reconnect;
 } mouse_dpi_plugin_t;
 
 static mouse_dpi_plugin_t g_dpi_plugin;
+
+static void on_dpi_monitor_event(const char *kind, const char *message, const char *payload_json, void *ctx) {
+    mouse_dpi_plugin_t *p = (mouse_dpi_plugin_t *)ctx;
+    if (!p || !p->active || !p->host.invoke_host) {
+        return;
+    }
+    @autoreleasepool {
+        NSDictionary *ev = @{
+            @"kind": kind ? [NSString stringWithUTF8String:kind] : @"dpi_event",
+            @"message": message ? [NSString stringWithUTF8String:message] : @"",
+            @"payload": payload_json ? [NSString stringWithUTF8String:payload_json] : @""
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
+        if (!json) {
+            return;
+        }
+        nsgo_nativeext_invoke_v1 req;
+        memset(&req, 0, sizeof(req));
+        req.struct_size = (uint32_t)sizeof(req);
+        req.flags = NSGO_NATIVEEXT_INVOKE_ASYNC;
+        req.service = str_bytes("toolkit.events");
+        req.method = str_bytes("emit");
+        req.payload.ptr = (const uint8_t *)json.bytes;
+        req.payload.len = (uint64_t)json.length;
+        (void)p->host.invoke_host(p->host.host_handle, &req);
+    }
+}
 
 static NSData *run_codec_self_test(void) {
     /* 1. ERGO M575 range format: 100..2000 step 50 */
@@ -87,7 +120,8 @@ static nsgo_nativeext_status_t mouse_dpi_init(
     memset(&g_dpi_plugin, 0, sizeof(g_dpi_plugin));
     g_dpi_plugin.host = *host;
     g_dpi_plugin.active = false;
-    g_dpi_plugin.auto_apply_on_launch = false;
+    g_dpi_plugin.auto_apply_on_launch = true;
+    g_dpi_plugin.auto_restore_on_reconnect = true;
     *out_instance = 1;
     return NSGO_NATIVEEXT_OK;
 }
@@ -100,10 +134,10 @@ static nsgo_nativeext_status_t mouse_dpi_activate(nsgo_nativeext_handle_t instan
         "{"
         "\"id\":\"dev.pocketlake.tuck.mouse-dpi\","
         "\"name\":\"鼠标 DPI（HID++ 2.0）\","
-        "\"version\":\"0.1.0\","
-        "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，无需安装 Logi Options+\","
+        "\"version\":\"0.3.1\","
+        "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，支持蓝牙重连与唤醒自动恢复\","
         "\"settings_kind\":\"mouse-dpi\","
-        "\"capabilities\":[\"hidpp20-dpi\",\"iokit-non-exclusive\"]"
+        "\"capabilities\":[\"hidpp20-dpi\",\"iokit-non-exclusive\",\"reconnect-monitor\"]"
         "}";
 
     nsgo_nativeext_invoke_v1 reg;
@@ -119,12 +153,14 @@ static nsgo_nativeext_status_t mouse_dpi_activate(nsgo_nativeext_handle_t instan
         return st;
     }
     g_dpi_plugin.meta_handle = reg.out_handle;
+    md_monitor_start(on_dpi_monitor_event, &g_dpi_plugin);
     return NSGO_NATIVEEXT_OK;
 }
 
 static nsgo_nativeext_status_t mouse_dpi_deactivate(nsgo_nativeext_handle_t instance) {
     (void)instance;
     g_dpi_plugin.active = false;
+    md_monitor_stop();
     g_dpi_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
     return NSGO_NATIVEEXT_OK;
 }
@@ -132,6 +168,7 @@ static nsgo_nativeext_status_t mouse_dpi_deactivate(nsgo_nativeext_handle_t inst
 static nsgo_nativeext_status_t mouse_dpi_destroy(nsgo_nativeext_handle_t instance) {
     (void)instance;
     g_dpi_plugin.active = false;
+    md_monitor_stop();
     return NSGO_NATIVEEXT_OK;
 }
 
@@ -157,11 +194,15 @@ static nsgo_nativeext_status_t mouse_dpi_invoke(
                     if ([dict[@"auto_apply_on_launch"] respondsToSelector:@selector(boolValue)]) {
                         g_dpi_plugin.auto_apply_on_launch = [dict[@"auto_apply_on_launch"] boolValue];
                     }
+                    if ([dict[@"auto_restore_on_reconnect"] respondsToSelector:@selector(boolValue)]) {
+                        g_dpi_plugin.auto_restore_on_reconnect = [dict[@"auto_restore_on_reconnect"] boolValue];
+                    }
                 }
             }
             NSDictionary *resp = @{
                 @"active": @((BOOL)g_dpi_plugin.active),
                 @"auto_apply_on_launch": @((BOOL)g_dpi_plugin.auto_apply_on_launch),
+                @"auto_restore_on_reconnect": @((BOOL)g_dpi_plugin.auto_restore_on_reconnect),
                 @"applied": @YES
             };
             NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
@@ -169,18 +210,27 @@ static nsgo_nativeext_status_t mouse_dpi_invoke(
         }
 
         if ([m isEqualToString:@"get_status"]) {
+            NSDictionary *perm = md_check_input_monitoring_status();
             NSDictionary *resp = @{
                 @"active": @((BOOL)g_dpi_plugin.active),
-                @"auto_apply_on_launch": @((BOOL)g_dpi_plugin.auto_apply_on_launch)
+                @"auto_apply_on_launch": @((BOOL)g_dpi_plugin.auto_apply_on_launch),
+                @"auto_restore_on_reconnect": @((BOOL)g_dpi_plugin.auto_restore_on_reconnect),
+                @"input_monitoring_access": perm[@"input_monitoring_access"] ?: @"unknown",
+                @"app_identity": perm[@"app_identity"] ?: @{}
             };
             NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
             return write_nsdata_out(json, output);
         }
 
         if ([m isEqualToString:@"list_devices"]) {
-            NSArray<NSDictionary *> *devs = md_list_hidpp_devices();
-            NSDictionary *resp = @{ @"devices": devs ?: @[] };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            NSDictionary *resp = md_list_hidpp_devices_result();
+            NSData *json = [NSJSONSerialization dataWithJSONObject:resp ?: @{ @"devices": @[] } options:0 error:nil];
+            return write_nsdata_out(json, output);
+        }
+
+        if ([m isEqualToString:@"request_input_monitoring"]) {
+            NSDictionary *resp = md_request_input_monitoring_access();
+            NSData *json = [NSJSONSerialization dataWithJSONObject:resp ?: @{} options:0 error:nil];
             return write_nsdata_out(json, output);
         }
 
@@ -196,7 +246,7 @@ static nsgo_nativeext_status_t mouse_dpi_invoke(
             NSString *devKey = [req[@"device_key"] isKindOfClass:[NSString class]] ? req[@"device_key"] : @"";
             int dpiVal = [req[@"dpi"] respondsToSelector:@selector(intValue)] ? [req[@"dpi"] intValue] : 0;
             if (dpiVal <= 0 || dpiVal > 32000) {
-                NSDictionary *errResp = @{ @"ok": @NO, @"error": @"Invalid DPI value" };
+                NSDictionary *errResp = @{ @"ok": @NO, @"readback_verified": @NO, @"error": @"Invalid DPI value" };
                 NSData *json = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
                 return write_nsdata_out(json, output);
             }
@@ -231,7 +281,7 @@ NSGO_NATIVEEXT_EXPORT nsgo_nativeext_status_t nsgo_nativeext_entry_v1(
     out->optional_capabilities = NSGO_NATIVEEXT_CAP_LOG | NSGO_NATIVEEXT_CAP_ENGINE_POST | NSGO_NATIVEEXT_CAP_RESOURCES;
     out->id = str_bytes("dev.pocketlake.tuck.mouse-dpi");
     out->name = str_bytes("鼠标 DPI（HID++ 2.0）");
-    out->version = str_bytes("0.1.0");
+    out->version = str_bytes("0.3.1");
     out->initialize = mouse_dpi_init;
     out->activate = mouse_dpi_activate;
     out->deactivate = mouse_dpi_deactivate;

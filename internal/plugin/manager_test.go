@@ -332,10 +332,42 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 			t.Fatalf("mouse-dpi list_devices failed: %v", listErr)
 		}
 		var resp struct {
-			Devices []map[string]any `json:"devices"`
+			Devices               []map[string]any `json:"devices"`
+			PermissionDenied      bool             `json:"permission_denied"`
+			InputMonitoringAccess string           `json:"input_monitoring_access"`
+			AppIdentity           map[string]any   `json:"app_identity"`
 		}
 		if err := json.Unmarshal(listRaw, &resp); err != nil {
 			t.Fatalf("mouse-dpi list_devices invalid JSON: %v (raw=%s)", err, string(listRaw))
+		}
+		if resp.InputMonitoringAccess == "" {
+			t.Fatalf("expected input_monitoring_access in list_devices response: %s", string(listRaw))
+		}
+		if len(resp.AppIdentity) == 0 {
+			t.Fatalf("expected app_identity in list_devices response: %s", string(listRaw))
+		}
+
+		var stRaw []byte
+		var stErr error
+		app.PostTest(func() {
+			stRaw, stErr = mgr.Invoke(brand.MouseDPIPluginID, "get_status", nil)
+		})
+		app.Settle()
+		if stErr != nil {
+			t.Fatalf("mouse-dpi get_status failed: %v", stErr)
+		}
+		var st struct {
+			Active                 bool           `json:"active"`
+			AutoApplyOnLaunch      bool           `json:"auto_apply_on_launch"`
+			AutoRestoreOnReconnect bool           `json:"auto_restore_on_reconnect"`
+			InputMonitoringAccess  string         `json:"input_monitoring_access"`
+			AppIdentity            map[string]any `json:"app_identity"`
+		}
+		if err := json.Unmarshal(stRaw, &st); err != nil {
+			t.Fatalf("mouse-dpi get_status invalid JSON: %v (raw=%s)", err, string(stRaw))
+		}
+		if !st.Active || st.InputMonitoringAccess == "" || len(st.AppIdentity) == 0 {
+			t.Fatalf("unexpected mouse-dpi get_status: %+v", st)
 		}
 	})
 
