@@ -1,0 +1,1987 @@
+#import <ApplicationServices/ApplicationServices.h>
+#import <Cocoa/Cocoa.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+#include <dlfcn.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// =========================================================================
+// Clean-room Native MenuBar Organizer (Three-Zone NSStatusItems, Ordered
+// Event Queue, Graded Conflict Detection, Geometry Fast-Path, Bounded AX
+// Identity Cache, On-Demand Icon Capture, Safe Minimized Physical Cmd+Drag)
+// =========================================================================
+
+typedef CGImageRef (*tuck_CGWindowListCreateImageFn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+
+static tuck_CGWindowListCreateImageFn tuckGetCGWindowListCreateImage(void) {
+    static tuck_CGWindowListCreateImageFn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        if (handle) {
+            fn = (tuck_CGWindowListCreateImageFn)dlsym(handle, "CGWindowListCreateImage");
+        }
+    });
+    return fn;
+}
+
+static atomic_uint_fast64_t gTuckMenuBarTriggerSeq = 0;
+static atomic_bool gTuckMenuBarEnabled = false;
+static atomic_bool gTuckHiddenCollapsed = true;
+static atomic_bool gTuckAlwaysHiddenEnabled = false;
+static atomic_bool gTuckAlwaysHiddenCollapsed = true;
+static atomic_bool gTuckSyntheticDragActive = false;
+static atomic_int gTuckHoverDelayMs = 250;
+
+static atomic_uint gTuckSepWindowNumber = 0;
+static atomic_uint gTuckSpacerWindowNumber = 0;
+static atomic_uint gTuckAHSepWindowNumber = 0;
+static atomic_uint gTuckAHSpacerWindowNumber = 0;
+
+// Ordered event queue (replaces 120ms polling ticker).
+static NSCondition *gTuckEventCond = nil;
+static NSMutableArray<NSDictionary *> *gTuckEventQueue = nil;
+static atomic_bool gTuckEventWakeFlag = false;
+static const NSUInteger kTuckMaxEventQueue = 64;
+
+// In-memory icon pixel cache with version/TTL & explicit clear on permission loss.
+static NSLock *gTuckIconCacheLock = nil;
+static NSMutableDictionary<NSString *, NSDictionary *> *gTuckIconPixelCache = nil;
+static NSMutableArray<NSString *> *gTuckIconCacheOrder = nil;
+static const NSUInteger kTuckMaxIconCacheEntries = 64;
+static const NSTimeInterval kTuckIconCacheTTL = 60.0;
+
+// Bounded AX identity cache (maps CGWindowID -> resolved source app/bundle/title/disambiguator).
+static NSLock *gTuckAXCacheLock = nil;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gTuckAXByWID = nil;
+static CFAbsoluteTime gTuckAXCacheUpdatedAt = 0;
+static const NSTimeInterval kTuckAXCacheTTL = 30.0;
+
+// Cached screen & notch metrics updated on main thread.
+static NSLock *gTuckScreenMetricsLock = nil;
+static CGDirectDisplayID gTuckNotchDispID = kCGNullDirectDisplay;
+static int gTuckPrimaryScreenW = 0;
+static int gTuckPrimaryNotchLeftX = 0;
+static int gTuckPrimaryNotchRightX = 0;
+
+// Main-thread NSStatusItems, monitors, and state diffs.
+static NSStatusItem *gTuckSeparatorItem = nil;
+static NSStatusItem *gTuckSpacerItem = nil;
+static NSStatusItem *gTuckAHSeparatorItem = nil;
+static NSStatusItem *gTuckAHSpacerItem = nil;
+
+static NSString *gTuckInstalledTrigger = nil;
+static NSString *gTuckAppliedStyle = nil;
+static BOOL gTuckWorkspaceObserversInstalled = NO;
+static BOOL gTuckLeaveBarMonitorActive = NO;
+static BOOL gTuckMouseWasInBar = NO;
+static BOOL gTuckSysCmdDragInProgress = NO;
+static uint64_t gTuckHoverToken = 0;
+static BOOL gTuckHoverArmed = YES;
+static CFAbsoluteTime gTuckLastScrollEventAt = 0;
+
+static id gTuckHoverGlobalMonitor = nil;
+static id gTuckHoverLocalMonitor = nil;
+static id gTuckScrollGlobalMonitor = nil;
+static id gTuckScrollLocalMonitor = nil;
+static id gTuckSysDragGlobalMonitor = nil;
+static id gTuckSysDragLocalMonitor = nil;
+static id gTuckLeaveGlobalMonitor = nil;
+static id gTuckLeaveLocalMonitor = nil;
+
+static id gTuckObsLaunch = nil;
+static id gTuckObsTerminate = nil;
+static id gTuckObsSpace = nil;
+static id gTuckObsScreen = nil;
+
+static void tuckEnsureMenuBarState(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gTuckEventCond = [[NSCondition alloc] init];
+        gTuckEventQueue = [NSMutableArray array];
+        gTuckIconCacheLock = [[NSLock alloc] init];
+        gTuckIconPixelCache = [NSMutableDictionary dictionary];
+        gTuckIconCacheOrder = [NSMutableArray array];
+        gTuckAXCacheLock = [[NSLock alloc] init];
+        gTuckAXByWID = [NSMutableDictionary dictionary];
+        gTuckScreenMetricsLock = [[NSLock alloc] init];
+    });
+}
+
+static void tuckPushMenuBarEvent(NSDictionary *ev) {
+    if (!ev) return;
+    tuckEnsureMenuBarState();
+    [gTuckEventCond lock];
+    if (gTuckEventQueue.count >= kTuckMaxEventQueue) {
+        [gTuckEventQueue removeObjectAtIndex:0];
+    }
+    [gTuckEventQueue addObject:ev];
+    [gTuckEventCond signal];
+    [gTuckEventCond unlock];
+}
+
+static void tuckCurrentSeparatorAnchor(int *outX, int *outY, uint32_t *outDispID) {
+    int ax = 0, ay = 32;
+    uint32_t disp = (uint32_t)CGMainDisplayID();
+    if (gTuckSeparatorItem && gTuckSeparatorItem.button && gTuckSeparatorItem.button.window) {
+        NSWindow *win = gTuckSeparatorItem.button.window;
+        NSRect wf = win.frame;
+        NSScreen *sc = win.screen ?: [[NSScreen screens] firstObject];
+        if (sc) {
+            NSNumber *num = sc.deviceDescription[@"NSScreenNumber"];
+            if (num) disp = [num unsignedIntValue];
+            CGRect cgB = CGDisplayBounds((CGDirectDisplayID)disp);
+            CGFloat relX = NSMidX(wf) - sc.frame.origin.x;
+            CGFloat relTop = NSMaxY(sc.frame) - NSMinY(wf);
+            ax = (int)llround(cgB.origin.x + relX);
+            ay = (int)llround(cgB.origin.y + relTop);
+        }
+    }
+    if (outX) *outX = ax;
+    if (outY) *outY = ay;
+    if (outDispID) *outDispID = disp;
+}
+
+static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
+    tuckEnsureMenuBarState();
+    NSScreen *primary = [[NSScreen screens] firstObject];
+    if (!primary) return;
+    int sw = (int)llround(primary.frame.size.width);
+    int nl = 0, nr = 0;
+    CGDirectDisplayID notchDisp = kCGNullDirectDisplay;
+    if (@available(macOS 12.0, *)) {
+        for (NSScreen *sc in [NSScreen screens]) {
+            if (sc.safeAreaInsets.top > 0) {
+                NSRect auxL = sc.auxiliaryTopLeftArea;
+                NSRect auxR = sc.auxiliaryTopRightArea;
+                if (auxL.size.width > 0 && auxR.size.width > 0) {
+                    NSNumber *num = sc.deviceDescription[@"NSScreenNumber"];
+                    notchDisp = num ? (CGDirectDisplayID)[num unsignedIntValue] : CGMainDisplayID();
+                    CGRect cgB = CGDisplayBounds(notchDisp);
+                    nl = (int)llround(cgB.origin.x + (NSMaxX(auxL) - sc.frame.origin.x));
+                    nr = (int)llround(cgB.origin.x + (NSMinX(auxR) - sc.frame.origin.x));
+                    break;
+                }
+            }
+        }
+    }
+    [gTuckScreenMetricsLock lock];
+    gTuckNotchDispID = notchDisp;
+    gTuckPrimaryScreenW = sw;
+    gTuckPrimaryNotchLeftX = nl;
+    gTuckPrimaryNotchRightX = nr;
+    [gTuckScreenMetricsLock unlock];
+}
+
+@interface TuckMenuBarButtonTarget : NSObject
+- (void)onSeparatorClick:(id)sender;
+@end
+
+@implementation TuckMenuBarButtonTarget
+- (void)onSeparatorClick:(id)sender {
+    (void)sender;
+    atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
+    int ax = 0, ay = 32;
+    uint32_t disp = 0;
+    tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
+    tuckPushMenuBarEvent(@{
+        @"type": @"toggle",
+        @"source": @"click",
+        @"anchor_x": @(ax),
+        @"anchor_y": @(ay),
+        @"display_id": @(disp),
+    });
+}
+@end
+
+static TuckMenuBarButtonTarget *gTuckSeparatorTarget = nil;
+
+static NSString *tuckSeparatorTitle(const char *style, int32_t collapsed, int32_t showDragMarkers) {
+    if (showDragMarkers) {
+        return @"‹│";
+    }
+    if (style && strcmp(style, "dots") == 0) {
+        return collapsed ? @"•••" : @"•";
+    }
+    if (style && strcmp(style, "whale") == 0) {
+        return collapsed ? @"⋖" : @"⋗";
+    }
+    return collapsed ? @"‹" : @"›";
+}
+
+static BOOL tuckIsPointInAnyMenuBarBand(NSPoint cocoaPt) {
+    for (NSScreen *sc in [NSScreen screens]) {
+        if (cocoaPt.x >= NSMinX(sc.frame) - 2.0 && cocoaPt.x <= NSMaxX(sc.frame) + 2.0) {
+            CGFloat barBottom = NSMaxY(sc.frame) - 44.0;
+            if (cocoaPt.y >= barBottom && cocoaPt.y <= NSMaxY(sc.frame) + 4.0) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void tuckClearTriggerMonitors(void) {
+    if (gTuckHoverGlobalMonitor) { [NSEvent removeMonitor:gTuckHoverGlobalMonitor]; gTuckHoverGlobalMonitor = nil; }
+    if (gTuckHoverLocalMonitor) { [NSEvent removeMonitor:gTuckHoverLocalMonitor]; gTuckHoverLocalMonitor = nil; }
+    if (gTuckScrollGlobalMonitor) { [NSEvent removeMonitor:gTuckScrollGlobalMonitor]; gTuckScrollGlobalMonitor = nil; }
+    if (gTuckScrollLocalMonitor) { [NSEvent removeMonitor:gTuckScrollLocalMonitor]; gTuckScrollLocalMonitor = nil; }
+    gTuckInstalledTrigger = nil;
+    gTuckHoverToken++;
+    gTuckHoverArmed = YES;
+}
+
+static void tuckClearAuxMonitors(void) {
+    if (gTuckSysDragGlobalMonitor) { [NSEvent removeMonitor:gTuckSysDragGlobalMonitor]; gTuckSysDragGlobalMonitor = nil; }
+    if (gTuckSysDragLocalMonitor) { [NSEvent removeMonitor:gTuckSysDragLocalMonitor]; gTuckSysDragLocalMonitor = nil; }
+    if (gTuckLeaveGlobalMonitor) { [NSEvent removeMonitor:gTuckLeaveGlobalMonitor]; gTuckLeaveGlobalMonitor = nil; }
+    if (gTuckLeaveLocalMonitor) { [NSEvent removeMonitor:gTuckLeaveLocalMonitor]; gTuckLeaveLocalMonitor = nil; }
+    gTuckLeaveBarMonitorActive = NO;
+    gTuckSysCmdDragInProgress = NO;
+}
+
+static void tuckClearWorkspaceObservers(void) {
+    if (!gTuckWorkspaceObserversInstalled) return;
+    NSNotificationCenter *wsNC = [[NSWorkspace sharedWorkspace] notificationCenter];
+    if (gTuckObsLaunch) { [wsNC removeObserver:gTuckObsLaunch]; gTuckObsLaunch = nil; }
+    if (gTuckObsTerminate) { [wsNC removeObserver:gTuckObsTerminate]; gTuckObsTerminate = nil; }
+    if (gTuckObsSpace) { [wsNC removeObserver:gTuckObsSpace]; gTuckObsSpace = nil; }
+    if (gTuckObsScreen) { [[NSNotificationCenter defaultCenter] removeObserver:gTuckObsScreen]; gTuckObsScreen = nil; }
+    gTuckWorkspaceObserversInstalled = NO;
+}
+
+static void tuckHandleHoverMoveEvent(void) {
+    if (!atomic_load(&gTuckMenuBarEnabled)) return;
+    if (!gTuckSeparatorItem || !gTuckSeparatorItem.button || !gTuckSeparatorItem.button.window) return;
+    NSRect winFrame = gTuckSeparatorItem.button.window.frame;
+    NSPoint loc = [NSEvent mouseLocation];
+    BOOL inBand = tuckIsPointInAnyMenuBarBand(loc);
+
+    if (!inBand) {
+        gTuckHoverArmed = YES;
+        gTuckHoverToken++;
+        return;
+    }
+
+    if (!atomic_load(&gTuckHiddenCollapsed) || !gTuckHoverArmed) {
+        return;
+    }
+
+    if (NSPointInRect(loc, NSInsetRect(winFrame, -10, -4))) {
+        gTuckHoverArmed = NO;
+        uint64_t token = ++gTuckHoverToken;
+        int delayMs = atomic_load(&gTuckHoverDelayMs);
+        if (delayMs < 100) delayMs = 250;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (token != gTuckHoverToken || !atomic_load(&gTuckMenuBarEnabled) || !atomic_load(&gTuckHiddenCollapsed)) {
+                return;
+            }
+            NSPoint nowLoc = [NSEvent mouseLocation];
+            if (gTuckSeparatorItem && gTuckSeparatorItem.button && gTuckSeparatorItem.button.window) {
+                NSRect curFrame = gTuckSeparatorItem.button.window.frame;
+                if (NSPointInRect(nowLoc, NSInsetRect(curFrame, -16, -6))) {
+                    atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
+                    int ax = 0, ay = 32;
+                    uint32_t disp = 0;
+                    tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
+                    tuckPushMenuBarEvent(@{
+                        @"type": @"show",
+                        @"source": @"hover",
+                        @"anchor_x": @(ax),
+                        @"anchor_y": @(ay),
+                        @"display_id": @(disp),
+                    });
+                }
+            }
+        });
+    }
+}
+
+static void tuckHandleScrollEvent(NSEvent *ev) {
+    if (!ev || !atomic_load(&gTuckMenuBarEnabled)) return;
+    if (!gTuckSeparatorItem || !gTuckSeparatorItem.button || !gTuckSeparatorItem.button.window) return;
+    NSPoint loc = [NSEvent mouseLocation];
+    if (!tuckIsPointInAnyMenuBarBand(loc)) return;
+
+    CGFloat dy = ev.scrollingDeltaY;
+    CGFloat dx = ev.scrollingDeltaX;
+    if (fabs(dy) < 1.5 && fabs(dx) < 1.5) return;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gTuckLastScrollEventAt < 0.35) return;
+    gTuckLastScrollEventAt = now;
+
+    // Directional scroll: down/left reveals hidden items; up/right hides them back.
+    BOOL wantShow = (fabs(dy) >= fabs(dx)) ? (dy < 0.0) : (dx < 0.0);
+    atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
+    int ax = 0, ay = 32;
+    uint32_t disp = 0;
+    tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
+    tuckPushMenuBarEvent(@{
+        @"type": wantShow ? @"show" : @"hide",
+        @"source": @"scroll",
+        @"anchor_x": @(ax),
+        @"anchor_y": @(ay),
+        @"display_id": @(disp),
+    });
+}
+
+static void tuckHandleSysDragEvent(NSEvent *ev) {
+    if (!ev || !atomic_load(&gTuckMenuBarEnabled)) return;
+    if (atomic_load(&gTuckSyntheticDragActive)) return;
+
+    NSEventType t = ev.type;
+    if (t == NSEventTypeLeftMouseDown) {
+        BOOL cmdHeld = (ev.modifierFlags & NSEventModifierFlagCommand) != 0;
+        if (cmdHeld && tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation])) {
+            if (!gTuckSysCmdDragInProgress) {
+                gTuckSysCmdDragInProgress = YES;
+                tuckPushMenuBarEvent(@{@"type": @"sys_drag_start", @"source": @"cmd_drag"});
+            }
+        }
+    } else if (t == NSEventTypeLeftMouseUp) {
+        if (gTuckSysCmdDragInProgress) {
+            gTuckSysCmdDragInProgress = NO;
+            tuckPushMenuBarEvent(@{@"type": @"sys_drag_end", @"source": @"cmd_drag"});
+        }
+    } else if (t == NSEventTypeFlagsChanged) {
+        if (gTuckSysCmdDragInProgress && (ev.modifierFlags & NSEventModifierFlagCommand) == 0) {
+            gTuckSysCmdDragInProgress = NO;
+            tuckPushMenuBarEvent(@{@"type": @"sys_drag_end", @"source": @"cmd_drag"});
+        }
+    }
+}
+
+static void tuckHandleLeaveBarEvent(void) {
+    if (!atomic_load(&gTuckMenuBarEnabled)) return;
+    BOOL inBand = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
+    if (inBand) {
+        gTuckMouseWasInBar = YES;
+        return;
+    }
+    if (gTuckMouseWasInBar && !atomic_load(&gTuckHiddenCollapsed)) {
+        gTuckMouseWasInBar = NO;
+        tuckPushMenuBarEvent(@{@"type": @"mouse_left_bar", @"source": @"pointer"});
+    }
+}
+
+static void tuckInstallTriggerMonitorsIfChanged(NSString *trigger) {
+    if (gTuckInstalledTrigger && [gTuckInstalledTrigger isEqualToString:trigger]) {
+        return;
+    }
+    tuckClearTriggerMonitors();
+    gTuckInstalledTrigger = [trigger copy];
+
+    if ([trigger isEqualToString:@"hover"]) {
+        gTuckHoverGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *ev) {
+            (void)ev;
+            tuckHandleHoverMoveEvent();
+        }];
+        gTuckHoverLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *ev) {
+            tuckHandleHoverMoveEvent();
+            return ev;
+        }];
+    } else if ([trigger isEqualToString:@"scroll"]) {
+        gTuckScrollGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^(NSEvent *ev) {
+            tuckHandleScrollEvent(ev);
+        }];
+        gTuckScrollLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent *(NSEvent *ev) {
+            tuckHandleScrollEvent(ev);
+            return ev;
+        }];
+    }
+}
+
+static void tuckInstallAuxMonitorsOnce(void) {
+    if (gTuckSysDragGlobalMonitor == nil) {
+        NSEventMask dragMask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskFlagsChanged;
+        gTuckSysDragGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:dragMask handler:^(NSEvent *ev) {
+            tuckHandleSysDragEvent(ev);
+        }];
+        gTuckSysDragLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:dragMask handler:^NSEvent *(NSEvent *ev) {
+            tuckHandleSysDragEvent(ev);
+            return ev;
+        }];
+    }
+    if (!gTuckLeaveBarMonitorActive) {
+        gTuckLeaveBarMonitorActive = YES;
+        gTuckMouseWasInBar = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
+        gTuckLeaveGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *ev) {
+            (void)ev;
+            tuckHandleLeaveBarEvent();
+        }];
+        gTuckLeaveLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *ev) {
+            tuckHandleLeaveBarEvent();
+            return ev;
+        }];
+    }
+    if (!gTuckWorkspaceObserversInstalled) {
+        gTuckWorkspaceObserversInstalled = YES;
+        NSNotificationCenter *wsNC = [[NSWorkspace sharedWorkspace] notificationCenter];
+        gTuckObsLaunch = [wsNC addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            (void)n;
+            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_launch"});
+        }];
+        gTuckObsTerminate = [wsNC addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            (void)n;
+            [gTuckAXCacheLock lock];
+            gTuckAXCacheUpdatedAt = 0;
+            [gTuckAXCacheLock unlock];
+            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_terminate"});
+        }];
+        gTuckObsSpace = [wsNC addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            (void)n;
+            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"space_change"});
+        }];
+        gTuckObsScreen = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            (void)n;
+            tuckRefreshPrimaryScreenMetricsOnMain();
+            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"screen_change"});
+        }];
+    }
+}
+
+static void tuckSanitizeSavedStatusItemPositions(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *sepKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator";
+    NSString *spacerKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer";
+    NSString *ahSepKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep";
+    NSString *ahSpacerKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer";
+
+    NSNumber *sepPos = [ud objectForKey:sepKey];
+    NSNumber *spacerPos = [ud objectForKey:spacerKey];
+    NSNumber *ahSepPos = [ud objectForKey:ahSepKey];
+    NSNumber *ahSpacerPos = [ud objectForKey:ahSpacerKey];
+
+    // Valid preferred position order (larger = further LEFT):
+    // trayItemPos < sepPos <= spacerPos <= ahSepPos <= ahSpacerPos.
+    BOOL reset = NO;
+    if (sepPos != nil && spacerPos != nil && [spacerPos doubleValue] < [sepPos doubleValue]) {
+        reset = YES;
+    }
+    if (spacerPos != nil && ahSepPos != nil && [ahSepPos doubleValue] < [spacerPos doubleValue]) {
+        reset = YES;
+    }
+    if (ahSepPos != nil && ahSpacerPos != nil && [ahSpacerPos doubleValue] < [ahSepPos doubleValue]) {
+        reset = YES;
+    }
+
+    NSDictionary<NSString *, id> *all = [ud dictionaryRepresentation];
+    BOOL hasTrayRightOfSep = NO;
+    NSMutableArray<NSString *> *badTrayKeys = [NSMutableArray array];
+    double sepVal = sepPos ? [sepPos doubleValue] : 0.0;
+    double spacerVal = spacerPos ? [spacerPos doubleValue] : sepVal;
+    double guardPos = (sepPos != nil) ? sepVal : spacerVal;
+
+    for (NSString *k in all) {
+        if ([k hasPrefix:@"NSStatusItem Preferred Position Item-"]) {
+            id val = all[k];
+            if ([val respondsToSelector:@selector(doubleValue)]) {
+                double v = [val doubleValue];
+                if (guardPos > 0.0 && v >= guardPos - 1.0) {
+                    [badTrayKeys addObject:k];
+                } else if (sepPos != nil && v < sepVal - 1.0) {
+                    hasTrayRightOfSep = YES;
+                }
+            }
+        }
+    }
+
+    if (badTrayKeys.count > 0 || (sepPos != nil && !hasTrayRightOfSep)) {
+        reset = YES;
+    }
+    for (NSString *k in badTrayKeys) {
+        [ud removeObjectForKey:k];
+    }
+    if (reset) {
+        [ud removeObjectForKey:sepKey];
+        [ud removeObjectForKey:spacerKey];
+        [ud removeObjectForKey:ahSepKey];
+        [ud removeObjectForKey:ahSpacerKey];
+    }
+}
+
+static void tuckUpdateStatusItemWindowNumbers(void) {
+    uint32_t sepNum = 0, spacerNum = 0, ahSepNum = 0, ahSpacerNum = 0;
+    if (gTuckSeparatorItem && gTuckSeparatorItem.button && gTuckSeparatorItem.button.window) {
+        NSInteger wn = gTuckSeparatorItem.button.window.windowNumber;
+        if (wn > 0) sepNum = (uint32_t)wn;
+    }
+    if (gTuckSpacerItem && gTuckSpacerItem.button && gTuckSpacerItem.button.window) {
+        NSInteger wn = gTuckSpacerItem.button.window.windowNumber;
+        if (wn > 0) spacerNum = (uint32_t)wn;
+    }
+    if (gTuckAHSeparatorItem && gTuckAHSeparatorItem.button && gTuckAHSeparatorItem.button.window) {
+        NSInteger wn = gTuckAHSeparatorItem.button.window.windowNumber;
+        if (wn > 0) ahSepNum = (uint32_t)wn;
+    }
+    if (gTuckAHSpacerItem && gTuckAHSpacerItem.button && gTuckAHSpacerItem.button.window) {
+        NSInteger wn = gTuckAHSpacerItem.button.window.windowNumber;
+        if (wn > 0) ahSpacerNum = (uint32_t)wn;
+    }
+    atomic_store(&gTuckSepWindowNumber, sepNum);
+    atomic_store(&gTuckSpacerWindowNumber, spacerNum);
+    atomic_store(&gTuckAHSepWindowNumber, ahSepNum);
+    atomic_store(&gTuckAHSpacerWindowNumber, ahSpacerNum);
+}
+
+static void tuckCreateStatusItems(NSStatusBar *bar, BOOL alwaysHiddenEnabled) {
+    if (gTuckSeparatorTarget == nil) {
+        gTuckSeparatorTarget = [[TuckMenuBarButtonTarget alloc] init];
+    }
+    if (gTuckSeparatorItem == nil) {
+        gTuckSeparatorItem = [bar statusItemWithLength:NSVariableStatusItemLength];
+        gTuckSeparatorItem.autosaveName = @"dev.pocketlake.tuck.menubar.separator";
+        gTuckSeparatorItem.button.target = gTuckSeparatorTarget;
+        gTuckSeparatorItem.button.action = @selector(onSeparatorClick:);
+        gTuckSeparatorItem.button.toolTip = @"Tuck 顶栏收纳（点击展开/收起隐藏图标）";
+    }
+    if (gTuckSpacerItem == nil) {
+        gTuckSpacerItem = [bar statusItemWithLength:0.0];
+        gTuckSpacerItem.autosaveName = @"dev.pocketlake.tuck.menubar.spacer";
+        gTuckSpacerItem.button.title = @"";
+        gTuckSpacerItem.button.enabled = NO;
+    }
+    if (alwaysHiddenEnabled) {
+        if (gTuckAHSeparatorItem == nil) {
+            gTuckAHSeparatorItem = [bar statusItemWithLength:0.0];
+            gTuckAHSeparatorItem.autosaveName = @"dev.pocketlake.tuck.menubar.always_hidden_sep";
+            gTuckAHSeparatorItem.button.title = @"";
+            gTuckAHSeparatorItem.button.enabled = NO;
+        }
+        if (gTuckAHSpacerItem == nil) {
+            gTuckAHSpacerItem = [bar statusItemWithLength:0.0];
+            gTuckAHSpacerItem.autosaveName = @"dev.pocketlake.tuck.menubar.always_hidden_spacer";
+            gTuckAHSpacerItem.button.title = @"";
+            gTuckAHSpacerItem.button.enabled = NO;
+        }
+    } else {
+        if (gTuckAHSpacerItem != nil) {
+            [bar removeStatusItem:gTuckAHSpacerItem];
+            gTuckAHSpacerItem = nil;
+        }
+        if (gTuckAHSeparatorItem != nil) {
+            [bar removeStatusItem:gTuckAHSeparatorItem];
+            gTuckAHSeparatorItem = nil;
+        }
+    }
+}
+
+uint64_t tuck_menubar_trigger_seq(void) {
+    return (uint64_t)atomic_load(&gTuckMenuBarTriggerSeq);
+}
+
+void tuck_menubar_sanitize_positions(void) {
+    if ([NSThread isMainThread]) {
+        tuckSanitizeSavedStatusItemPositions();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            tuckSanitizeSavedStatusItemPositions();
+        });
+    }
+}
+
+int32_t tuck_menubar_is_mouse_in_bar(void) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return 0;
+    CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+
+    uint32_t dispCount = 0;
+    CGDirectDisplayID disp = kCGNullDirectDisplay;
+    if (CGGetDisplaysWithPoint(pt, 1, &disp, &dispCount) == kCGErrorSuccess && dispCount > 0) {
+        CGRect bounds = CGDisplayBounds(disp);
+        CGFloat relY = pt.y - bounds.origin.y;
+        return (relY >= -2.0 && relY <= 44.0) ? 1 : 0;
+    }
+    return (pt.y >= -2.0 && pt.y <= 44.0) ? 1 : 0;
+}
+
+void tuck_menubar_wake_events(void) {
+    tuckEnsureMenuBarState();
+    [gTuckEventCond lock];
+    atomic_store(&gTuckEventWakeFlag, true);
+    [gTuckEventCond broadcast];
+    [gTuckEventCond unlock];
+}
+
+char *tuck_menubar_wait_event_json(int32_t timeout_ms) {
+    @autoreleasepool {
+        tuckEnsureMenuBarState();
+        [gTuckEventCond lock];
+        if (gTuckEventQueue.count == 0 && !atomic_load(&gTuckEventWakeFlag) && timeout_ms > 0) {
+            NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
+            [gTuckEventCond waitUntilDate:until];
+        }
+        NSDictionary *ev = nil;
+        if (gTuckEventQueue.count > 0) {
+            ev = gTuckEventQueue.firstObject;
+            [gTuckEventQueue removeObjectAtIndex:0];
+        }
+        atomic_store(&gTuckEventWakeFlag, false);
+        [gTuckEventCond unlock];
+
+        if (!ev) {
+            return strdup("");
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
+        if (!data) {
+            return strdup("");
+        }
+        NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        return strdup(str ? str.UTF8String : "");
+    }
+}
+
+void tuck_menubar_set_controller_v2(
+    int32_t enabled,
+    int32_t hidden_collapsed,
+    int32_t always_hidden_enabled,
+    int32_t always_hidden_collapsed,
+    int32_t show_drag_markers,
+    const char *style,
+    const char *trigger,
+    int32_t hover_delay_ms,
+    uint64_t generation
+) {
+    NSString *styleStr = style ? [NSString stringWithUTF8String:style] : @"chevron";
+    NSString *triggerStr = trigger ? [NSString stringWithUTF8String:trigger] : @"click";
+    if (hover_delay_ms < 100) hover_delay_ms = 250;
+    if (hover_delay_ms > 1200) hover_delay_ms = 1200;
+    atomic_store(&gTuckHoverDelayMs, hover_delay_ms);
+
+    dispatch_block_t work = ^{
+        if (NSApp == nil) {
+            return;
+        }
+        tuckEnsureMenuBarState();
+        tuckRefreshPrimaryScreenMetricsOnMain();
+        NSStatusBar *bar = [NSStatusBar systemStatusBar];
+
+        if (!enabled) {
+            atomic_store(&gTuckMenuBarEnabled, false);
+            atomic_store(&gTuckHiddenCollapsed, false);
+            atomic_store(&gTuckAlwaysHiddenEnabled, false);
+            atomic_store(&gTuckAlwaysHiddenCollapsed, false);
+            tuckClearTriggerMonitors();
+            tuckClearAuxMonitors();
+            tuckClearWorkspaceObservers();
+            if (gTuckAHSpacerItem != nil) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
+            if (gTuckAHSeparatorItem != nil) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
+            if (gTuckSpacerItem != nil) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
+            if (gTuckSeparatorItem != nil) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
+            atomic_store(&gTuckSepWindowNumber, 0);
+            atomic_store(&gTuckSpacerWindowNumber, 0);
+            atomic_store(&gTuckAHSepWindowNumber, 0);
+            atomic_store(&gTuckAHSpacerWindowNumber, 0);
+            gTuckAppliedStyle = nil;
+            tuckPushMenuBarEvent(@{
+                @"type": @"applied",
+                @"generation": @(generation),
+                @"enabled": @(NO),
+            });
+            return;
+        }
+
+        BOOL newlyCreated = (gTuckSeparatorItem == nil || gTuckSpacerItem == nil);
+        if (newlyCreated) {
+            tuckSanitizeSavedStatusItemPositions();
+        }
+        tuckCreateStatusItems(bar, always_hidden_enabled != 0);
+
+        NSString *wantTitle = tuckSeparatorTitle(styleStr.UTF8String, hidden_collapsed, show_drag_markers);
+        if (![gTuckSeparatorItem.button.title isEqualToString:wantTitle]) {
+            gTuckSeparatorItem.button.title = wantTitle;
+        }
+        if (gTuckAppliedStyle == nil || ![gTuckAppliedStyle isEqualToString:styleStr]) {
+            gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+            gTuckAppliedStyle = [styleStr copy];
+        }
+
+        CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
+        if (fabs(gTuckSpacerItem.length - wantSpacerLen) > 0.5) {
+            gTuckSpacerItem.length = wantSpacerLen;
+        }
+
+        if (always_hidden_enabled && gTuckAHSeparatorItem && gTuckAHSpacerItem) {
+            NSString *ahTitle = show_drag_markers ? @"⫴" : (always_hidden_collapsed ? @"" : @"·");
+            CGFloat ahSepLen = show_drag_markers ? 20.0 : (always_hidden_collapsed ? 0.0 : 14.0);
+            CGFloat ahSpacerLen = (always_hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
+            if (![gTuckAHSeparatorItem.button.title isEqualToString:ahTitle]) {
+                gTuckAHSeparatorItem.button.title = ahTitle;
+                gTuckAHSeparatorItem.button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+            }
+            if (fabs(gTuckAHSeparatorItem.length - ahSepLen) > 0.5) {
+                gTuckAHSeparatorItem.length = ahSepLen;
+            }
+            if (fabs(gTuckAHSpacerItem.length - ahSpacerLen) > 0.5) {
+                gTuckAHSpacerItem.length = ahSpacerLen;
+            }
+        }
+
+        // Verify physical order: spacer MUST sit to the LEFT of separator.
+        NSWindow *sepWin = gTuckSeparatorItem.button.window;
+        NSWindow *spacerWin = gTuckSpacerItem.button.window;
+        if (sepWin != nil && spacerWin != nil) {
+            CGFloat sepMinX = NSMinX(sepWin.frame);
+            CGFloat spacerMinX = NSMinX(spacerWin.frame);
+            if (spacerMinX > sepMinX + 2.0) {
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator"];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
+                if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
+                if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
+                [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil;
+                [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil;
+                tuckCreateStatusItems(bar, always_hidden_enabled != 0);
+                gTuckSeparatorItem.button.title = wantTitle;
+                gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+                gTuckSpacerItem.length = wantSpacerLen;
+            }
+        }
+
+        tuckUpdateStatusItemWindowNumbers();
+        atomic_store(&gTuckMenuBarEnabled, true);
+        atomic_store(&gTuckHiddenCollapsed, hidden_collapsed != 0);
+        atomic_store(&gTuckAlwaysHiddenEnabled, always_hidden_enabled != 0);
+        atomic_store(&gTuckAlwaysHiddenCollapsed, always_hidden_collapsed != 0);
+        if (hidden_collapsed) {
+            gTuckHoverArmed = YES;
+        }
+        tuckInstallTriggerMonitorsIfChanged(triggerStr);
+        tuckInstallAuxMonitorsOnce();
+
+        tuckPushMenuBarEvent(@{
+            @"type": @"applied",
+            @"generation": @(generation),
+            @"enabled": @(YES),
+        });
+    };
+
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+void tuck_menubar_set_controller(int32_t enabled, int32_t collapsed, const char *style, const char *trigger) {
+    tuck_menubar_set_controller_v2(enabled, collapsed, 0, 1, 0, style, trigger, 250, 0);
+}
+
+// =========================================================================
+// Icon Pixel Cache & Clean Template Fallback (On-Demand Only)
+// =========================================================================
+
+void tuck_menubar_clear_icon_cache(void) {
+    tuckEnsureMenuBarState();
+    [gTuckIconCacheLock lock];
+    [gTuckIconPixelCache removeAllObjects];
+    [gTuckIconCacheOrder removeAllObjects];
+    [gTuckIconCacheLock unlock];
+}
+
+static NSDictionary *tuckLoadMemCachedIcon(NSString *cacheKey) {
+    if (cacheKey.length == 0) return nil;
+    tuckEnsureMenuBarState();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [gTuckIconCacheLock lock];
+    NSDictionary *entry = gTuckIconPixelCache[cacheKey];
+    if (entry) {
+        double ts = [entry[@"ts"] doubleValue];
+        if (now - ts > kTuckIconCacheTTL) {
+            [gTuckIconPixelCache removeObjectForKey:cacheKey];
+            [gTuckIconCacheOrder removeObject:cacheKey];
+            entry = nil;
+        }
+    }
+    [gTuckIconCacheLock unlock];
+    return entry;
+}
+
+static void tuckSaveMemCachedIcon(NSString *cacheKey, NSString *b64, BOOL hasRealPixels, NSString *source) {
+    if (cacheKey.length == 0 || b64.length == 0) return;
+    tuckEnsureMenuBarState();
+    [gTuckIconCacheLock lock];
+    if (gTuckIconPixelCache[cacheKey] == nil) {
+        if (gTuckIconCacheOrder.count >= kTuckMaxIconCacheEntries) {
+            NSString *oldest = gTuckIconCacheOrder.firstObject;
+            if (oldest) {
+                [gTuckIconPixelCache removeObjectForKey:oldest];
+                [gTuckIconCacheOrder removeObjectAtIndex:0];
+            }
+        }
+        [gTuckIconCacheOrder addObject:cacheKey];
+    }
+    gTuckIconPixelCache[cacheKey] = @{
+        @"png_b64": b64,
+        @"has_real_pixels": @(hasRealPixels),
+        @"source": source ?: @"live",
+        @"ts": @(CFAbsoluteTimeGetCurrent()),
+    };
+    [gTuckIconCacheLock unlock];
+}
+
+static NSData *tuckEncodeVisibleCGImagePNG(CGImageRef cg) {
+    if (!cg) return nil;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    if (w < 4 || h < 4) return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+    if (!rep) return nil;
+    if (rep.bitmapData && rep.samplesPerPixel >= 4) {
+        const uint8_t *px = rep.bitmapData;
+        NSInteger bpr = rep.bytesPerRow;
+        NSInteger spp = rep.samplesPerPixel;
+        size_t nonZero = 0;
+        for (size_t y = 0; y < h && nonZero < 10; y++) {
+            const uint8_t *row = px + y * (size_t)bpr;
+            for (size_t x = 0; x < w; x++) {
+                if (row[x * (size_t)spp + 3] > 12) {
+                    nonZero++;
+                    if (nonZero >= 10) break;
+                }
+            }
+        }
+        if (nonZero < 10) {
+            return nil;
+        }
+    }
+    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static NSString *tuckEncodePNGToBase64(NSBitmapImageRep *rep) {
+    if (!rep) return @"";
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (!png || png.length == 0) return @"";
+    return [png base64EncodedStringWithOptions:0] ?: @"";
+}
+
+static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CGFloat heightPt, NSString *badgeText) {
+    if (@available(macOS 11.0, *)) {
+        NSImage *sym = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
+        if (!sym) return @"";
+        if (@available(macOS 12.0, *)) {
+            NSImageSymbolConfiguration *sizeCfg = [NSImageSymbolConfiguration configurationWithPointSize:16.0 weight:NSFontWeightMedium];
+            NSImageSymbolConfiguration *colCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:[NSColor whiteColor]];
+            NSImageSymbolConfiguration *cfg = [sizeCfg configurationByApplyingConfiguration:colCfg];
+            sym = [sym imageWithSymbolConfiguration:cfg] ?: sym;
+        }
+        NSInteger pw = (NSInteger)fmax(56, round(widthPt * 2.0));
+        NSInteger ph = (NSInteger)fmax(56, round(heightPt * 2.0));
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:pw
+                          pixelsHigh:ph
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSCalibratedRGBColorSpace
+                         bytesPerRow:0
+                        bitsPerPixel:0];
+        if (!rep) return @"";
+        rep.size = NSMakeSize(widthPt, heightPt);
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+        [[NSColor clearColor] setFill];
+        NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
+
+        NSSize iconSz = sym.size;
+        CGFloat scale = fmin(20.5 / fmax(1.0, iconSz.width), 19.5 / fmax(1.0, iconSz.height));
+        CGFloat dw = iconSz.width * scale;
+        CGFloat dh = iconSz.height * scale;
+        CGFloat dx = badgeText.length > 0 ? 6.0 : (widthPt - dw) * 0.5;
+        CGFloat dy = (heightPt - dh) * 0.5;
+        [sym drawInRect:NSMakeRect(dx, dy, dw, dh) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:0.96];
+
+        if (rep.bitmapData && rep.samplesPerPixel >= 4) {
+            uint8_t *px = rep.bitmapData;
+            NSInteger bpr = rep.bytesPerRow;
+            NSInteger spp = rep.samplesPerPixel;
+            for (NSInteger y = 0; y < ph; y++) {
+                uint8_t *row = px + (size_t)y * (size_t)bpr;
+                for (NSInteger x = 0; x < pw; x++) {
+                    uint8_t a = row[(size_t)x * (size_t)spp + 3];
+                    if (a > 0) {
+                        row[(size_t)x * (size_t)spp + 0] = a;
+                        row[(size_t)x * (size_t)spp + 1] = a;
+                        row[(size_t)x * (size_t)spp + 2] = a;
+                    }
+                }
+            }
+        }
+        if (badgeText.length > 0) {
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: [NSColor whiteColor],
+            };
+            [badgeText drawAtPoint:NSMakePoint(dx + dw + 4.0, (heightPt - 16.0) * 0.5) withAttributes:attrs];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        return tuckEncodePNGToBase64(rep);
+    }
+    return @"";
+}
+
+static NSString *tuckRenderAppIconPNG(NSImage *appIcon, CGFloat widthPt, CGFloat heightPt, NSString *badgeText) {
+    if (!appIcon) return @"";
+    NSInteger pw = (NSInteger)fmax(56, round(widthPt * 2.0));
+    NSInteger ph = (NSInteger)fmax(56, round(heightPt * 2.0));
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:pw
+                      pixelsHigh:ph
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                     bytesPerRow:0
+                    bitsPerPixel:0];
+    if (!rep) return @"";
+    rep.size = NSMakeSize(widthPt, heightPt);
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+    [[NSColor clearColor] setFill];
+    NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
+
+    CGFloat side = 20.0;
+    NSDictionary *badgeAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    CGFloat badgeW = badgeText.length > 0 ? [badgeText sizeWithAttributes:badgeAttrs].width : 0.0;
+    CGFloat totalW = side + (badgeText.length > 0 ? (4.0 + badgeW) : 0.0);
+    CGFloat dx = (widthPt - totalW) * 0.5;
+    CGFloat dy = (heightPt - side) * 0.5;
+    [appIcon drawInRect:NSMakeRect(dx, dy, side, side) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:0.98];
+
+    if (badgeText.length > 0) {
+        NSSize bSz = [badgeText sizeWithAttributes:badgeAttrs];
+        [badgeText drawAtPoint:NSMakePoint(dx + side + 4.0, (heightPt - bSz.height) * 0.5) withAttributes:badgeAttrs];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    return tuckEncodePNGToBase64(rep);
+}
+
+// =========================================================================
+// Competitor / External Menu Bar Manager Graded Conflict Detection
+// =========================================================================
+
+static NSDictionary *tuckDetectExternalManagers(NSArray<NSDictionary *> *allStatusWins, pid_t myPID,
+                                                uint32_t sepWinNum, uint32_t spacerWinNum,
+                                                uint32_t ahSepWinNum, uint32_t ahSpacerWinNum) {
+    NSMutableOrderedSet<NSString *> *managers = [NSMutableOrderedSet orderedSet];
+    int externalSpacerCount = 0;
+    BOOL externalControlWinFound = NO;
+
+    NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    for (NSRunningApplication *app in apps) {
+        if (app.processIdentifier == myPID) continue;
+        NSString *bid = app.bundleIdentifier ?: @"";
+        if ([bid isEqualToString:@"com.jordanbaird.Ice"]) {
+            [managers addObject:@"Ice"];
+        } else if ([bid hasPrefix:@"com.surteesstudios.Bartender"] || [bid hasPrefix:@"com.macbartender."]) {
+            [managers addObject:@"Bartender"];
+        } else if ([bid isEqualToString:@"com.dwarvesv.minimalbar"]) {
+            [managers addObject:@"Hidden Bar"];
+        } else if ([bid isEqualToString:@"com.mortennn.Dozer"]) {
+            [managers addObject:@"Dozer"];
+        } else if ([bid isEqualToString:@"dev.pocketlake.tuck"] || [bid isEqualToString:@"dev.grinzero.tuck"]) {
+            [managers addObject:[NSString stringWithFormat:@"Tuck (PID %d)", app.processIdentifier]];
+        }
+    }
+
+    for (NSDictionary *w in allStatusWins) {
+        uint32_t wid = [w[@"wid"] unsignedIntValue];
+        pid_t ownerPID = (pid_t)[w[@"pid"] intValue];
+        NSString *title = w[@"title"] ?: @"";
+        int width = [w[@"w"] intValue];
+
+        BOOL isOwn = (ownerPID == myPID) ||
+                     (sepWinNum != 0 && wid == sepWinNum) ||
+                     (spacerWinNum != 0 && wid == spacerWinNum) ||
+                     (ahSepWinNum != 0 && wid == ahSepWinNum) ||
+                     (ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
+                     [title containsString:@"dev.pocketlake.tuck.menubar."];
+        if (isOwn) continue;
+
+        if ([title hasPrefix:@"Ice.ControlItem."]) {
+            [managers addObject:@"Ice"];
+            externalControlWinFound = YES;
+        } else if ([title containsString:@"Bartender"]) {
+            [managers addObject:@"Bartender"];
+            externalControlWinFound = YES;
+        } else if ([title containsString:@"dev.grinzero.tuck.menubar."]) {
+            [managers addObject:@"Tuck (旧版实例)"];
+            externalControlWinFound = YES;
+        }
+        if (width >= 460) {
+            externalSpacerCount++;
+        }
+    }
+
+    NSString *level = @"none";
+    if (managers.count > 0 && (externalSpacerCount > 0 || externalControlWinFound || managers.count > 0)) {
+        level = @"confirmed";
+    } else if (externalSpacerCount > 0) {
+        level = @"suspected";
+    }
+
+    return @{
+        @"conflict_level": level,
+        @"conflict_detected": @([level isEqualToString:@"confirmed"] || [level isEqualToString:@"suspected"]),
+        @"conflict_managers": [managers array],
+        @"external_spacer_count": @(externalSpacerCount),
+    };
+}
+
+static BOOL tuckIsMenuBarAutoHidden(void) {
+    CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("_HIHideMenuBar"), kCFPreferencesAnyApplication);
+    BOOL hidden = NO;
+    if (val) {
+        if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            hidden = CFBooleanGetValue((CFBooleanRef)val);
+        }
+        CFRelease(val);
+    }
+    return hidden;
+}
+
+static NSString *tuckFriendlyDisplayName(NSString *owner, NSString *winTitle, NSString *axApp, NSString *axDesc) {
+    if ([winTitle isEqualToString:@"Clock"]) return @"时钟";
+    if ([winTitle isEqualToString:@"Battery"]) return @"电池";
+    if ([winTitle isEqualToString:@"BentoBox-0"]) return @"控制中心";
+    if ([winTitle isEqualToString:@"Siri"]) return @"Siri";
+    if ([winTitle isEqualToString:@"WiFi"]) return @"Wi-Fi";
+    if (axDesc.length > 0 && ([axApp isEqualToString:@"TextInputMenuAgent"] || [axApp isEqualToString:@"Control Center"])) {
+        if ([axDesc hasPrefix:@"Wi"]) return @"Wi-Fi";
+        return axDesc;
+    }
+    if (axApp.length > 0 && ![axApp isEqualToString:@"Control Center"]) {
+        return axApp;
+    }
+    if (winTitle.length > 0 && ![winTitle hasPrefix:@"Item-"]) {
+        return winTitle;
+    }
+    return owner.length > 0 ? owner : @"菜单栏项";
+}
+
+// =========================================================================
+// Fast Geometry-Only Probe (ZERO AX IPC, ZERO Pixel Capture, ZERO Disk I/O)
+// =========================================================================
+
+static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
+    tuckEnsureMenuBarState();
+    if ([NSThread isMainThread]) {
+        tuckRefreshPrimaryScreenMetricsOnMain();
+    }
+
+    CGDirectDisplayID activeDisps[16];
+    uint32_t dispCount = 0;
+    if (CGGetActiveDisplayList(16, activeDisps, &dispCount) != kCGErrorSuccess || dispCount == 0) {
+        activeDisps[0] = CGMainDisplayID();
+        dispCount = 1;
+    }
+    CGRect dispBounds[16];
+    for (uint32_t i = 0; i < dispCount; i++) {
+        dispBounds[i] = CGDisplayBounds(activeDisps[i]);
+    }
+
+    CGDirectDisplayID notchDispID = kCGNullDirectDisplay;
+    int cachedNotchLeftX = 0;
+    int cachedNotchRightX = 0;
+    [gTuckScreenMetricsLock lock];
+    notchDispID = gTuckNotchDispID;
+    cachedNotchLeftX = gTuckPrimaryNotchLeftX;
+    cachedNotchRightX = gTuckPrimaryNotchRightX;
+    [gTuckScreenMetricsLock unlock];
+
+    BOOL hasScreenCap = NO;
+    if (@available(macOS 10.15, *)) {
+        hasScreenCap = CGPreflightScreenCaptureAccess();
+    } else {
+        hasScreenCap = YES;
+    }
+    BOOL axTrusted = AXIsProcessTrusted();
+    BOOL menuAutoHide = tuckIsMenuBarAutoHidden();
+
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (!list) {
+        return @{
+            @"screen_capture_access": @(hasScreenCap),
+            @"accessibility_trusted": @(axTrusted),
+            @"menu_bar_auto_hide": @(menuAutoHide),
+            @"conflict_level": @"none",
+            @"conflict_detected": @(NO),
+            @"conflict_managers": @[],
+            @"external_spacer_count": @(0),
+            @"items": @[],
+        };
+    }
+
+    int32_t statusLayer = CGWindowLevelForKey(kCGStatusWindowLevelKey);
+    pid_t myPID = getpid();
+    uint32_t sepWinNum = atomic_load(&gTuckSepWindowNumber);
+    uint32_t spacerWinNum = atomic_load(&gTuckSpacerWindowNumber);
+    uint32_t ahSepWinNum = atomic_load(&gTuckAHSepWindowNumber);
+    uint32_t ahSpacerWinNum = atomic_load(&gTuckAHSpacerWindowNumber);
+
+    NSMutableArray<NSMutableArray<NSDictionary *> *> *winsByDisp = [NSMutableArray arrayWithCapacity:dispCount];
+    for (uint32_t i = 0; i < dispCount; i++) {
+        [winsByDisp addObject:[NSMutableArray array]];
+    }
+    NSMutableArray<NSDictionary *> *allStatusWins = [NSMutableArray array];
+
+    int activeSepDispIdx = -1;
+    NSArray *arr = (__bridge NSArray *)list;
+    for (NSDictionary *win in arr) {
+        NSNumber *layerNum = win[(id)kCGWindowLayer];
+        if (!layerNum || [layerNum intValue] != statusLayer) continue;
+
+        NSDictionary *boundsDict = win[(id)kCGWindowBounds];
+        CGRect rect = CGRectZero;
+        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+        if (rect.size.height < 18.0 || rect.size.height > 44.0) continue;
+
+        CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
+        pid_t ownerPID = (pid_t)[win[(id)kCGWindowOwnerPID] intValue];
+        NSString *title = win[(id)kCGWindowName] ?: @"";
+        NSString *ownerName = win[(id)kCGWindowOwnerName] ?: @"";
+        BOOL winOnScreen = [win[(id)kCGWindowIsOnscreen] boolValue];
+
+        NSDictionary *rec = @{
+            @"wid": @(wid),
+            @"pid": @(ownerPID),
+            @"owner": ownerName,
+            @"title": title,
+            @"on_screen": @(winOnScreen),
+            @"x": @((int)llround(rect.origin.x)),
+            @"y": @((int)llround(rect.origin.y)),
+            @"w": @((int)llround(rect.size.width)),
+            @"h": @((int)llround(rect.size.height)),
+        };
+        [allStatusWins addObject:rec];
+
+        int matchedDisp = -1;
+        double bestScore = 1e18;
+        for (uint32_t i = 0; i < dispCount; i++) {
+            CGRect db = dispBounds[i];
+            if (fabs(rect.origin.y - db.origin.y) > 2.5) continue;
+            BOOL insideX = (rect.origin.x >= db.origin.x - 2.0 && rect.origin.x < db.origin.x + db.size.width + 2.0);
+            if (insideX) {
+                matchedDisp = (int)i;
+                break;
+            }
+            double dist = fabs(rect.origin.x - db.origin.x);
+            if (rect.origin.x < db.origin.x && dist < bestScore) {
+                bestScore = dist;
+                matchedDisp = (int)i;
+            }
+        }
+        if (matchedDisp < 0) continue;
+
+        if ((sepWinNum != 0 && wid == sepWinNum) || [title containsString:@"dev.pocketlake.tuck.menubar.separator"]) {
+            activeSepDispIdx = matchedDisp;
+        }
+        [winsByDisp[(NSUInteger)matchedDisp] addObject:rec];
+    }
+    CFRelease(list);
+
+    NSDictionary *conflictInfo = tuckDetectExternalManagers(allStatusWins, myPID, sepWinNum, spacerWinNum, ahSepWinNum, ahSpacerWinNum);
+
+    int scanDispIdx = activeSepDispIdx >= 0 ? activeSepDispIdx : 0;
+    CGRect scanBounds = dispBounds[scanDispIdx];
+    CGDirectDisplayID scanDispID = activeDisps[scanDispIdx];
+    int screenOriginX = (int)llround(scanBounds.origin.x);
+    int screenW = (int)llround(scanBounds.size.width);
+    int notchLeftX = (notchDispID != kCGNullDirectDisplay && scanDispID == notchDispID) ? cachedNotchLeftX : 0;
+    int notchRightX = (notchDispID != kCGNullDirectDisplay && scanDispID == notchDispID) ? cachedNotchRightX : 0;
+
+    // Copy current cached AX metadata snapshot (pure memory lock, zero IPC).
+    NSDictionary<NSNumber *, NSDictionary *> *axCacheSnap = nil;
+    [gTuckAXCacheLock lock];
+    axCacheSnap = [gTuckAXByWID copy];
+    [gTuckAXCacheLock unlock];
+
+    NSMutableArray<NSDictionary *> *rawWins = [NSMutableArray array];
+    BOOL sepFound = NO;
+    int sepX = 0, sepY = 0, sepW = 0, sepH = 0;
+    BOOL sepOnScreen = NO;
+    BOOL spacerFound = NO;
+    int spacerX = 0, spacerW = 0;
+    BOOL ahSepFound = NO;
+    int ahSepX = 0, ahSepW = 0;
+    BOOL ahSpacerFound = NO;
+    int ahSpacerX = 0, ahSpacerW = 0;
+
+    for (NSDictionary *w in winsByDisp[(NSUInteger)scanDispIdx]) {
+        CGWindowID wid = [w[@"wid"] unsignedIntValue];
+        pid_t ownerPID = (pid_t)[w[@"pid"] intValue];
+        NSString *title = w[@"title"];
+        BOOL winOnScreen = [w[@"on_screen"] boolValue];
+        int x = [w[@"x"] intValue];
+        int y = [w[@"y"] intValue];
+        int width = [w[@"w"] intValue];
+        int height = [w[@"h"] intValue];
+
+        BOOL isAHSpacer = (ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
+                          [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_spacer"];
+        if (isAHSpacer) {
+            ahSpacerFound = YES;
+            ahSpacerX = x;
+            ahSpacerW = width;
+            continue;
+        }
+        BOOL isAHSep = (ahSepWinNum != 0 && wid == ahSepWinNum) ||
+                       [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_sep"];
+        if (isAHSep) {
+            ahSepFound = YES;
+            ahSepX = x;
+            ahSepW = width;
+            continue;
+        }
+        BOOL isSpacer = (spacerWinNum != 0 && wid == spacerWinNum) ||
+                        [title isEqualToString:@"dev.pocketlake.tuck.menubar.spacer"];
+        if (isSpacer) {
+            spacerFound = YES;
+            spacerX = x;
+            spacerW = width;
+            continue;
+        }
+        BOOL isSeparator = (sepWinNum != 0 && wid == sepWinNum) ||
+                           [title isEqualToString:@"dev.pocketlake.tuck.menubar.separator"];
+        if (isSeparator) {
+            sepFound = YES;
+            sepX = x;
+            sepY = y;
+            sepW = width;
+            sepH = height;
+            sepOnScreen = winOnScreen && x >= screenOriginX;
+            continue;
+        }
+
+        if (width < 12 || width > 460) continue;
+        if ([title hasPrefix:@"Ice.ControlItem."] ||
+            [title containsString:@"dev.pocketlake.tuck"] ||
+            [title containsString:@"dev.grinzero.tuck.menubar."]) {
+            continue;
+        }
+        if (ownerPID == myPID) continue;
+        [rawWins addObject:w];
+    }
+
+    BOOL spacerOrderValid = YES;
+    if (sepFound && spacerFound) {
+        spacerOrderValid = (spacerX <= sepX + 2);
+    }
+
+    // Secondary unnotched display mirror discovery (for notch-blocked primary displays).
+    BOOL altDragAvailable = NO;
+    int altDispIdx = -1;
+    int altSepX = 0, altSepY = 0, altSepW = 0, altSepH = 0;
+    BOOL altSpacerFound = NO;
+    int altSpacerX = 0, altSpacerW = 0;
+    int altScreenOriginX = 0, altScreenW = 0;
+    NSMutableDictionary<NSString *, NSDictionary *> *altByTitle = [NSMutableDictionary dictionary];
+    NSArray<NSDictionary *> *altDispWins = @[];
+
+    for (uint32_t i = 0; i < dispCount; i++) {
+        if ((int)i == scanDispIdx) continue;
+        if (notchDispID != kCGNullDirectDisplay && activeDisps[i] == notchDispID) continue;
+        CGRect ab = dispBounds[i];
+        int abOriginX = (int)llround(ab.origin.x);
+        for (NSDictionary *sw in winsByDisp[i]) {
+            NSString *st = sw[@"title"] ?: @"";
+            int swX = [sw[@"x"] intValue];
+            int swW = [sw[@"w"] intValue];
+            BOOL swOn = [sw[@"on_screen"] boolValue] && swX >= abOriginX;
+            if (swOn && [st containsString:@"dev.pocketlake.tuck.menubar.separator"] && swW >= 14 && swW <= 60) {
+                altDragAvailable = YES;
+                altDispIdx = (int)i;
+                altSepX = swX;
+                altSepY = [sw[@"y"] intValue];
+                altSepW = swW;
+                altSepH = [sw[@"h"] intValue];
+                altScreenOriginX = abOriginX;
+                altScreenW = (int)llround(ab.size.width);
+                break;
+            }
+        }
+        if (altDragAvailable) break;
+    }
+    if (altDragAvailable && altDispIdx >= 0) {
+        altDispWins = winsByDisp[(NSUInteger)altDispIdx];
+        for (NSDictionary *sw in altDispWins) {
+            NSString *st = sw[@"title"] ?: @"";
+            int swX = [sw[@"x"] intValue];
+            int swW = [sw[@"w"] intValue];
+            if ([st containsString:@"dev.pocketlake.tuck.menubar.spacer"]) {
+                altSpacerFound = YES;
+                altSpacerX = swX;
+                altSpacerW = swW;
+            }
+            if (st.length > 0 && ![st hasPrefix:@"Item-"] && [sw[@"on_screen"] boolValue] && swX >= altScreenOriginX && swW >= 12 && swW <= 460) {
+                altByTitle[st] = sw;
+            }
+        }
+    }
+
+    [rawWins sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"x"] compare:b[@"x"]];
+    }];
+
+    // Count occurrences of (bundleID + title) to build deterministic disambiguators.
+    NSMutableDictionary<NSString *, NSNumber *> *keyCounts = [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *outItems = [NSMutableArray array];
+
+    for (NSDictionary *w in rawWins) {
+        CGWindowID wid = [w[@"wid"] unsignedIntValue];
+        int x = [w[@"x"] intValue];
+        int y = [w[@"y"] intValue];
+        int width = [w[@"w"] intValue];
+        int height = [w[@"h"] intValue];
+        int centerX = x + width / 2;
+        BOOL onScreen = [w[@"on_screen"] boolValue] && x >= screenOriginX;
+        NSString *owner = w[@"owner"] ?: @"";
+        NSString *winTitle = w[@"title"] ?: @"";
+
+        NSDictionary *ax = axCacheSnap[@(wid)];
+        NSString *axApp = ax ? (ax[@"app_name"] ?: @"") : @"";
+        NSString *axBundle = ax ? (ax[@"bundle_id"] ?: @"") : @"";
+        NSString *axTitle = ax ? (ax[@"title"] ?: @"") : @"";
+        NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
+        pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : (pid_t)[w[@"pid"] intValue];
+
+        if (axPID == myPID || [axBundle isEqualToString:@"dev.pocketlake.tuck"] || [axApp isEqualToString:@"Tuck"]) {
+            continue;
+        }
+        if (sepFound && abs(x - sepX) <= 2 && abs(width - sepW) <= 4) {
+            continue;
+        }
+
+        NSString *displayName = tuckFriendlyDisplayName(owner, winTitle, axApp, axDesc);
+        NSString *baseKey = axBundle.length > 0
+            ? [NSString stringWithFormat:@"%@::%@", axBundle, winTitle.length > 0 ? winTitle : @"item"]
+            : [NSString stringWithFormat:@"%@::%@", owner, winTitle.length > 0 ? winTitle : @"item"];
+        int seq = [keyCounts[baseKey] intValue];
+        keyCounts[baseKey] = @(seq + 1);
+
+        NSString *disambig = [NSString stringWithFormat:@"#%d", seq];
+        NSString *identityKey = [NSString stringWithFormat:@"%@::%@", baseKey, disambig];
+        NSString *sessionID = [NSString stringWithFormat:@"%@::w%u", baseKey, wid];
+
+        BOOL immovable = [winTitle isEqualToString:@"Clock"] || [winTitle isEqualToString:@"BentoBox-0"] || [winTitle isEqualToString:@"Siri"];
+
+        // Ground-truth three-zone classification:
+        // [Always-Hidden] < ahSpacer/ahSep < [Hidden] < spacer/sep < [Visible]
+        NSString *zone = @"visible";
+        if (ahSpacerFound && centerX < ahSpacerX) {
+            zone = @"always_hidden";
+        } else if (ahSepFound && !ahSpacerFound && centerX < ahSepX) {
+            zone = @"always_hidden";
+        } else if (spacerFound && spacerOrderValid) {
+            zone = (centerX < spacerX) ? @"hidden" : @"visible";
+        } else if (sepFound) {
+            zone = (centerX < sepX) ? @"hidden" : @"visible";
+        } else {
+            zone = onScreen ? @"visible" : @"hidden";
+        }
+
+        BOOL altOnScreen = NO;
+        int altX = 0, altY = 0;
+        if (altDragAvailable && sepFound) {
+            NSDictionary *altMatch = nil;
+            if (winTitle.length > 0 && ![winTitle hasPrefix:@"Item-"]) {
+                altMatch = altByTitle[winTitle];
+            }
+            if (!altMatch) {
+                int relOffset = x - sepX;
+                int expectAltX = altSepX + relOffset;
+                for (NSDictionary *sw in altDispWins) {
+                    int swX = [sw[@"x"] intValue];
+                    int swW = [sw[@"w"] intValue];
+                    if ([sw[@"on_screen"] boolValue] && swX >= altScreenOriginX &&
+                        abs(swX - expectAltX) <= 4 && abs(swW - width) <= 4) {
+                        altMatch = sw;
+                        break;
+                    }
+                }
+            }
+            if (altMatch) {
+                altOnScreen = YES;
+                altX = [altMatch[@"x"] intValue] + [altMatch[@"w"] intValue] / 2;
+                altY = [altMatch[@"y"] intValue] + [altMatch[@"h"] intValue] / 2;
+            }
+        }
+
+        [outItems addObject:@{
+            @"id": sessionID,
+            @"identity_key": identityKey,
+            @"disambiguator": disambig,
+            @"window_id": @(wid),
+            @"display_id": @((uint32_t)scanDispID),
+            @"source_pid": @(axPID),
+            @"owner": displayName,
+            @"app_name": axApp,
+            @"bundle_id": axBundle,
+            @"title": winTitle,
+            @"badge": [axTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+            @"zone": zone,
+            @"x": @(x),
+            @"y": @(y),
+            @"width": @(width),
+            @"height": @(height),
+            @"on_screen": @(onScreen),
+            @"immovable": @(immovable),
+            @"has_real_pixels": @(NO),
+            @"alt_on_screen": @(altOnScreen),
+            @"alt_x": @(altX),
+            @"alt_y": @(altY),
+        }];
+    }
+
+    return @{
+        @"screen_capture_access": @(hasScreenCap),
+        @"accessibility_trusted": @(axTrusted),
+        @"menu_bar_auto_hide": @(menuAutoHide),
+        @"display_id": @((uint32_t)scanDispID),
+        @"conflict_level": conflictInfo[@"conflict_level"],
+        @"conflict_detected": conflictInfo[@"conflict_detected"],
+        @"conflict_managers": conflictInfo[@"conflict_managers"],
+        @"external_spacer_count": conflictInfo[@"external_spacer_count"],
+        @"separator_found": @(sepFound),
+        @"separator_x": @(sepX),
+        @"separator_y": @(sepY),
+        @"separator_width": @(sepW),
+        @"separator_height": @(sepH),
+        @"separator_on_screen": @(sepOnScreen),
+        @"spacer_found": @(spacerFound),
+        @"spacer_x": @(spacerX),
+        @"spacer_width": @(spacerW),
+        @"spacer_order_valid": @(spacerOrderValid),
+        @"always_hidden_sep_found": @(ahSepFound),
+        @"always_hidden_sep_x": @(ahSepX),
+        @"always_hidden_sep_width": @(ahSepW),
+        @"always_hidden_spacer_found": @(ahSpacerFound),
+        @"always_hidden_spacer_x": @(ahSpacerX),
+        @"always_hidden_spacer_width": @(ahSpacerW),
+        @"screen_origin_x": @(screenOriginX),
+        @"screen_width": @(screenW),
+        @"notch_left_x": @(notchLeftX),
+        @"notch_right_x": @(notchRightX),
+        @"alt_drag_available": @(altDragAvailable),
+        @"alt_sep_x": @(altSepX),
+        @"alt_sep_y": @(altSepY),
+        @"alt_sep_width": @(altSepW),
+        @"alt_sep_height": @(altSepH),
+        @"alt_spacer_found": @(altSpacerFound),
+        @"alt_spacer_x": @(altSpacerX),
+        @"alt_spacer_width": @(altSpacerW),
+        @"alt_screen_origin_x": @(altScreenOriginX),
+        @"alt_screen_width": @(altScreenW),
+        @"items": outItems,
+    };
+}
+
+char *tuck_menubar_probe_geometry_json(void) {
+    @autoreleasepool {
+        NSDictionary *env = tuckCollectGeometrySnapshotDict();
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:env options:0 error:nil];
+        if (!jsonData) {
+            return strdup("{\"screen_capture_access\":false,\"accessibility_trusted\":false,\"items\":[]}");
+        }
+        NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        return strdup(str ? str.UTF8String : "{\"items\":[]}");
+    }
+}
+
+// =========================================================================
+// Async Bounded AX Identity Resolution (80ms per-PID cap, Control Center aware)
+// =========================================================================
+
+char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
+    @autoreleasepool {
+        tuckEnsureMenuBarState();
+        if (!AXIsProcessTrusted()) {
+            return strdup("{\"trusted\":false,\"identities\":{}}");
+        }
+        if (timeout_ms < 100) timeout_ms = 350;
+        if (timeout_ms > 2000) timeout_ms = 2000;
+
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        double budgetSec = (double)timeout_ms / 1000.0;
+
+        NSMutableArray<NSDictionary *> *axItems = [NSMutableArray array];
+        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+        for (NSRunningApplication *app in apps) {
+            if (CFAbsoluteTimeGetCurrent() - start >= budgetSec) {
+                break;
+            }
+            if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
+            AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
+            if (!appEl) continue;
+            AXUIElementSetMessagingTimeout(appEl, 0.08f);
+
+            CFTypeRef extras = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras) == kAXErrorSuccess && extras) {
+                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.06f);
+                CFTypeRef children = NULL;
+                if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+                    NSArray *arr = (__bridge NSArray *)children;
+                    for (id child in arr) {
+                        AXUIElementRef cEl = (__bridge AXUIElementRef)child;
+                        AXUIElementSetMessagingTimeout(cEl, 0.05f);
+                        CFTypeRef posVal = NULL, sizeVal = NULL, titleVal = NULL, descVal = NULL;
+                        AXUIElementCopyAttributeValue(cEl, kAXPositionAttribute, &posVal);
+                        AXUIElementCopyAttributeValue(cEl, kAXSizeAttribute, &sizeVal);
+                        AXUIElementCopyAttributeValue(cEl, kAXTitleAttribute, &titleVal);
+                        AXUIElementCopyAttributeValue(cEl, kAXDescriptionAttribute, &descVal);
+                        CGPoint pt = CGPointZero;
+                        CGSize sz = CGSizeZero;
+                        if (posVal) { AXValueGetValue(posVal, kAXValueCGPointType, &pt); CFRelease(posVal); }
+                        if (sizeVal) { AXValueGetValue(sizeVal, kAXValueCGSizeType, &sz); CFRelease(sizeVal); }
+                        NSString *t = titleVal ? (__bridge_transfer NSString *)titleVal : @"";
+                        NSString *d = descVal ? (__bridge_transfer NSString *)descVal : @"";
+                        if (sz.width < 4 || sz.width > 500) continue;
+                        [axItems addObject:@{
+                            @"app_name": app.localizedName ?: @"",
+                            @"bundle_id": app.bundleIdentifier ?: @"",
+                            @"pid": @(app.processIdentifier),
+                            @"x": @((int)round(pt.x)),
+                            @"y": @((int)round(pt.y)),
+                            @"w": @((int)round(sz.width)),
+                            @"title": t ?: @"",
+                            @"desc": d ?: @"",
+                        }];
+                    }
+                    CFRelease(children);
+                }
+                CFRelease(extras);
+            }
+            CFRelease(appEl);
+        }
+
+        // Match AX items against current CG status windows by stable row + center X.
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        NSMutableDictionary<NSString *, NSDictionary *> *outMap = [NSMutableDictionary dictionary];
+        if (list) {
+            int32_t statusLayer = CGWindowLevelForKey(kCGStatusWindowLevelKey);
+            NSMutableSet<NSNumber *> *usedAX = [NSMutableSet set];
+            NSMutableDictionary<NSNumber *, NSDictionary *> *freshCache = [NSMutableDictionary dictionary];
+
+            NSArray *wins = (__bridge NSArray *)list;
+            for (NSDictionary *win in wins) {
+                NSNumber *layerNum = win[(id)kCGWindowLayer];
+                if (!layerNum || [layerNum intValue] != statusLayer) continue;
+                NSDictionary *boundsDict = win[(id)kCGWindowBounds];
+                CGRect rect = CGRectZero;
+                if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+                if (rect.size.height < 18.0 || rect.size.height > 44.0 || rect.size.width < 12.0 || rect.size.width > 460.0) continue;
+
+                CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
+                int cx = (int)llround(rect.origin.x + rect.size.width / 2.0);
+                int wy = (int)llround(rect.origin.y);
+
+                NSDictionary *matched = nil;
+                NSInteger bestIdx = -1;
+                int bestDist = 14;
+                for (NSUInteger i = 0; i < axItems.count; i++) {
+                    if ([usedAX containsObject:@(i)]) continue;
+                    NSDictionary *ax = axItems[i];
+                    if (abs([ax[@"y"] intValue] - wy) > 14) continue;
+                    int axCenterX = [ax[@"x"] intValue] + [ax[@"w"] intValue] / 2;
+                    int dist = abs(axCenterX - cx);
+                    if (dist <= bestDist) {
+                        bestDist = dist;
+                        matched = ax;
+                        bestIdx = (NSInteger)i;
+                    }
+                }
+                if (bestIdx >= 0 && matched) {
+                    [usedAX addObject:@(bestIdx)];
+                    freshCache[@(wid)] = matched;
+                    outMap[[NSString stringWithFormat:@"%u", wid]] = matched;
+                }
+            }
+            CFRelease(list);
+
+            [gTuckAXCacheLock lock];
+            // Merge into cache (preserve recent entries for off-screen windows whose AX center wasn't on-screen).
+            if (CFAbsoluteTimeGetCurrent() - gTuckAXCacheUpdatedAt > kTuckAXCacheTTL) {
+                [gTuckAXByWID removeAllObjects];
+            }
+            [gTuckAXByWID addEntriesFromDictionary:freshCache];
+            gTuckAXCacheUpdatedAt = CFAbsoluteTimeGetCurrent();
+            [gTuckAXCacheLock unlock];
+        }
+
+        NSDictionary *resp = @{
+            @"trusted": @(YES),
+            @"elapsed_ms": @((int)llround((CFAbsoluteTimeGetCurrent() - start) * 1000.0)),
+            @"identities": outMap,
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+        if (!jsonData) return strdup("{\"trusted\":true,\"identities\":{}}");
+        NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        return strdup(str ? str.UTF8String : "{\"trusted\":true,\"identities\":{}}");
+    }
+}
+
+// =========================================================================
+// On-Demand Batch Icon Capture (Zero Background Capture When Hidden)
+// =========================================================================
+
+char *tuck_menubar_capture_icons_json(const char *wids_csv) {
+    @autoreleasepool {
+        tuckEnsureMenuBarState();
+        BOOL hasScreenCap = NO;
+        if (@available(macOS 10.15, *)) {
+            hasScreenCap = CGPreflightScreenCaptureAccess();
+        } else {
+            hasScreenCap = YES;
+        }
+        if (!hasScreenCap) {
+            // Revocation hygiene: immediately drop captured sensitive pixels from cache.
+            tuck_menubar_clear_icon_cache();
+        }
+
+        NSMutableSet<NSNumber *> *wantedWIDs = [NSMutableSet set];
+        if (wids_csv && wids_csv[0] != '\0') {
+            NSString *csv = [NSString stringWithUTF8String:wids_csv];
+            for (NSString *tok in [csv componentsSeparatedByString:@","]) {
+                long long v = [tok longLongValue];
+                if (v > 0) [wantedWIDs addObject:@((uint32_t)v)];
+            }
+        }
+        if (wantedWIDs.count == 0) {
+            return strdup(hasScreenCap
+                ? "{\"screen_capture_access\":true,\"icons\":{}}"
+                : "{\"screen_capture_access\":false,\"icons\":{}}");
+        }
+
+        tuck_CGWindowListCreateImageFn captureFn = hasScreenCap ? tuckGetCGWindowListCreateImage() : NULL;
+        NSDictionary<NSNumber *, NSDictionary *> *axCacheSnap = nil;
+        [gTuckAXCacheLock lock];
+        axCacheSnap = [gTuckAXByWID copy];
+        [gTuckAXCacheLock unlock];
+
+        // Look up metadata for wanted window IDs.
+        NSMutableDictionary<NSNumber *, NSDictionary *> *winMeta = [NSMutableDictionary dictionary];
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        if (list) {
+            for (NSDictionary *win in (__bridge NSArray *)list) {
+                CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
+                if (![wantedWIDs containsObject:@(wid)]) continue;
+                NSDictionary *boundsDict = win[(id)kCGWindowBounds];
+                CGRect rect = CGRectZero;
+                if (boundsDict) {
+                    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect);
+                }
+                winMeta[@(wid)] = @{
+                    @"title": win[(id)kCGWindowName] ?: @"",
+                    @"owner": win[(id)kCGWindowOwnerName] ?: @"",
+                    @"pid": win[(id)kCGWindowOwnerPID] ?: @(0),
+                    @"w": @((int)fmax(24, llround(rect.size.width))),
+                    @"h": @((int)fmax(24, llround(rect.size.height))),
+                };
+            }
+            CFRelease(list);
+        }
+
+        NSMutableDictionary<NSString *, NSDictionary *> *iconsOut = [NSMutableDictionary dictionary];
+        for (NSNumber *widNum in wantedWIDs) {
+            CGWindowID wid = [widNum unsignedIntValue];
+            NSDictionary *meta = winMeta[widNum];
+            NSDictionary *ax = axCacheSnap[widNum];
+            NSString *winTitle = meta ? (meta[@"title"] ?: @"") : @"";
+            NSString *axApp = ax ? (ax[@"app_name"] ?: @"") : @"";
+            NSString *axBundle = ax ? (ax[@"bundle_id"] ?: @"") : @"";
+            NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
+            NSString *axTitle = ax ? (ax[@"title"] ?: @"") : @"";
+            pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : (meta ? (pid_t)[meta[@"pid"] intValue] : 0);
+            CGFloat width = meta ? [meta[@"w"] doubleValue] : 28.0;
+            CGFloat height = meta ? [meta[@"h"] doubleValue] : 28.0;
+
+            NSString *cacheKey = axBundle.length > 0
+                ? [NSString stringWithFormat:@"%@::%@", axBundle, winTitle.length > 0 ? winTitle : @"item"]
+                : [NSString stringWithFormat:@"w%u", wid];
+
+            NSString *pngB64 = @"";
+            BOOL hasReal = NO;
+            NSString *src = @"fallback";
+
+            if (captureFn != NULL) {
+                CGImageRef cg = captureFn(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
+                                          kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+                if (cg != NULL) {
+                    NSData *pngData = tuckEncodeVisibleCGImagePNG(cg);
+                    CGImageRelease(cg);
+                    if (pngData && pngData.length > 0) {
+                        pngB64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+                        if (pngB64.length > 0) {
+                            hasReal = YES;
+                            src = @"live";
+                            tuckSaveMemCachedIcon(cacheKey, pngB64, YES, @"live");
+                        }
+                    }
+                }
+            }
+
+            if (pngB64.length == 0 && hasScreenCap) {
+                NSDictionary *cached = tuckLoadMemCachedIcon(cacheKey);
+                if (cached) {
+                    pngB64 = cached[@"png_b64"] ?: @"";
+                    hasReal = [cached[@"has_real_pixels"] boolValue];
+                    src = @"cache";
+                }
+            }
+
+            if (pngB64.length == 0) {
+                if ([winTitle isEqualToString:@"WiFi"] || [axDesc hasPrefix:@"Wi"]) {
+                    pngB64 = tuckRenderSFSymbolPNG(@"wifi", width, height, @"");
+                } else if ([winTitle isEqualToString:@"Battery"]) {
+                    pngB64 = tuckRenderSFSymbolPNG(@"battery.100", width, height, @"");
+                } else if ([winTitle isEqualToString:@"BentoBox-0"]) {
+                    pngB64 = tuckRenderSFSymbolPNG(@"switch.2", width, height, @"");
+                } else if ([axApp isEqualToString:@"Spotlight"]) {
+                    pngB64 = tuckRenderSFSymbolPNG(@"magnifyingglass", width, height, @"");
+                } else if (axPID > 0) {
+                    NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:axPID];
+                    if (runApp && runApp.icon) {
+                        NSString *badge = [axTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                        pngB64 = tuckRenderAppIconPNG(runApp.icon, width, height, badge);
+                    }
+                }
+            }
+
+            iconsOut[[NSString stringWithFormat:@"%u", wid]] = @{
+                @"png_b64": pngB64 ?: @"",
+                @"has_real_pixels": @(hasReal),
+                @"source": src,
+            };
+        }
+
+        NSDictionary *resp = @{
+            @"screen_capture_access": @(hasScreenCap),
+            @"icons": iconsOut,
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+        if (!jsonData) return strdup("{\"screen_capture_access\":false,\"icons\":{}}");
+        NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        return strdup(str ? str.UTF8String : "{\"screen_capture_access\":false,\"icons\":{}}");
+    }
+}
+
+char *tuck_menubar_list_items_json_ex(int32_t include_icons) {
+    (void)include_icons;
+    return tuck_menubar_probe_geometry_json();
+}
+
+char *tuck_menubar_list_items_json(void) {
+    return tuck_menubar_probe_geometry_json();
+}
+
+// =========================================================================
+// Safe Minimized Physical Cmd+Drag & Click-Through (Guaranteed Cleanup)
+// =========================================================================
+
+static BOOL tuckReadCurrentCursor(CGPoint *outPt) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return NO;
+    if (outPt) *outPt = CGEventGetLocation(ev);
+    CFRelease(ev);
+    return YES;
+}
+
+int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, int32_t to_y, int32_t steps) {
+    if (!AXIsProcessTrusted()) {
+        return -1;
+    }
+    if (abs(from_x - to_x) < 4) {
+        return -2;
+    }
+    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
+        return -10; // User is actively holding mouse button; never hijack.
+    }
+    if (steps < 6) steps = 10;
+    if (steps > 18) steps = 18;
+
+    @autoreleasepool {
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) {
+            return -3;
+        }
+
+        atomic_store(&gTuckSyntheticDragActive, true);
+        CGPoint origPt = CGPointMake(400, 400);
+        BOOL hasOrig = tuckReadCurrentCursor(&origPt);
+        CGPoint startPt = CGPointMake((CGFloat)from_x, (CGFloat)from_y);
+        CGPoint endPt = CGPointMake((CGFloat)to_x, (CGFloat)to_y);
+
+        BOOL cmdPressed = NO;
+        BOOL mousePressed = NO;
+        BOOL userIntervened = NO;
+        int32_t result = 0;
+
+        CGEventRef moveStart = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
+        if (!moveStart) {
+            result = -4;
+            goto cleanup;
+        }
+        CGEventSetFlags(moveStart, 0);
+        CGEventPost(kCGHIDEventTap, moveStart);
+        CFRelease(moveStart);
+        usleep(12000);
+
+        CGEventRef cmdDown = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, true);
+        if (!cmdDown) {
+            result = -4;
+            goto cleanup;
+        }
+        CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, cmdDown);
+        CFRelease(cmdDown);
+        cmdPressed = YES;
+        usleep(12000);
+
+        CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, startPt, kCGMouseButtonLeft);
+        if (!down) {
+            result = -4;
+            goto cleanup;
+        }
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+        mousePressed = YES;
+        usleep(22000);
+
+        CGPoint prevPt = startPt;
+        for (int i = 1; i <= steps; i++) {
+            CGPoint livePt = CGPointZero;
+            if (tuckReadCurrentCursor(&livePt)) {
+                if (fabs(livePt.x - prevPt.x) > 48.0 || fabs(livePt.y - prevPt.y) > 48.0) {
+                    userIntervened = YES;
+                    result = -10;
+                    goto cleanup;
+                }
+            }
+            CGFloat t = (CGFloat)i / (CGFloat)steps;
+            CGPoint pt = CGPointMake(
+                round(startPt.x + (endPt.x - startPt.x) * t),
+                round(startPt.y + (endPt.y - startPt.y) * t)
+            );
+            CGEventRef drag = CGEventCreateMouseEvent(src, kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft);
+            if (!drag) {
+                result = -4;
+                goto cleanup;
+            }
+            CGEventSetFlags(drag, kCGEventFlagMaskCommand);
+            CGEventSetIntegerValueField(drag, kCGMouseEventDeltaX, (int64_t)(pt.x - prevPt.x));
+            CGEventSetIntegerValueField(drag, kCGMouseEventDeltaY, (int64_t)(pt.y - prevPt.y));
+            CGEventPost(kCGHIDEventTap, drag);
+            CFRelease(drag);
+            prevPt = pt;
+            usleep(7000);
+        }
+        usleep(20000);
+
+    cleanup:
+        if (mousePressed) {
+            CGPoint releasePt = userIntervened ? prevPt : endPt;
+            CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, releasePt, kCGMouseButtonLeft);
+            if (up) {
+                CGEventSetFlags(up, cmdPressed ? kCGEventFlagMaskCommand : 0);
+                CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+                CGEventPost(kCGHIDEventTap, up);
+                CFRelease(up);
+            }
+            usleep(10000);
+        }
+        if (cmdPressed) {
+            CGEventRef cmdUp = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, false);
+            if (cmdUp) {
+                CGEventSetFlags(cmdUp, 0);
+                CGEventPost(kCGHIDEventTap, cmdUp);
+                CFRelease(cmdUp);
+            }
+            usleep(10000);
+        }
+        // Only restore cursor if the user did NOT intervene.
+        if (hasOrig && !userIntervened) {
+            CGEventRef restore = CGEventCreateMouseEvent(src, kCGEventMouseMoved, origPt, kCGMouseButtonLeft);
+            if (restore) {
+                CGEventSetFlags(restore, 0);
+                CGEventPost(kCGHIDEventTap, restore);
+                CFRelease(restore);
+            }
+        }
+        CFRelease(src);
+        atomic_store(&gTuckSyntheticDragActive, false);
+        return result;
+    }
+}
+
+int32_t tuck_menubar_cmd_drag(int32_t from_x, int32_t to_x) {
+    return tuck_menubar_cmd_drag_ex(from_x, 16, to_x, 16, 10);
+}
+
+int32_t tuck_menubar_click_at(int32_t x, int32_t y) {
+    if (!AXIsProcessTrusted()) {
+        return -1;
+    }
+    @autoreleasepool {
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) return -3;
+
+        CGPoint origPt = CGPointMake(400, 400);
+        BOOL hasOrig = tuckReadCurrentCursor(&origPt);
+        CGPoint targetPt = CGPointMake((CGFloat)x, (CGFloat)y);
+
+        CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, targetPt, kCGMouseButtonLeft);
+        CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, targetPt, kCGMouseButtonLeft);
+        CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, targetPt, kCGMouseButtonLeft);
+        if (!move || !down || !up) {
+            if (move) CFRelease(move);
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            CFRelease(src);
+            return -4;
+        }
+        CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+        CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+
+        CGEventPost(kCGHIDEventTap, move);
+        usleep(8000);
+        CGEventPost(kCGHIDEventTap, down);
+        usleep(12000);
+        CGEventPost(kCGHIDEventTap, up);
+        usleep(12000);
+
+        CFRelease(move);
+        CFRelease(down);
+        CFRelease(up);
+
+        if (hasOrig) {
+            CGEventRef restore = CGEventCreateMouseEvent(src, kCGEventMouseMoved, origPt, kCGMouseButtonLeft);
+            if (restore) {
+                CGEventPost(kCGHIDEventTap, restore);
+                CFRelease(restore);
+            }
+        }
+        CFRelease(src);
+        return 0;
+    }
+}

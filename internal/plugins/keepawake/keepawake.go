@@ -176,6 +176,8 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	p.cfg = next
 	isActive := p.active
 	needReacquire := isActive && (prev.AllowDisplaySleep != next.AllowDisplaySleep || prev.LidClosePolicy != next.LidClosePolicy)
+	needPowerEval := isActive || prev.AutoEnableOnAC != next.AutoEnableOnAC ||
+		prev.LowBatteryDisable != next.LowBatteryDisable || prev.LowBatteryThreshold != next.LowBatteryThreshold
 	p.mu.Unlock()
 
 	if needReacquire {
@@ -183,7 +185,9 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 			return err
 		}
 	}
-	p.EvaluatePowerGuards()
+	if needPowerEval {
+		p.EvaluatePowerGuards()
+	}
 	return nil
 }
 

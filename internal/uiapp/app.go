@@ -7,6 +7,7 @@ import (
 	"image"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -38,21 +39,36 @@ type Controller struct {
 	watcher        *config.Watcher
 	tray           *desktop.Tray
 	trayPanel      *core.Window
+	tuckBarPanel   *core.Window
+	boundMainWin   *core.Window
+	rescueHK       *desktop.HotKey
 	stopGuide      func()
 
 	menuBarPlugin   *menubar.Plugin
 	capturePlugin   *capture.Plugin
 	keepAwakePlugin *keepawake.Plugin
 
-	mu            sync.Mutex
-	appCfg        config.AppConfig
-	frontmostSnap plugin.FrontmostSnapshot
-	trialTimer    *time.Timer
-	pinWindows    map[string]*core.Window
-	nativePinIDs  map[string]bool
-	overlayWin    *core.Window
-	closed        atomic.Bool
-	autoApplied   bool
+	mu                 sync.Mutex
+	appCfg             config.AppConfig
+	frontmostSnap      plugin.FrontmostSnapshot
+	trialTimer         *time.Timer
+	saveTimer          *time.Timer
+	pendingSaveCfg     *config.AppConfig
+	pinWindows         map[string]*core.Window
+	nativePinIDs       map[string]bool
+	overlayWin         *core.Window
+	closed             atomic.Bool
+	explicitQuit       atomic.Bool
+	firstHiddenAlerted atomic.Bool
+	autoApplied        bool
+
+	// P0 app lifecycle & global preferences
+	LaunchHidden    *core.Signal[bool]
+	ShowTrayTitle   *core.Signal[bool]
+	RescueHotkey    *core.Signal[string]
+	LaunchAtLogin   *core.Signal[bool]
+	InstalledInApps *core.Signal[bool]
+	TrayVisible     *core.Signal[bool]
 
 	// Appearance state synced across main window, 3D stage, tray panel, HUD, and Pins.
 	Appearance *core.Signal[core.Appearance]
@@ -166,12 +182,22 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		}
 	}
 
+	exePath, _ := os.Executable()
+	cleanExe := filepath.Clean(exePath)
+	installedInApps := strings.HasPrefix(cleanExe, brand.DefaultApplicationsPath+"/")
+
 	c := &Controller{
 		opts:             opts,
 		scope:            cx,
 		appCfg:           cfg,
 		pinWindows:       make(map[string]*core.Window),
 		nativePinIDs:     make(map[string]bool),
+		LaunchHidden:     core.NewSignal(cx, cfg.LaunchHidden),
+		ShowTrayTitle:    core.NewSignal(cx, cfg.ShowTrayTitle),
+		RescueHotkey:     core.NewSignal(cx, cfg.RescueHotkey),
+		LaunchAtLogin:    core.NewSignal(cx, false),
+		InstalledInApps:  core.NewSignal(cx, installedInApps),
+		TrayVisible:      core.NewSignal(cx, true),
 		Appearance:       core.NewSignal(cx, initAppearance),
 		IsDark:           core.NewSignal(cx, initDark),
 		ActivePage:       core.NewSignal(cx, initPage),
@@ -231,37 +257,65 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		}
 	})
 
+	// Keep MenuBar preview visibility in sync so background pixel capture count stays strictly 0 when hidden.
+	cx.Effect(func() {
+		vis := c.ActivePage.Get() == PageMenuBar
+		if c.menuBarPlugin != nil {
+			c.menuBarPlugin.SetPreviewVisible(vis)
+		}
+	})
+
 	// Register unified native backends: built-in first-class Go/ObjC++ + external .dylib nativeext.
 	c.builtinBackend = plugin.NewBuiltinBackend()
-	enableNativeStatusBar := !opts.SkipTray
+	enableNativeStatusBar := !opts.SkipTray || opts.MenuBarBackend != nil
 	c.builtinBackend.Register(menubar.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
-		p := menubar.New(cb, enableNativeStatusBar)
-		if enableNativeStatusBar {
+		var p *menubar.Plugin
+		if opts.MenuBarBackend != nil {
+			p = menubar.NewWithBackend(cb, enableNativeStatusBar, opts.MenuBarBackend)
+		} else {
+			p = menubar.New(cb, enableNativeStatusBar)
+		}
+		if !opts.SkipTray && opts.MenuBarBackend == nil {
 			// Defer creating separator/spacer until setupTray mounts Tuck's own tray whale icon,
 			// so macOS always places Tuck's tray icon to the RIGHT of the separator & spacer.
 			p.SetDeferNativeStart(true)
 		}
+		p.SetPreviewVisible(initPage == PageMenuBar)
 		p.SetStatusListener(func(st menubar.Status) {
+			if c.closed.Load() {
+				return
+			}
 			cx.Post(func() {
+				if c.closed.Load() {
+					return
+				}
 				c.MenuBarStatus.Set(st)
 				c.mu.Lock()
 				mcCur := c.appCfg.MenuBar()
-				mcCur.Collapsed = st.Collapsed
-				c.appCfg.SetMenuBar(mcCur)
+				if mcCur.Collapsed != st.Collapsed {
+					mcCur.Collapsed = st.Collapsed
+					c.appCfg.SetMenuBar(mcCur)
+				}
 				c.mu.Unlock()
 				c.MenuBarConfig.Set(mcCur)
+				c.syncTuckBarPanel(st)
 			})
 		})
 		p.SetConfigSyncListener(func(mcUpdated config.MenuBarConfig) {
+			if c.closed.Load() {
+				return
+			}
 			cx.Post(func() {
+				if c.closed.Load() {
+					return
+				}
 				c.mu.Lock()
 				c.appCfg.SetMenuBar(mcUpdated)
 				cfgCopy := c.appCfg
 				c.mu.Unlock()
 				c.MenuBarConfig.Set(mcUpdated)
-				if err := config.SaveAtomic(c.opts.ConfigPath, cfgCopy); err == nil && c.watcher != nil {
-					c.watcher.MarkSaved(cfgCopy)
-				}
+				c.manager.SyncAppliedRecord(brand.MenuBarPluginID, cfgCopy.Plugins[brand.MenuBarPluginID])
+				c.scheduleSaveConfig(cfgCopy)
 			})
 		})
 		c.menuBarPlugin = p
@@ -281,8 +335,33 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.builtinBackend.Register(keepawake.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
 		p := keepawake.New(cb, nil)
 		p.SetStatusListener(func(st keepawake.Status) {
+			if c.closed.Load() {
+				return
+			}
 			cx.Post(func() {
+				if c.closed.Load() {
+					return
+				}
 				c.KeepAwakeStatus.Set(st)
+				// Sync autonomous expiry / low-battery stop back into appCfg & manager so unrelated
+				// saves (e.g. menu bar settings) can NEVER falsely re-activate expired KeepAwake!
+				if !st.Active {
+					c.mu.Lock()
+					kc := c.appCfg.KeepAwake()
+					changed := kc.Enabled
+					if changed {
+						kc.Enabled = false
+						c.appCfg.SetKeepAwake(kc)
+					}
+					rec := c.appCfg.Plugins[brand.KeepAwakePluginID]
+					c.mu.Unlock()
+					if changed {
+						c.KeepAwakeConfig.Set(kc)
+						if c.manager != nil {
+							c.manager.SyncAppliedRecord(brand.KeepAwakePluginID, rec)
+						}
+					}
+				}
 			})
 		})
 		c.keepAwakePlugin = p
@@ -384,6 +463,12 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			c.trialTimer.Stop()
 			c.trialTimer = nil
 		}
+		if c.saveTimer != nil {
+			c.saveTimer.Stop()
+			c.saveTimer = nil
+		}
+		pendingCfg := c.pendingSaveCfg
+		c.pendingSaveCfg = nil
 		wins := make([]*core.Window, 0, len(c.pinWindows))
 		for _, w := range c.pinWindows {
 			wins = append(wins, w)
@@ -391,8 +476,13 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.pinWindows = make(map[string]*core.Window)
 		ov := c.overlayWin
 		c.overlayWin = nil
+		tb := c.tuckBarPanel
+		c.tuckBarPanel = nil
 		c.mu.Unlock()
 
+		if pendingCfg != nil {
+			_ = config.SaveAtomic(c.opts.ConfigPath, *pendingCfg)
+		}
 		for _, w := range wins {
 			if w != nil {
 				w.Close()
@@ -400,6 +490,9 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		}
 		if ov != nil {
 			ov.Close()
+		}
+		if tb != nil {
+			tb.Close()
 		}
 		if c.stopGuide != nil {
 			c.stopGuide()
@@ -416,30 +509,63 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	return c
 }
 
-// StartApp returns the nsgo.Run app bootstrap function.
+// StartApp returns the nsgo.Run app bootstrap function with unified main window recovery,
+// OnClosing hide interception, OnReopen restoration, tray visibility tracking, SMAppService
+// readback, and floating Tuck Bar panel setup.
 func StartApp(opts LaunchOptions) func(*core.Scope) {
 	return func(app *core.Scope) {
 		desktop.SetShutdownMode(app, desktop.ShutdownOnExplicit)
 		ctrl := NewController(app, opts)
+
+		desktop.OnQuitRequest(app, func(*desktop.QuitRequest) {
+			ctrl.explicitQuit.Store(true)
+		})
+		desktop.OnReopen(app, func() {
+			ctrl.OpenMainWindow()
+		})
+
 		nsgo.SetMainView(app, func(cx *core.Scope) core.Node {
 			return SettingsRootView(cx, ctrl)
 		})
+		ctrl.bindMainWindowClosing(app, app.MainWindow())
+
+		if opts.OnOpenMainReady != nil {
+			opts.OnOpenMainReady(func() {
+				if ctrl.closed.Load() {
+					return
+				}
+				app.Post(func() {
+					ctrl.OpenMainWindow()
+				})
+			})
+		}
+
 		if !opts.SkipTray {
 			sysbridge.MenuBarSanitizePositions()
 			ctrl.setupTray(app)
+			ctrl.setupTuckBarPanel(app)
+			desktop.LaunchAtLogin(app, func(on bool) {
+				if !ctrl.closed.Load() {
+					ctrl.LaunchAtLogin.Set(on)
+				}
+			})
 			if ctrl.menuBarPlugin != nil {
 				// Let NSGo commit and mount Tuck's own tray NSStatusItem first so separator & spacer
 				// are always created strictly to the LEFT of Tuck's tray whale icon.
-				time.AfterFunc(300*time.Millisecond, func() {
-					ctrl.menuBarPlugin.StartNativeController()
+				time.AfterFunc(260*time.Millisecond, func() {
+					if !ctrl.closed.Load() {
+						ctrl.menuBarPlugin.StartNativeController()
+					}
 				})
 			}
 		}
-		if opts.ShowWindow {
-			if w := app.MainWindow(); w != nil {
-				w.Show()
-				w.Focus()
-			}
+
+		shouldShow := opts.ShowWindow
+		if desktop.LaunchedAtLogin(app) && !opts.ShowWindowForced {
+			shouldShow = false
+		}
+		if shouldShow {
+			ctrl.OpenMainWindow()
 		}
 		if opts.DemoPin {
 			ctrl.OpenSamplePin("Tuck v3 色板速查")
@@ -447,6 +573,65 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 		if opts.DemoCaptureHUD {
 			ctrl.OpenCaptureOverlayDemo()
 		}
+		if opts.DemoTuckBar {
+			ctrl.OpenTuckBar()
+		}
+	}
+}
+
+func (c *Controller) bindMainWindowClosing(app *core.Scope, w *core.Window) {
+	if w == nil || app == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.boundMainWin == w {
+		c.mu.Unlock()
+		return
+	}
+	c.boundMainWin = w
+	c.mu.Unlock()
+
+	w.OnClosing(app, func(ev *desktop.WindowClosing) {
+		if !c.explicitQuit.Load() {
+			ev.Cancel()
+			w.Hide()
+			if c.menuBarPlugin != nil {
+				c.menuBarPlugin.SetPreviewVisible(false)
+			}
+		}
+	})
+}
+
+// OpenMainWindow is the single unified main-window recovery entry shared by OnReopen,
+// tray click/menu, configurable rescue hotkey, and duplicate-launch IPC.
+// If the window was unexpectedly destroyed, it safely rebuilds it while reusing existing
+// controller, plugins, pollers, and global hotkeys (never duplicating them).
+func (c *Controller) OpenMainWindow() {
+	if c.closed.Load() || c.scope == nil {
+		return
+	}
+	w := c.scope.MainWindow()
+	if w == nil {
+		nsgo.SetMainView(c.scope, func(cx *core.Scope) core.Node {
+			return SettingsRootView(cx, c)
+		})
+		w = c.scope.MainWindow()
+	}
+	if w != nil {
+		c.bindMainWindowClosing(c.scope, w)
+		w.Show()
+		w.Focus()
+	}
+	if c.menuBarPlugin != nil && c.ActivePage.Get() == PageMenuBar {
+		c.menuBarPlugin.SetPreviewVisible(true)
+	}
+}
+
+// RequestExplicitQuit marks shutdown as explicit so OnClosing allows closing the window cleanly.
+func (c *Controller) RequestExplicitQuit() {
+	c.explicitQuit.Store(true)
+	if c.scope != nil {
+		desktop.RequestQuit(c.scope)
 	}
 }
 
@@ -467,6 +652,46 @@ func (c *Controller) registerGlobalHotkeys(cx *core.Scope) {
 			c.ToggleAllPins()
 		}
 	})
+	rescue := c.RescueHotkey.Get()
+	if rescue == "" {
+		rescue = brand.DefaultRescueHotkey
+	}
+	c.rescueHK = desktop.RegisterHotKey(cx, rescue, func() {
+		c.OpenMainWindow()
+	})
+}
+
+func (c *Controller) setupTuckBarPanel(app *core.Scope) {
+	panel := desktop.OpenPanel(app, desktop.PanelOptions{
+		Width:       520,
+		Height:      64,
+		FitContent:  true,
+		Transparent: true,
+		HideOnBlur:  true,
+	}, func(cx *core.Scope) core.Node {
+		return TuckBarView(cx, c)
+	})
+	c.tuckBarPanel = panel
+}
+
+func (c *Controller) syncTuckBarPanel(st menubar.Status) {
+	if c.tuckBarPanel == nil {
+		return
+	}
+	if st.TuckBar.Open {
+		if st.TuckBar.AnchorX > 0 || st.TuckBar.AnchorY > 0 {
+			anchor := core.Bounds{
+				Origin: core.Point{X: core.Points(st.TuckBar.AnchorX - 14), Y: core.Points(max(0, st.TuckBar.AnchorY-24))},
+				Size:   core.Size{Width: 28, Height: 24},
+			}
+			c.tuckBarPanel.ShowAt(anchor, core.PlaceBottom)
+		} else {
+			c.tuckBarPanel.Show()
+		}
+		c.tuckBarPanel.Focus()
+	} else {
+		c.tuckBarPanel.Hide()
+	}
 }
 
 func (c *Controller) setupTray(app *core.Scope) {
@@ -476,23 +701,37 @@ func (c *Controller) setupTray(app *core.Scope) {
 		HideOnBlur: true,
 	}, func(cx *core.Scope) core.Node {
 		return TrayPanelView(cx, c, func() {
-			if w := app.MainWindow(); w != nil {
-				w.Show()
-				w.Focus()
-			}
+			c.OpenMainWindow()
 		}, func() {
-			desktop.RequestQuit(app)
+			c.RequestExplicitQuit()
 		})
 	})
 	c.trayPanel = panel
+	trayTitle := ""
+	if c.ShowTrayTitle.Get() {
+		trayTitle = brand.AppName
+	}
 	c.tray = desktop.NewTray(app, desktop.TrayOptions{
 		Icon:     assets.TrayTemplatePNG,
 		Template: true,
+		Title:    trayTitle,
 		Tooltip:  brand.AppName,
 		Panel:    panel,
 		Menu: func() []desktop.MenuItem {
 			return c.buildTrayMenu(app)
 		},
+	})
+	// Subscribe to real macOS tray visibility (behind notch / pushed off / fullscreen / auto-hide).
+	app.Effect(func() {
+		vis := c.tray != nil && c.tray.Visible()
+		fs := c.Frontmost.Get().FullScreen
+		c.TrayVisible.Set(vis)
+		if c.menuBarPlugin != nil {
+			c.menuBarPlugin.SetTrayVisibility(vis, fs)
+		}
+		if !vis && !fs && !c.opts.ShowWindow && !c.firstHiddenAlerted.Swap(true) {
+			c.BannerNotice.Set(fmt.Sprintf("顶栏图标当前未在屏（可能被刘海或外部管理器遮挡），可随时按 %s 打开 Tuck 主窗口。", formatHotkeyDisplay(c.RescueHotkey.Get())))
+		}
 	})
 	if c.opts.ShowTrayPanel {
 		panel.Show()
@@ -510,7 +749,13 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 		kaLabel = fmt.Sprintf("停止防休眠（剩余 %s）", keepawake.FormatShortCountdown(kaSt))
 	}
 	mbLabel := "展开顶栏隐藏图标"
-	if !mbSt.Collapsed {
+	if mbSt.ExpandMode == "tuck_bar" {
+		if mbSt.TuckBar.Open {
+			mbLabel = "收起独立悬浮栏 (Tuck Bar)"
+		} else {
+			mbLabel = "打开独立悬浮栏 (Tuck Bar)"
+		}
+	} else if !mbSt.Collapsed {
 		mbLabel = "收起顶栏隐藏图标"
 	}
 
@@ -518,12 +763,9 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 		{Label: fmt.Sprintf("%s %s · %d 个原生插件", brand.AppName, brand.Version, c.CorePluginCount()), Disabled: true},
 		{Separator: true},
 		{
-			Label: "打开 Tuck 主窗口…",
+			Label: fmt.Sprintf("打开 Tuck 主窗口… (%s)", formatHotkeyDisplay(c.RescueHotkey.Get())),
 			OnSelect: func() {
-				if w := app.MainWindow(); w != nil {
-					w.Show()
-					w.Focus()
-				}
+				c.OpenMainWindow()
 			},
 		},
 		{
@@ -540,6 +782,7 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 		},
 		{
 			Label:    mbLabel,
+			Disabled: mbSt.ReadOnlyConflict,
 			OnSelect: func() { c.ToggleMenuBarCollapsed() },
 		},
 		{
@@ -554,7 +797,13 @@ func (c *Controller) buildTrayMenu(app *core.Scope) []desktop.MenuItem {
 			OnSelect: func() { c.ToggleAppearance() },
 		},
 		{Separator: true},
-		{Label: "退出 " + brand.AppName, Role: desktop.MenuQuit},
+		{
+			Label: "退出 " + brand.AppName,
+			Role:  desktop.MenuQuit,
+			OnSelect: func() {
+				c.RequestExplicitQuit()
+			},
+		},
 	}
 }
 
@@ -577,7 +826,8 @@ func (c *Controller) CorePluginCount() int {
 func (c *Controller) IsPluginRunning(page PageID) bool {
 	switch page {
 	case PageMenuBar:
-		return c.MenuBarConfig.Get().Enabled
+		st := c.MenuBarStatus.Get()
+		return st.Enabled && st.Health != menubar.HealthBridgeError && !st.ReadOnlyConflict
 	case PageCapture:
 		return c.CaptureConfig.Get().Enabled
 	case PageKeepAwake:
@@ -631,7 +881,7 @@ func (c *Controller) Navigate(p PageID) {
 }
 
 // =========================================================================
-// MenuBar Organizer Actions
+// MenuBar Organizer Actions (Zero Disk Churn on Collapse, Per-Plugin Diff, Three-Zone, Tuck Bar)
 // =========================================================================
 
 func (c *Controller) ToggleMenuBarEnabled(enabled bool) {
@@ -641,42 +891,133 @@ func (c *Controller) ToggleMenuBarEnabled(enabled bool) {
 	c.appCfg.SetMenuBar(mc)
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
-	c.commitConfig(cfgCopy, "顶栏收纳已"+boolText(enabled, "启用", "停用"))
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "顶栏收纳已"+boolText(enabled, "启用", "停用"))
 }
 
+// SetMenuBarCollapsed performs a transient expand/collapse without writing disk or touching other plugins.
 func (c *Controller) SetMenuBarCollapsed(collapsed bool) {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	if !c.MenuBarConfig.Get().Enabled {
+		c.ToggleMenuBarEnabled(true)
+	}
+	c.menuBarPlugin.SetCollapsed(collapsed)
+	st := c.menuBarPlugin.Status()
+	c.MenuBarStatus.Set(st)
 	c.mu.Lock()
 	mc := c.appCfg.MenuBar()
-	mc.Collapsed = collapsed
-	if !mc.Enabled {
-		mc.Enabled = true
-	}
+	mc.Collapsed = st.Collapsed
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
 	c.mu.Unlock()
-	c.commitConfig(cfgCopy, boolText(collapsed, "顶栏已收纳隐藏图标", "顶栏已展开全部图标"))
+	c.MenuBarConfig.Set(mc)
 }
 
 func (c *Controller) ToggleMenuBarCollapsed() {
+	if c.MenuBarConfig.Get().ExpandMode == "tuck_bar" {
+		c.ToggleTuckBar()
+		return
+	}
 	c.SetMenuBarCollapsed(!c.MenuBarConfig.Get().Collapsed)
+}
+
+func (c *Controller) OpenTuckBar() {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	st := c.menuBarPlugin.Status()
+	c.menuBarPlugin.OpenTuckBar(st.SeparatorX, 32, 0)
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	c.syncTuckBarPanel(c.MenuBarStatus.Get())
+}
+
+func (c *Controller) CloseTuckBar() {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	c.menuBarPlugin.CloseTuckBar()
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	c.syncTuckBarPanel(c.MenuBarStatus.Get())
+}
+
+func (c *Controller) ToggleTuckBar() {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	st := c.menuBarPlugin.Status()
+	c.menuBarPlugin.ToggleTuckBar(st.SeparatorX, 32, 0)
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	c.syncTuckBarPanel(c.MenuBarStatus.Get())
+}
+
+func (c *Controller) SetTuckBarShowAlwaysHidden(show bool) {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	c.menuBarPlugin.SetTuckBarShowAlwaysHidden(show)
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+}
+
+func (c *Controller) TriggerTuckBarItem(itemKey string) {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	run := func() {
+		err := c.menuBarPlugin.TriggerTuckBarItem(itemKey)
+		if c.closed.Load() {
+			return
+		}
+		apply := func() {
+			c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+			if err != nil {
+				c.BannerNotice.Set(err.Error())
+				c.appendLog("悬浮栏调出失败：" + err.Error())
+			} else {
+				c.BannerNotice.Set("")
+			}
+		}
+		if !c.opts.SkipTray {
+			c.scope.Post(apply)
+		} else {
+			apply()
+		}
+	}
+	if !c.opts.SkipTray {
+		go run()
+		return
+	}
+	run()
 }
 
 func (c *Controller) RefreshLiveMenuBar() {
 	if c.menuBarPlugin == nil {
 		return
 	}
+	if !c.opts.SkipTray && c.opts.MenuBarBackend == nil {
+		go func() {
+			c.menuBarPlugin.RefreshLiveItems()
+			if c.closed.Load() {
+				return
+			}
+			c.scope.Post(func() {
+				if !c.closed.Load() {
+					c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+				}
+			})
+		}()
+		return
+	}
 	c.menuBarPlugin.RefreshLiveItems()
 	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 }
 
-func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
+func (c *Controller) ExecuteMenuBarMoveIntent(intent menubar.MoveIntent) {
 	if c.menuBarPlugin == nil {
 		return
 	}
-	// Run physical Cmd+Drag off the UI thread in desktop mode so the window stays responsive.
-	if !c.opts.SkipTray {
+	if !c.opts.SkipTray && c.opts.MenuBarBackend == nil {
 		go func() {
-			note, err := c.menuBarPlugin.MoveLiveItem(itemID, toHidden)
+			note, err := c.menuBarPlugin.ExecuteMoveIntent(intent)
 			if c.closed.Load() {
 				return
 			}
@@ -699,7 +1040,7 @@ func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
 		return
 	}
 
-	note, err := c.menuBarPlugin.MoveLiveItem(itemID, toHidden)
+	note, err := c.menuBarPlugin.ExecuteMoveIntent(intent)
 	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 	if err != nil {
 		c.BannerNotice.Set(err.Error())
@@ -711,20 +1052,31 @@ func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
 	}
 }
 
-func (c *Controller) MenuBarHiddenCount() int {
-	st := c.MenuBarStatus.Get()
-	if st.SeparatorFound || len(st.LiveItems) > 0 {
-		return len(st.HiddenLiveItems())
+func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
+	sec := menubar.SectionVisible
+	if toHidden {
+		sec = menubar.SectionHidden
 	}
-	return len(c.MenuBarConfig.Get().HiddenItems)
+	c.ExecuteMenuBarMoveIntent(menubar.MoveIntent{
+		ItemKey:       itemID,
+		TargetSection: sec,
+		Source:        "click",
+	})
 }
 
+// MenuBarHiddenCount strictly counts REAL discovered items (never fabricates fake sample counts).
+func (c *Controller) MenuBarHiddenCount() int {
+	return len(c.MenuBarStatus.Get().HiddenLiveItems())
+}
+
+// MenuBarVisibleCount strictly counts REAL discovered items (never fabricates fake sample counts).
 func (c *Controller) MenuBarVisibleCount() int {
-	st := c.MenuBarStatus.Get()
-	if st.SeparatorFound || len(st.LiveItems) > 0 {
-		return len(st.VisibleLiveItems())
-	}
-	return len(c.MenuBarConfig.Get().AlwaysVisible)
+	return len(c.MenuBarStatus.Get().VisibleLiveItems())
+}
+
+// MenuBarAlwaysHiddenCount strictly counts REAL discovered items in the 3rd zone.
+func (c *Controller) MenuBarAlwaysHiddenCount() int {
+	return len(c.MenuBarStatus.Get().AlwaysHiddenLiveItems())
 }
 
 func (c *Controller) MoveMenuBarItem(name string, toHidden bool) {
@@ -737,7 +1089,31 @@ func (c *Controller) MoveMenuBarItem(name string, toHidden bool) {
 	if toHidden {
 		zone = "隐藏区"
 	}
-	c.commitConfig(cfgCopy, fmt.Sprintf("已将「%s」移至%s", name, zone))
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, fmt.Sprintf("已将「%s」移至%s", name, zone))
+}
+
+func (c *Controller) SetMenuBarExpandMode(mode string) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.ExpandMode = mode
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	label := "独立悬浮栏 (Tuck Bar)"
+	if mode == "inline" {
+		label = "原栏展开"
+	}
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "顶栏展开形态已切换为"+label)
+}
+
+func (c *Controller) SetMenuBarAlwaysHiddenEnabled(enabled bool) {
+	c.mu.Lock()
+	mc := c.appCfg.MenuBar()
+	mc.AlwaysHiddenEnabled = enabled
+	c.appCfg.SetMenuBar(mc)
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "始终隐藏第三分区已"+boolText(enabled, "开启", "关闭"))
 }
 
 func (c *Controller) SetMenuBarExpandTrigger(trigger string) {
@@ -747,7 +1123,7 @@ func (c *Controller) SetMenuBarExpandTrigger(trigger string) {
 	c.appCfg.SetMenuBar(mc)
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
-	c.commitConfig(cfgCopy, "已更新顶栏展开触发方式")
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏展开触发方式")
 }
 
 func (c *Controller) SetMenuBarAutoCollapse(enabled bool, sec int) {
@@ -760,7 +1136,7 @@ func (c *Controller) SetMenuBarAutoCollapse(enabled bool, sec int) {
 	c.appCfg.SetMenuBar(mc)
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
-	c.commitConfig(cfgCopy, "已更新顶栏自动收起策略")
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏自动收起策略")
 }
 
 func (c *Controller) SetMenuBarSeparatorStyle(style string) {
@@ -770,7 +1146,66 @@ func (c *Controller) SetMenuBarSeparatorStyle(style string) {
 	c.appCfg.SetMenuBar(mc)
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
-	c.commitConfig(cfgCopy, "已更新顶栏分隔符样式")
+	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏分隔符样式")
+}
+
+// =========================================================================
+// P0 App-Level Preferences (LaunchHidden, ShowTrayTitle, RescueHotkey, SMAppService)
+// =========================================================================
+
+func (c *Controller) SetLaunchHidden(hidden bool) {
+	c.mu.Lock()
+	c.appCfg.LaunchHidden = hidden
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.LaunchHidden.Set(hidden)
+	c.scheduleSaveConfig(cfgCopy)
+	c.appendLog("启动时隐藏主窗口已" + boolText(hidden, "开启", "关闭"))
+}
+
+func (c *Controller) SetShowTrayTitle(show bool) {
+	c.mu.Lock()
+	c.appCfg.ShowTrayTitle = show
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.ShowTrayTitle.Set(show)
+	if c.tray != nil {
+		if show {
+			c.tray.SetTitle(brand.AppName)
+		} else {
+			c.tray.SetTitle("")
+		}
+	}
+	c.scheduleSaveConfig(cfgCopy)
+	c.appendLog("顶栏显示 Tuck 名称已" + boolText(show, "开启", "关闭"))
+}
+
+func (c *Controller) SetRescueHotkey(hotkey string) {
+	hk := strings.ToLower(strings.TrimSpace(hotkey))
+	if hk == "" {
+		hk = brand.DefaultRescueHotkey
+	}
+	c.mu.Lock()
+	c.appCfg.RescueHotkey = hk
+	cfgCopy := c.appCfg
+	c.mu.Unlock()
+	c.RescueHotkey.Set(hk)
+	c.scheduleSaveConfig(cfgCopy)
+	c.appendLog("主窗救援热键已更新为 " + formatHotkeyDisplay(hk))
+}
+
+func (c *Controller) SetLaunchAtLogin(on bool) {
+	if c.opts.SkipTray || c.scope == nil {
+		c.LaunchAtLogin.Set(on)
+		return
+	}
+	desktop.SetLaunchAtLogin(c.scope, on)
+	desktop.LaunchAtLogin(c.scope, func(actual bool) {
+		if !c.closed.Load() {
+			c.LaunchAtLogin.Set(actual)
+		}
+	})
+	c.appendLog("登录时自动启动（SMAppService）已请求" + boolText(on, "开启", "关闭"))
 }
 
 // =========================================================================
@@ -1666,6 +2101,9 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appCfg = cfg
 	c.mu.Unlock()
 
+	c.LaunchHidden.Set(cfg.LaunchHidden)
+	c.ShowTrayTitle.Set(cfg.ShowTrayTitle)
+	c.RescueHotkey.Set(cfg.RescueHotkey)
 	c.MenuBarConfig.Set(cfg.MenuBar())
 	c.CaptureConfig.Set(cfg.Capture())
 	c.KeepAwakeConfig.Set(cfg.KeepAwake())
@@ -1684,14 +2122,80 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appendLog("检测到配置文件变更，已自动热更新")
 }
 
-func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
-	if err := config.SaveAtomic(c.opts.ConfigPath, cfg); err != nil {
-		c.BannerNotice.Set("保存配置失败：" + err.Error())
+func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
+	if c.opts.SkipTray {
+		if err := config.SaveAtomic(c.opts.ConfigPath, cfg); err == nil && c.watcher != nil {
+			c.watcher.MarkSaved(cfg)
+		}
 		return
 	}
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfg)
+	c.mu.Lock()
+	cfgCopy := cfg
+	c.pendingSaveCfg = &cfgCopy
+	if c.saveTimer != nil {
+		c.saveTimer.Stop()
 	}
+	c.saveTimer = time.AfterFunc(220*time.Millisecond, func() {
+		c.mu.Lock()
+		toSave := c.pendingSaveCfg
+		c.pendingSaveCfg = nil
+		c.saveTimer = nil
+		c.mu.Unlock()
+		if toSave == nil {
+			return
+		}
+		if err := config.SaveAtomic(c.opts.ConfigPath, *toSave); err == nil && c.watcher != nil {
+			c.watcher.MarkSaved(*toSave)
+		}
+	})
+	c.mu.Unlock()
+}
+
+// commitPluginConfig dispatches strictly to ONE target plugin (zero cross-plugin ApplyConfig)
+// and persists preferences via coalesced async disk save.
+func (c *Controller) commitPluginConfig(pluginID string, cfg config.AppConfig, note string) {
+	switch pluginID {
+	case brand.MenuBarPluginID:
+		c.MenuBarConfig.Set(cfg.MenuBar())
+	case brand.CapturePluginID:
+		c.CaptureConfig.Set(cfg.Capture())
+	case brand.KeepAwakePluginID:
+		c.KeepAwakeConfig.Set(cfg.KeepAwake())
+	case brand.SideChordPluginID:
+		c.SideConfig.Set(cfg.SideChord())
+	case brand.MouseDPIPluginID:
+		c.DPIConfig.Set(cfg.MouseDPI())
+	}
+	if rec, ok := cfg.Plugins[pluginID]; ok {
+		if err := c.manager.ApplyPluginConfig(pluginID, rec); err != nil {
+			c.BannerNotice.Set("配置应用提示：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+		}
+	}
+	c.scheduleSaveConfig(cfg)
+	switch pluginID {
+	case brand.MenuBarPluginID:
+		if c.menuBarPlugin != nil {
+			c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+		}
+	case brand.CapturePluginID:
+		if c.capturePlugin != nil {
+			c.CaptureStatus.Set(c.capturePlugin.Status())
+		}
+	case brand.KeepAwakePluginID:
+		if c.keepAwakePlugin != nil {
+			c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
+		}
+	case brand.SideChordPluginID:
+		c.RefreshSideChordStatus()
+	}
+	c.ConfigReloadNote.Set(fmt.Sprintf("%s（%s）", note, time.Now().Format("15:04:05")))
+	c.appendLog(note)
+}
+
+func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
+	c.scheduleSaveConfig(cfg)
 	c.MenuBarConfig.Set(cfg.MenuBar())
 	c.CaptureConfig.Set(cfg.Capture())
 	c.KeepAwakeConfig.Set(cfg.KeepAwake())

@@ -3,6 +3,7 @@ package uiapp
 import (
 	"github.com/nsgo-dev/nsgo/core"
 
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/safety"
 	"github.com/pocketlake/tuck/internal/whale3d"
 )
@@ -46,8 +47,10 @@ func (p PageID) StageMode() whale3d.SceneMode {
 // LaunchOptions configures how Tuck v3 starts (used by main.go and tests).
 type LaunchOptions struct {
 	ConfigPath        string
+	LockPath          string
 	PluginDirs        []string
 	ShowWindow        bool
+	ShowWindowForced  bool // true when user explicitly passed --show-window or TUCK_SHOW_WINDOW=1
 	ShowTrayPanel     bool
 	EnableLiveHook    bool
 	SkipTray          bool
@@ -57,7 +60,10 @@ type LaunchOptions struct {
 	InitialTab        WorkspaceTab    // Optional initial mouse tab (default TabSideChord)
 	DemoCaptureHUD    bool            // Open Capture Selection & Annotation HUD in isolated preview mode
 	DemoPin           bool            // Open a floating desktop Pin window on launch
+	DemoTuckBar       bool            // Open a floating Tuck Bar showcase panel on launch
 	ConflictStatus    safety.ConflictDaemonStatus
+	MenuBarBackend    menubar.NativeBackend // Optional injectable backend for isolated tests
+	OnOpenMainReady   func(func())          // Registers the unified openMain callback with main.go IPC
 }
 
 // SideChordStatus mirrors the JSON returned by the side-chord .dylib plugin's get_status / apply_config.

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,9 +37,23 @@ func DefaultPluginSearchDirs() []string {
 }
 
 type managedEntry struct {
-	disc      DiscoveredPlugin
-	inst      PluginInstance
-	lastError string
+	disc           DiscoveredPlugin
+	inst           PluginInstance
+	lastError      string
+	hasApplied     bool
+	appliedEnabled bool
+	appliedConfig  []byte
+}
+
+func canonicalConfigBytes(raw json.RawMessage) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return slices.Clone(raw)
+	}
+	return buf.Bytes()
 }
 
 // Manager orchestrates discovery, lifecycle, hot-reloaded configuration, and
@@ -196,55 +211,105 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 			}
 		}
 	}
+	m.mu.Lock()
+	entry.hasApplied = true
+	entry.appliedEnabled = shouldEnable
+	entry.appliedConfig = canonicalConfigBytes(rec.Config)
+	m.mu.Unlock()
+}
+
+// SyncAppliedRecord updates the manager's recorded applied state for a plugin when the plugin
+// transitions its own runtime enablement autonomously (for example, KeepAwake countdown expiry),
+// preventing subsequent unrelated config saves from falsely re-activating it.
+func (m *Manager) SyncAppliedRecord(id string, rec config.PluginRecord) {
+	m.mu.Lock()
+	if entry := m.entries[id]; entry != nil {
+		entry.hasApplied = true
+		entry.appliedEnabled = rec.Enabled
+		entry.appliedConfig = canonicalConfigBytes(rec.Config)
+	}
+	m.mu.Unlock()
+}
+
+// ApplyPluginConfig applies a single plugin's configuration if its enablement or config payload
+// changed, leaving all other plugins completely untouched.
+func (m *Manager) ApplyPluginConfig(id string, rec config.PluginRecord) error {
+	changed, err := m.applySingleRecord(id, rec)
+	if changed {
+		m.notifyRefresh()
+	}
+	return err
+}
+
+func (m *Manager) applySingleRecord(id string, rec config.PluginRecord) (bool, error) {
+	m.mu.RLock()
+	entry := m.entries[id]
+	if entry == nil || entry.inst == nil {
+		m.mu.RUnlock()
+		return false, nil
+	}
+	nextCfg := canonicalConfigBytes(rec.Config)
+	unchanged := entry.hasApplied && entry.appliedEnabled == rec.Enabled && bytes.Equal(entry.appliedConfig, nextCfg)
+	m.mu.RUnlock()
+
+	if unchanged {
+		return false, nil
+	}
+
+	var err error
+	if rec.Enabled {
+		if entry.inst.State() != StateActive {
+			err = entry.inst.Activate()
+		}
+		if err == nil && len(rec.Config) > 0 {
+			err = entry.inst.ApplyConfig(rec.Config)
+		}
+	} else {
+		if len(rec.Config) > 0 {
+			_ = entry.inst.ApplyConfig(rec.Config)
+		}
+		if entry.inst.State() == StateActive {
+			err = entry.inst.Deactivate()
+		}
+	}
+	m.mu.Lock()
+	if err != nil {
+		entry.lastError = err.Error()
+	} else {
+		entry.lastError = ""
+		entry.hasApplied = true
+		entry.appliedEnabled = rec.Enabled
+		entry.appliedConfig = nextCfg
+	}
+	m.mu.Unlock()
+	return true, err
 }
 
 // ApplyAppConfig reconciles plugin enablement and pushes hot-reloaded JSON config
-// to every managed plugin.
+// strictly on a per-plugin diff basis: unchanged plugins receive zero ApplyConfig calls.
 func (m *Manager) ApplyAppConfig(cfg config.AppConfig) error {
 	m.mu.RLock()
 	ids := slices.Clone(m.order)
 	m.mu.RUnlock()
 
 	var firstErr error
+	anyChanged := false
 	for _, id := range ids {
-		m.mu.RLock()
-		entry := m.entries[id]
-		m.mu.RUnlock()
-		if entry == nil || entry.inst == nil {
-			continue
-		}
 		rec, ok := cfg.Plugins[id]
 		if !ok {
 			continue
 		}
-		var err error
-		if rec.Enabled {
-			if entry.inst.State() != StateActive {
-				err = entry.inst.Activate()
-			}
-			if err == nil && len(rec.Config) > 0 {
-				err = entry.inst.ApplyConfig(rec.Config)
-			}
-		} else {
-			if len(rec.Config) > 0 {
-				_ = entry.inst.ApplyConfig(rec.Config)
-			}
-			if entry.inst.State() == StateActive {
-				err = entry.inst.Deactivate()
-			}
+		changed, err := m.applySingleRecord(id, rec)
+		if changed {
+			anyChanged = true
 		}
-		m.mu.Lock()
-		if err != nil {
-			entry.lastError = err.Error()
-			if firstErr == nil {
-				firstErr = err
-			}
-		} else {
-			entry.lastError = ""
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
-		m.mu.Unlock()
 	}
-	m.notifyRefresh()
+	if anyChanged {
+		m.notifyRefresh()
+	}
 	return firstErr
 }
 
@@ -277,6 +342,11 @@ func (m *Manager) SetEnabled(id string, enabled bool, rawCfg json.RawMessage) er
 		entry.lastError = err.Error()
 	} else {
 		entry.lastError = ""
+		entry.hasApplied = true
+		entry.appliedEnabled = enabled
+		if len(rawCfg) > 0 {
+			entry.appliedConfig = canonicalConfigBytes(rawCfg)
+		}
 	}
 	m.mu.Unlock()
 	m.notifyRefresh()

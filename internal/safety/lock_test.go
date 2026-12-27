@@ -66,3 +66,40 @@ func TestDetectConflictDaemonReadOnly(t *testing.T) {
 		t.Fatalf("conflict lock file modified or unreadable: err=%v content=%q", err, string(after))
 	}
 }
+
+func TestInstanceIPCSameUserWakeAndCleanup(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "tuck-ipc-test.lock")
+	lock, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock: %v", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	woke := make(chan struct{}, 1)
+	ipc, err := StartInstanceIPC(lockPath, func() {
+		select {
+		case woke <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartInstanceIPC: %v", err)
+	}
+	sockPath := ipc.SocketPath()
+
+	if err := NotifyRunningInstance(lockPath, 0); err != nil {
+		t.Fatalf("NotifyRunningInstance: %v", err)
+	}
+	select {
+	case <-woke:
+	default:
+		t.Fatalf("expected running instance IPC callback to fire on OPEN_MAIN")
+	}
+
+	if err := ipc.Close(); err != nil {
+		t.Fatalf("ipc.Close: %v", err)
+	}
+	if _, err := os.Lstat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected IPC socket to be cleaned up on Close, stat err=%v", err)
+	}
+}

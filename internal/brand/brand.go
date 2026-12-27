@@ -19,6 +19,12 @@ const (
 	// LockFilePath is Tuck's isolated single-instance lock file.
 	LockFilePath = "/tmp/tuck.lock"
 
+	// DefaultApplicationsPath is the standard macOS installation path for SMAppService login registration.
+	DefaultApplicationsPath = "/Applications/Tuck.app"
+
+	// DefaultRescueHotkey is the global fallback hotkey to restore/focus Tuck's main window.
+	DefaultRescueHotkey = "cmd+opt+t"
+
 	// ConflictLocksEnv accepts a comma-separated list of external input daemon
 	// lock file paths for strictly READ-ONLY conflict detection & safe avoidance.
 	ConflictLocksEnv = "TUCK_CONFLICT_LOCKS"

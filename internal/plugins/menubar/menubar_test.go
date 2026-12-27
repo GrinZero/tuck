@@ -1,6 +1,7 @@
 package menubar_test
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -12,40 +13,56 @@ import (
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
 )
 
-type mockBackend struct {
-	mu          sync.Mutex
-	snap        menubar.LiveSnapshot
-	ctrlCalls   []ctrlCall
-	dragCalls   []dragCall
-	onDrag      func(attempt int, call dragCall, snap *menubar.LiveSnapshot) error
-	mouseInBar  bool
-	toggleCB    func()
-	dragAttempt int
-}
-
-type ctrlCall struct {
-	enabled   bool
-	collapsed bool
-	style     string
-	trigger   string
+type fakeBackend struct {
+	mu           sync.Mutex
+	snap         menubar.LiveSnapshot
+	probeErr     error
+	axIdentities map[uint32]menubar.AXIdentity
+	icons        map[uint32]menubar.CapturedIcon
+	ctrlCalls    []menubar.ControllerState
+	dragCalls    []dragCall
+	clickCalls   []clickCall
+	captureCalls [][]uint32
+	clearCacheN  int
+	onDrag       func(attempt int, call dragCall, snap *menubar.LiveSnapshot) error
+	mouseInBar   bool
+	dragAttempt  int
+	eventCh      chan menubar.NativeEvent
+	wakeCh       chan struct{}
 }
 
 type dragCall struct {
 	fromX, fromY, toX, toY, steps int
 }
 
-func (m *mockBackend) SetController(enabled, collapsed bool, style, trigger string) {
+type clickCall struct {
+	x, y int
+}
+
+func newFakeBackend(snap menubar.LiveSnapshot) *fakeBackend {
+	return &fakeBackend{
+		snap:         snap,
+		axIdentities: make(map[uint32]menubar.AXIdentity),
+		icons:        make(map[uint32]menubar.CapturedIcon),
+		eventCh:      make(chan menubar.NativeEvent, 32),
+		wakeCh:       make(chan struct{}, 8),
+	}
+}
+
+func (m *fakeBackend) SetController(state menubar.ControllerState) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.ctrlCalls = append(m.ctrlCalls, ctrlCall{enabled, collapsed, style, trigger})
-	if !enabled {
+	m.ctrlCalls = append(m.ctrlCalls, state)
+	if !state.Enabled {
 		m.snap.SeparatorFound = false
 		m.snap.SpacerFound = false
-		return
+		m.snap.AlwaysHiddenSepFound = false
+		m.snap.AlwaysHiddenSpacerFound = false
+		return nil
 	}
 	wasCollapsed := m.snap.SpacerWidth > 100
-	if collapsed {
-		if !wasCollapsed {
+	if state.HiddenCollapsed {
+		if !wasCollapsed && m.snap.SpacerFound {
 			prevSpacerX := m.snap.SpacerX
 			for i := range m.snap.Items {
 				if m.snap.Items[i].X+m.snap.Items[i].Width/2 < prevSpacerX {
@@ -59,7 +76,7 @@ func (m *mockBackend) SetController(enabled, collapsed bool, style, trigger stri
 			m.snap.SpacerX = m.snap.SeparatorX - 5000
 		}
 	} else {
-		if wasCollapsed {
+		if wasCollapsed && m.snap.SpacerFound {
 			prevSpacerX := m.snap.SpacerX
 			for i := range m.snap.Items {
 				if m.snap.Items[i].X+m.snap.Items[i].Width/2 < prevSpacerX {
@@ -73,18 +90,54 @@ func (m *mockBackend) SetController(enabled, collapsed bool, style, trigger stri
 			m.snap.SpacerX = m.snap.SeparatorX - 16
 		}
 	}
+	return nil
 }
 
-func (m *mockBackend) DiscoverSnapshot(includeIcons bool) menubar.LiveSnapshot {
-	_ = includeIcons
+func (m *fakeBackend) ProbeGeometry() (menubar.LiveSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.probeErr != nil {
+		return menubar.LiveSnapshot{}, m.probeErr
+	}
 	cp := m.snap
 	cp.Items = slices.Clone(m.snap.Items)
-	return cp
+	cp.ConflictManagers = slices.Clone(m.snap.ConflictManagers)
+	return cp, nil
 }
 
-func (m *mockBackend) CmdDrag(fromX, fromY, toX, toY, steps int) error {
+func (m *fakeBackend) ResolveAXIdentities(_ int) (map[uint32]menubar.AXIdentity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[uint32]menubar.AXIdentity, len(m.axIdentities))
+	for k, v := range m.axIdentities {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (m *fakeBackend) CaptureIcons(windowIDs []uint32) (menubar.IconCaptureResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.captureCalls = append(m.captureCalls, slices.Clone(windowIDs))
+	res := menubar.IconCaptureResult{
+		ScreenCaptureAccess: m.snap.ScreenCaptureAccess,
+		Icons:               make(map[uint32]menubar.CapturedIcon),
+	}
+	for _, wid := range windowIDs {
+		if ic, ok := m.icons[wid]; ok {
+			res.Icons[wid] = ic
+		}
+	}
+	return res, nil
+}
+
+func (m *fakeBackend) ClearIconCache() {
+	m.mu.Lock()
+	m.clearCacheN++
+	m.mu.Unlock()
+}
+
+func (m *fakeBackend) CmdDrag(fromX, fromY, toX, toY, steps int) error {
 	m.mu.Lock()
 	m.dragAttempt++
 	attempt := m.dragAttempt
@@ -99,175 +152,278 @@ func (m *mockBackend) CmdDrag(fromX, fromY, toX, toY, steps int) error {
 	return err
 }
 
-func (m *mockBackend) IsMouseInBar() bool {
+func (m *fakeBackend) ClickAt(x, y int) error {
+	m.mu.Lock()
+	m.clickCalls = append(m.clickCalls, clickCall{x, y})
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *fakeBackend) IsMouseInBar() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.mouseInBar
 }
 
-func (m *mockBackend) RegisterToggleCallback(fn func()) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.toggleCB = fn
+func (m *fakeBackend) WaitEvent(timeoutMs int) (menubar.NativeEvent, bool) {
+	select {
+	case ev := <-m.eventCh:
+		return ev, true
+	case <-m.wakeCh:
+		return menubar.NativeEvent{}, false
+	case <-time.After(time.Duration(max(5, timeoutMs)) * time.Millisecond):
+		return menubar.NativeEvent{}, false
+	}
 }
 
-func TestMenuBarClassifyZoneAndSeparatorTruth(t *testing.T) {
+func (m *fakeBackend) WakeEvents() {
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func TestThreeZoneClassifyAndMoveIntentPlans(t *testing.T) {
 	snap := menubar.LiveSnapshot{
-		SeparatorFound: true,
-		SeparatorX:     900,
-		SeparatorWidth: 26,
-	}
-	// Left of separator is ALWAYS hidden even when temporarily expanded on-screen.
-	if got := menubar.ClassifyZone(850, snap, true); got != "hidden" {
-		t.Fatalf("left of separator on-screen got %q, want hidden", got)
-	}
-	if got := menubar.ClassifyZone(-200, snap, false); got != "hidden" {
-		t.Fatalf("off-screen left of separator got %q, want hidden", got)
-	}
-	// Right of separator is ALWAYS visible even if crowded behind a notch (onScreen=false).
-	if got := menubar.ClassifyZone(950, snap, true); got != "visible" {
-		t.Fatalf("right of separator on-screen got %q, want visible", got)
-	}
-	if got := menubar.ClassifyZone(940, snap, false); got != "visible" {
-		t.Fatalf("right of separator notch-clipped got %q, want visible", got)
-	}
-	// When spacer is present and valid, ONLY items strictly left of SpacerX are truly hidden by spacer.
-	snapWithSpacer := menubar.LiveSnapshot{
-		SeparatorFound:   true,
-		SeparatorX:       900,
-		SeparatorWidth:   26,
-		SpacerFound:      true,
-		SpacerX:          884,
-		SpacerWidth:      16,
-		SpacerOrderValid: true,
-	}
-	if got := menubar.ClassifyZone(860, snapWithSpacer, true); got != "hidden" {
-		t.Fatalf("left of spacer got %q, want hidden", got)
-	}
-	if got := menubar.ClassifyZone(892, snapWithSpacer, true); got != "visible" {
-		t.Fatalf("wedged between spacer and separator got %q, want visible (truthful)", got)
+		DisplayID:               1,
+		SeparatorFound:          true,
+		SeparatorX:              1000,
+		SeparatorY:              0,
+		SeparatorWidth:          26,
+		SeparatorHeight:         33,
+		SeparatorOnScreen:       true,
+		SpacerFound:             true,
+		SpacerX:                 984,
+		SpacerWidth:             16,
+		SpacerOrderValid:        true,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        760,
+		AlwaysHiddenSepWidth:    16,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     744,
+		AlwaysHiddenSpacerWidth: 16,
+		ScreenWidth:             1512,
+		NotchLeftX:              650,
+		NotchRightX:             830,
+		Items: []menubar.LiveMenuItem{
+			{ID: "ah1", IdentityKey: "com.a.tool::Item-0::#0", WindowID: 10, Owner: "DeepTool", X: 600, Y: 0, Width: 30, Height: 33, OnScreen: true},
+			{ID: "h1", IdentityKey: "com.b.app::Item-0::#0", WindowID: 11, Owner: "Docker", X: 900, Y: 0, Width: 36, Height: 33, OnScreen: true},
+			{ID: "v1", IdentityKey: "com.c.app::Item-0::#0", WindowID: 12, Owner: "Raycast", X: 1060, Y: 0, Width: 30, Height: 33, OnScreen: true},
+			{ID: "v2", IdentityKey: "com.d.app::Item-0::#0", WindowID: 13, Owner: "Wi-Fi", X: 1120, Y: 0, Width: 30, Height: 33, OnScreen: true},
+		},
 	}
 
-	// Without separator, falls back to onScreen.
-	noSep := menubar.LiveSnapshot{SeparatorFound: false}
-	if got := menubar.ClassifyZone(100, noSep, true); got != "visible" {
-		t.Fatalf("no separator on-screen got %q, want visible", got)
+	if got := menubar.ClassifyZone(615, snap, true); got != string(menubar.SectionAlwaysHidden) {
+		t.Fatalf("left of always-hidden spacer got %q, want always_hidden", got)
 	}
-	if got := menubar.ClassifyZone(-100, noSep, false); got != "hidden" {
-		t.Fatalf("no separator off-screen got %q, want hidden", got)
+	if got := menubar.ClassifyZone(918, snap, true); got != string(menubar.SectionHidden) {
+		t.Fatalf("between always-hidden and hidden spacer got %q, want hidden", got)
+	}
+	if got := menubar.ClassifyZone(1075, snap, true); got != string(menubar.SectionVisible) {
+		t.Fatalf("right of separator got %q, want visible", got)
+	}
+
+	// Intra-section reorder: move Wi-Fi (v2) BEFORE Raycast (v1).
+	plan, err := menubar.ComputeMoveIntentPlan(snap.Items[3], menubar.MoveIntent{
+		ItemKey:       snap.Items[3].IdentityKey,
+		TargetSection: menubar.SectionVisible,
+		AnchorKey:     snap.Items[2].IdentityKey,
+		InsertBefore:  true,
+	}, snap, false)
+	if err != nil {
+		t.Fatalf("intra-section ComputeMoveIntentPlan: %v", err)
+	}
+	if plan.ToX >= snap.Items[2].X {
+		t.Fatalf("expected ToX (%d) strictly left of anchor X (%d)", plan.ToX, snap.Items[2].X)
+	}
+
+	// Notch exclusion: dropping into Hidden when NotchRightX=830 must NEVER land inside [650..830].
+	toHiddenPlan, err := menubar.ComputeMoveIntentPlan(snap.Items[2], menubar.MoveIntent{
+		ItemKey:       snap.Items[2].IdentityKey,
+		TargetSection: menubar.SectionHidden,
+	}, snap, false)
+	if err != nil {
+		t.Fatalf("toHidden ComputeMoveIntentPlan: %v", err)
+	}
+	if toHiddenPlan.ToX >= snap.NotchLeftX && toHiddenPlan.ToX <= snap.NotchRightX {
+		t.Fatalf("ToX %d fell inside notch exclusion zone [%d..%d]", toHiddenPlan.ToX, snap.NotchLeftX, snap.NotchRightX)
 	}
 }
 
-func TestMenuBarComputeDragPlanPrimaryNotchAndSecondary(t *testing.T) {
-	primarySnap := menubar.LiveSnapshot{
-		SeparatorFound:    true,
-		SeparatorX:        960,
-		SeparatorY:        0,
-		SeparatorWidth:    26,
-		SeparatorHeight:   33,
-		SeparatorOnScreen: true,
-		SpacerFound:       true,
-		SpacerX:           944,
-		SpacerWidth:       16,
-		SpacerOrderValid:  true,
-		ScreenWidth:       1470,
-		NotchLeftX:        646,
-		NotchRightX:       825,
-	}
-	docker := menubar.LiveMenuItem{
-		ID:       "docker",
-		Owner:    "Docker Desktop",
-		X:        1075,
-		Y:        0,
-		Width:    44,
-		Height:   33,
-		OnScreen: true,
-	}
-
-	plan, err := menubar.ComputeDragPlan(docker, primarySnap, true, false)
-	if err != nil {
-		t.Fatalf("ComputeDragPlan toHidden: %v", err)
-	}
-	if plan.FromX != 1097 || plan.FromY != 16 || plan.ToY != 16 {
-		t.Fatalf("unexpected drag start/y: %+v", plan)
-	}
-	if plan.ToX >= primarySnap.SpacerX || plan.ToX < primarySnap.NotchRightX {
-		t.Fatalf("expected ToX strictly left of spacer (%d) and right of notch (%d), got %d",
-			primarySnap.SpacerX, primarySnap.NotchRightX, plan.ToX)
-	}
-
-	// Negative-origin external monitor (placed to the left of primary display) must compute valid coordinates.
-	negSnap := menubar.LiveSnapshot{
-		SeparatorFound:    true,
-		SeparatorX:        -1922,
-		SeparatorY:        -1080,
-		SeparatorWidth:    26,
-		SeparatorHeight:   30,
-		SeparatorOnScreen: true,
-		SpacerFound:       true,
-		SpacerX:           -1938,
-		SpacerWidth:       16,
-		SpacerOrderValid:  true,
-		ScreenOriginX:     -3640,
-		ScreenWidth:       2560,
-	}
-	negItem := menubar.LiveMenuItem{
-		ID:       "wechat",
-		Owner:    "WeChat",
-		X:        -1759,
-		Y:        -1080,
-		Width:    38,
-		Height:   30,
-		OnScreen: true,
-	}
-	negPlan, err := menubar.ComputeDragPlan(negItem, negSnap, true, false)
-	if err != nil {
-		t.Fatalf("ComputeDragPlan negative-origin monitor: %v", err)
-	}
-	if negPlan.ToX >= negSnap.SpacerX || negPlan.ToX < negSnap.ScreenOriginX+8 {
-		t.Fatalf("unexpected negative-origin ToX: %+v", negPlan)
-	}
-
-	// Notch-blocked separator with secondary display fallback must choose secondary coordinates.
-	notchBlocked := menubar.LiveSnapshot{
-		SeparatorFound:    true,
-		SeparatorX:        564,
-		SeparatorWidth:    26,
-		SeparatorOnScreen: false,
-		ScreenWidth:       1470,
-		NotchLeftX:        646,
-		NotchRightX:       825,
-		AltDragAvailable:  true,
-		AltSepX:           3170,
-		AltSepY:           -1080,
-		AltSepWidth:       26,
-		AltSepHeight:      30,
-	}
-	dockerAlt := docker
-	dockerAlt.AltOnScreen = true
-	dockerAlt.AltX = 3655
-	dockerAlt.AltY = -1065
-
-	altPlan, err := menubar.ComputeDragPlan(dockerAlt, notchBlocked, true, false)
-	if err != nil {
-		t.Fatalf("ComputeDragPlan alt fallback: %v", err)
-	}
-	if !altPlan.UsingAlt || altPlan.FromX != 3655 || altPlan.FromY != -1065 || altPlan.ToY != -1065 || altPlan.ToX >= 3170 {
-		t.Fatalf("unexpected secondary display drag plan: %+v", altPlan)
-	}
-
-	// Notch-blocked separator WITHOUT secondary display must fail closed with clear message.
-	notchNoAlt := notchBlocked
-	notchNoAlt.AltDragAvailable = false
-	if _, err := menubar.ComputeDragPlan(docker, notchNoAlt, true, false); err == nil {
-		t.Fatalf("expected error when separator is hidden behind notch with no secondary display")
-	}
-}
-
-func TestMenuBarMoveLiveItemFailClosedNoFakeSuccess(t *testing.T) {
-	baseSnap := menubar.LiveSnapshot{
+func TestDualManagerConflictReadOnlyProtection(t *testing.T) {
+	// Simulate Ice running alongside Tuck with an external wide spacer.
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
 		ScreenCaptureAccess:  true,
-		AccessibilityTrusted: false,
+		AccessibilityTrusted: true,
+		ConflictLevel:        "confirmed",
+		ConflictDetected:     true,
+		ConflictManagers:     []string{"Ice"},
+		ExternalSpacerCount:  1,
+		SeparatorFound:       false,
+		SeparatorOnScreen:    false,
+		NotchRightX:          825,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker::Item-0::#0", WindowID: 101, Owner: "Docker", X: 1080, Y: 0, Width: 36, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	st := p.Status()
+	if !st.ReadOnlyConflict || st.Health != menubar.HealthManagerConflict {
+		t.Fatalf("expected ReadOnlyConflict + HealthManagerConflict, got readOnly=%v health=%q msg=%q", st.ReadOnlyConflict, st.Health, st.HealthMessage)
+	}
+	if strings.Contains(st.HealthMessage, "刘海") {
+		t.Fatalf("must NOT falsely blame notch when external manager conflict is confirmed: %q", st.HealthMessage)
+	}
+	// Tuck must NOT have mounted an active spacer when Ice conflict is confirmed!
+	for _, c := range fb.ctrlCalls {
+		if c.Enabled {
+			t.Fatalf("must NOT mount Tuck spacers during confirmed external manager conflict: %+v", c)
+		}
+	}
+	// Move intents must fail closed with 0 drags.
+	if _, err := p.ExecuteMoveIntent(menubar.MoveIntent{ItemKey: "com.docker::Item-0::#0", TargetSection: menubar.SectionHidden}); err == nil {
+		t.Fatalf("expected move to be rejected in conflict read-only mode")
+	}
+	if len(fb.dragCalls) != 0 {
+		t.Fatalf("expected 0 CmdDrag calls in read-only conflict mode, got %d", len(fb.dragCalls))
+	}
+}
+
+func TestHealthStatesBridgeErrorEntryOffScreenNoData(t *testing.T) {
+	// 1. Bridge load failure -> HealthBridgeError
+	fbErr := newFakeBackend(menubar.LiveSnapshot{})
+	fbErr.probeErr = errors.New("dlopen libtuck_sys.dylib failed")
+	pErr := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fbErr)
+	defer func() { _ = pErr.Close() }()
+	_ = pErr.Activate()
+	if st := pErr.Status(); st.Health != menubar.HealthBridgeError || st.BridgeError == "" {
+		t.Fatalf("expected HealthBridgeError, got %q err=%q", st.Health, st.BridgeError)
+	}
+
+	// 2. Entry off-screen (tray invisible, not fullscreen, not auto-hide) -> HealthEntryOffScreen
+	fbOff := newFakeBackend(menubar.LiveSnapshot{
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorOnScreen:    false,
+		NotchRightX:          820,
+		Items:                []menubar.LiveMenuItem{{ID: "a", WindowID: 1, Owner: "A", X: 1000, Width: 30, OnScreen: true}},
+	})
+	pOff := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fbOff)
+	defer func() { _ = pOff.Close() }()
+	_ = pOff.Activate()
+	pOff.SetTrayVisibility(false, false)
+	if st := pOff.Status(); st.Health != menubar.HealthEntryOffScreen {
+		t.Fatalf("expected HealthEntryOffScreen, got %q", st.Health)
+	}
+
+	// 3. No data -> HealthNoData (and 0 fabricated fake items!)
+	fbEmpty := newFakeBackend(menubar.LiveSnapshot{
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorOnScreen:    true,
+		Items:                nil,
+	})
+	pEmpty := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fbEmpty)
+	defer func() { _ = pEmpty.Close() }()
+	_ = pEmpty.Activate()
+	if st := pEmpty.Status(); st.Health != menubar.HealthNoData || len(st.LiveItems) != 0 {
+		t.Fatalf("expected HealthNoData with 0 real items, got health=%q items=%d", st.Health, len(st.LiveItems))
+	}
+}
+
+func TestControlCenterAXCacheStaleSnapshotAndZeroBackgroundPixels(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           950,
+		SeparatorWidth:       26,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              934,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		Items: []menubar.LiveMenuItem{
+			{ID: "cc::w201", IdentityKey: "Control Center::Item-0::#0", WindowID: 201, Owner: "Control Center", X: 1020, Width: 32, Height: 30, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	fb.axIdentities[201] = menubar.AXIdentity{PID: 555, AppName: "Raycast", BundleID: "com.raycast.macos", Title: "3"}
+	fb.icons[201] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47}, HasRealPixels: true, Source: "live"}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fb)
+	defer func() { _ = p.Close() }()
+
+	// Preview hidden by default -> Activate must perform ZERO pixel captures!
+	_ = p.Activate()
+	time.Sleep(40 * time.Millisecond)
+
+	fb.mu.Lock()
+	capCountWhileHidden := len(fb.captureCalls)
+	fb.mu.Unlock()
+	if capCountWhileHidden != 0 {
+		t.Fatalf("expected 0 background pixel captures while preview & Tuck Bar hidden, got %d", capCountWhileHidden)
+	}
+
+	// Async AX resolution should have resolved Control Center hosted item to Raycast + badge "3".
+	st := p.Status()
+	if len(st.LiveItems) != 1 || st.LiveItems[0].AppName != "Raycast" || st.LiveItems[0].BundleID != "com.raycast.macos" || st.LiveItems[0].Badge != "3" {
+		t.Fatalf("expected async AX to resolve Control Center hosted item, got %+v", st.LiveItems)
+	}
+
+	// Late-arriving stale snapshot (older generation) MUST be rejected and never overwrite current layout.
+	staleSnap := snap
+	staleSnap.Items = []menubar.LiveMenuItem{{ID: "stale", WindowID: 999, Owner: "StaleOld", X: 800, Width: 20}}
+	curGen := p.Status().Generation
+	if applied := p.ApplyExternalSnapshotForTest(staleSnap, curGen-1); applied {
+		t.Fatalf("expected stale snapshot (gen %d < cur %d) to be dropped", curGen-1, curGen)
+	}
+	if p.Status().LiveItems[0].WindowID != 201 || p.Status().Metrics.StaleSnapshotsDropped == 0 {
+		t.Fatalf("stale snapshot corrupted live items or dropped counter not incremented: %+v", p.Status())
+	}
+
+	// Opening preview triggers on-demand pixel capture!
+	p.SetPreviewVisible(true)
+	time.Sleep(40 * time.Millisecond)
+	fb.mu.Lock()
+	capCountWhenVisible := len(fb.captureCalls)
+	fb.mu.Unlock()
+	if capCountWhenVisible == 0 {
+		t.Fatalf("expected on-demand pixel capture once preview became visible")
+	}
+	if !p.Status().LiveItems[0].HasRealPixels || len(p.Status().LiveItems[0].PNGData) == 0 {
+		t.Fatalf("expected captured icon pixels on live item: %+v", p.Status().LiveItems[0])
+	}
+
+	// Screen Recording revocation clears pixel cache immediately.
+	fb.mu.Lock()
+	fb.snap.ScreenCaptureAccess = false
+	fb.mu.Unlock()
+	p.RefreshGeometry(0)
+	time.Sleep(25 * time.Millisecond)
+	fb.mu.Lock()
+	cleared := fb.clearCacheN
+	fb.mu.Unlock()
+	if cleared == 0 {
+		t.Fatalf("expected ClearIconCache to be invoked when Screen Recording is revoked")
+	}
+}
+
+func TestAmbiguousDuplicateRefusedAndStrictVerification(t *testing.T) {
+	// Two identical duplicate items without distinct WindowID/IdentityKey must NOT be guessed.
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
 		SeparatorFound:       true,
 		SeparatorX:           950,
 		SeparatorY:           0,
@@ -275,194 +431,193 @@ func TestMenuBarMoveLiveItemFailClosedNoFakeSuccess(t *testing.T) {
 		SeparatorHeight:      33,
 		SeparatorOnScreen:    true,
 		SpacerFound:          true,
-		SpacerX:              948,
-		SpacerWidth:          0,
+		SpacerX:              934,
+		SpacerWidth:          16,
 		SpacerOrderValid:     true,
 		ScreenWidth:          1470,
 		Items: []menubar.LiveMenuItem{
-			{ID: "docker", WindowID: 101, Owner: "Docker Desktop", X: 1050, Y: 0, Width: 44, Height: 33, OnScreen: true},
-			{ID: "clock", WindowID: 102, Owner: "时钟", Title: "Clock", X: 1320, Y: 0, Width: 150, Height: 33, OnScreen: true, Immovable: true},
+			{ID: "dup", IdentityKey: "com.dup::Item-0", WindowID: 301, BundleID: "com.dup", Owner: "DupApp", X: 1020, Width: 30, Height: 33, OnScreen: true},
+			{ID: "dup", IdentityKey: "com.dup::Item-0", WindowID: 302, BundleID: "com.dup", Owner: "DupApp", X: 1060, Width: 30, Height: 33, OnScreen: true},
 		},
 	}
-
-	// 1. Accessibility denied -> fail closed, 0 drags, zone unchanged.
-	mb := &mockBackend{snap: baseSnap}
-	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, mb)
+	fb := newFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
 	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
 	defer func() { _ = p.Close() }()
 	_ = p.Activate()
 
-	if _, err := p.MoveLiveItem("docker", true); err == nil {
-		t.Fatalf("expected MoveLiveItem to fail when Accessibility is not granted")
+	if _, err := p.ExecuteMoveIntent(menubar.MoveIntent{ItemKey: "com.dup::Item-0", TargetSection: menubar.SectionHidden}); err == nil {
+		t.Fatalf("expected ambiguous duplicate identity move to fail closed")
 	}
-	if len(mb.dragCalls) != 0 {
-		t.Fatalf("expected 0 CmdDrag calls without Accessibility, got %d", len(mb.dragCalls))
-	}
-	if got := p.Status().LiveItems[0].Zone; got != "visible" {
-		t.Fatalf("expected docker zone to remain visible on failure, got %q", got)
+	if len(fb.dragCalls) != 0 {
+		t.Fatalf("expected 0 drag calls on ambiguous duplicate")
 	}
 
-	// 2. Immovable system item -> fail closed.
-	mb.snap.AccessibilityTrusted = true
-	p.RefreshLiveItems()
-	if _, err := p.MoveLiveItem("clock", true); err == nil {
-		t.Fatalf("expected MoveLiveItem to refuse immovable Clock item")
+	// VerifyMoveResult must refuse onScreen fallback when afterSnap loses separator!
+	before := snap
+	afterNoSep := snap
+	afterNoSep.SeparatorFound = false
+	afterNoSep.Items = []menubar.LiveMenuItem{
+		{ID: "x", IdentityKey: "com.x::Item-0::#0", WindowID: 401, Owner: "X", X: -100, Width: 30, OnScreen: false},
 	}
-
-	// 3. CmdDrag returns nil but macOS bounces icon back (coordinate doesn't cross separator) -> retries once, then fails closed!
-	cfgSynced := false
-	p.SetConfigSyncListener(func(config.MenuBarConfig) { cfgSynced = true })
-	if _, err := p.MoveLiveItem("docker", true); err == nil {
-		t.Fatalf("expected MoveLiveItem to fail closed when post-drag coordinates did not cross separator")
-	}
-	if len(mb.dragCalls) != 2 {
-		t.Fatalf("expected 2 CmdDrag attempts (initial + 1 retry), got %d", len(mb.dragCalls))
-	}
-	if cfgSynced {
-		t.Fatalf("must not persist config when physical drag verification failed")
-	}
-	if got := p.Status().LiveItems[0].Zone; got != "visible" {
-		t.Fatalf("must not fake hidden zone after failed verification; got %q", got)
-	}
-	if p.Status().LastError == "" {
-		t.Fatalf("expected Status.LastError to describe failure")
+	if _, ok, _ := menubar.VerifyMoveResult(afterNoSep.Items[0], menubar.MoveIntent{
+		ItemKey:       "com.x::Item-0::#0",
+		TargetSection: menubar.SectionHidden,
+	}, before, afterNoSep); ok {
+		t.Fatalf("VerifyMoveResult must NEVER trust onScreen fallback when separator is missing")
 	}
 }
 
-func TestMenuBarMoveLiveItemExpandVerifyRetryAndPersist(t *testing.T) {
-	mb := &mockBackend{
-		snap: menubar.LiveSnapshot{
-			ScreenCaptureAccess:  true,
-			AccessibilityTrusted: true,
-			SeparatorFound:       true,
-			SeparatorX:           950,
-			SeparatorY:           0,
-			SeparatorWidth:       26,
-			SeparatorHeight:      33,
-			SeparatorOnScreen:    true,
-			SpacerFound:          true,
-			SpacerX:              -4050,
-			SpacerWidth:          5000,
-			SpacerOrderValid:     true,
-			ScreenWidth:          1470,
-			Items: []menubar.LiveMenuItem{
-				{ID: "docker", WindowID: 101, Owner: "Docker Desktop", X: 1050, Y: 0, Width: 44, Height: 33, OnScreen: true},
-			},
-		},
-		onDrag: func(attempt int, call dragCall, snap *menubar.LiveSnapshot) error {
-			// Simulate attempt 1 bouncing back, attempt 2 succeeding strictly left of spacer!
-			if attempt == 2 && call.toX < snap.SpacerX {
-				snap.Items[0].X = snap.SpacerX - 60
-			}
-			return nil
+func TestDeactivateMidMovePreventsSpacerResurrectionAndUserCancelAborts(t *testing.T) {
+	baseSnap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           950,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              934,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1470,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker::Item-0::#0", WindowID: 101, Owner: "Docker", X: 1050, Width: 40, Height: 33, OnScreen: true},
 		},
 	}
 
-	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, mb)
+	// 1. User intervenes during drag -> immediately aborts without retry!
+	fbUser := newFakeBackend(baseSnap)
+	fbUser.onDrag = func(_ int, _ dragCall, _ *menubar.LiveSnapshot) error {
+		return errors.New("user_intervened")
+	}
+	pUser := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fbUser)
+	pUser.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = pUser.Close() }()
+	_ = pUser.Activate()
+
+	if _, err := pUser.ExecuteMoveIntent(menubar.MoveIntent{ItemKey: "com.docker::Item-0::#0", TargetSection: menubar.SectionHidden}); err == nil {
+		t.Fatalf("expected error on user intervention")
+	}
+	if len(fbUser.dragCalls) != 1 || pUser.Status().Metrics.MoveUserCancelled != 1 {
+		t.Fatalf("expected exactly 1 drag attempt and MoveUserCancelled=1, calls=%d cancelled=%d",
+			len(fbUser.dragCalls), pUser.Status().Metrics.MoveUserCancelled)
+	}
+
+	// 2. Deactivate mid-move -> must NEVER re-enable spacer after Deactivate!
+	fbDeact := newFakeBackend(baseSnap)
+	pDeact := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fbDeact)
+	pDeact.SetTimingForTests(time.Millisecond, 5*time.Millisecond, 30*time.Millisecond, time.Millisecond)
+	defer func() { _ = pDeact.Close() }()
+	_ = pDeact.Activate()
+
+	fbDeact.onDrag = func(_ int, _ dragCall, _ *menubar.LiveSnapshot) error {
+		// Simulate user disabling MenuBar module while drag is in flight!
+		go func() { _ = pDeact.Deactivate() }()
+		time.Sleep(10 * time.Millisecond)
+		return nil
+	}
+	_, _ = pDeact.ExecuteMoveIntent(menubar.MoveIntent{ItemKey: "com.docker::Item-0::#0", TargetSection: menubar.SectionHidden})
+	time.Sleep(20 * time.Millisecond)
+
+	fbDeact.mu.Lock()
+	calls := slices.Clone(fbDeact.ctrlCalls)
+	fbDeact.mu.Unlock()
+	if len(calls) == 0 || calls[len(calls)-1].Enabled {
+		t.Fatalf("last SetController call after mid-move Deactivate MUST be Enabled=false, got calls=%+v", calls)
+	}
+}
+
+func TestTuckBarTemporaryRevealClickAndSystemDragMarkers(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  false, // Also verifies graceful operation without Screen Recording!
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           950,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              -4050,
+		SpacerWidth:          5000,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1470,
+		Items: []menubar.LiveMenuItem{
+			{ID: "wechat", IdentityKey: "com.tencent.xinWeChat::Item-0::#0", WindowID: 501, Owner: "微信", X: -4120, Y: 0, Width: 32, Height: 33, OnScreen: false},
+			{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 502, Owner: "Wi-Fi", X: 1120, Y: 0, Width: 30, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
 	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
 	defer func() { _ = p.Close() }()
+	_ = p.Activate()
 
-	var syncedCfg config.MenuBarConfig
-	synced := false
-	p.SetConfigSyncListener(func(c config.MenuBarConfig) {
-		syncedCfg = c
-		synced = true
-	})
-
-	if err := p.Activate(); err != nil {
-		t.Fatalf("Activate: %v", err)
-	}
-	if !p.Status().Collapsed {
-		t.Fatalf("expected initial collapsed=true")
+	// Toggle event in default tuck_bar mode opens Tuck Bar while keeping original bar collapsed!
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", AnchorX: 963, AnchorY: 33, DisplayID: 1})
+	st := p.Status()
+	if !st.TuckBar.Open || len(st.TuckBar.Items) != 1 || st.TuckBar.Items[0].Owner != "微信" {
+		t.Fatalf("expected Tuck Bar open with hidden WeChat item, got %+v", st.TuckBar)
 	}
 
-	note, err := p.MoveLiveItem("docker", true)
-	if err != nil {
-		t.Fatalf("MoveLiveItem expected success on retry, got error: %v", err)
+	// Clicking item in Tuck Bar temporarily expands, clicks real coordinates, and closes Tuck Bar!
+	if err := p.TriggerTuckBarItem("com.tencent.xinWeChat::Item-0::#0"); err != nil {
+		t.Fatalf("TriggerTuckBarItem failed: %v", err)
 	}
-	if !strings.Contains(note, "隐藏区") {
-		t.Fatalf("unexpected success note: %q", note)
+	fb.mu.Lock()
+	clicks := slices.Clone(fb.clickCalls)
+	fb.mu.Unlock()
+	if len(clicks) != 1 || clicks[0].x <= 0 {
+		t.Fatalf("expected 1 ClickAt on temporarily revealed on-screen item, got %+v", clicks)
 	}
-	if len(mb.dragCalls) != 2 {
-		t.Fatalf("expected 2 drag attempts, got %d", len(mb.dragCalls))
+	if p.Status().TuckBar.Open {
+		t.Fatalf("expected Tuck Bar closed after triggering item")
 	}
-	// Verify temporary expand happened before drag, and re-collapse happened after drag!
-	var sawExpand, sawReCollapse bool
-	for _, c := range mb.ctrlCalls[1:] { // skip initial Activate call
-		if !c.collapsed {
-			sawExpand = true
-		} else if sawExpand && c.collapsed {
-			sawReCollapse = true
-		}
+
+	// System Cmd+Drag start expands with drag markers, end clears markers.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start"})
+	if !p.Status().SystemDragActive {
+		t.Fatalf("expected SystemDragActive=true on sys_drag_start")
 	}
-	if !sawExpand || !sawReCollapse {
-		t.Fatalf("expected temporary expand before drag and re-collapse after, calls=%+v", mb.ctrlCalls)
+	fb.mu.Lock()
+	lastStart := fb.ctrlCalls[len(fb.ctrlCalls)-1]
+	fb.mu.Unlock()
+	if !lastStart.ShowDragMarkers || lastStart.HiddenCollapsed {
+		t.Fatalf("expected ShowDragMarkers=true and HiddenCollapsed=false on sys_drag_start, got %+v", lastStart)
 	}
-	if !synced || !slices.Contains(syncedCfg.HiddenItems, "Docker Desktop") {
-		t.Fatalf("expected Docker Desktop persisted to HiddenItems, synced=%v hidden=%v", synced, syncedCfg.HiddenItems)
-	}
-	if got := p.Status().LiveItems[0].Zone; got != "hidden" {
-		t.Fatalf("expected verified hidden zone, got %q", got)
+
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end"})
+	if p.Status().SystemDragActive {
+		t.Fatalf("expected SystemDragActive=false after sys_drag_end")
 	}
 }
 
-func TestMenuBarZoneMovesToggleAndLiveExclusion(t *testing.T) {
+func TestThreeZoneConfigMoveAndMigration(t *testing.T) {
 	cfg := config.DefaultMenuBarConfig()
-	if !cfg.Enabled || !cfg.Collapsed || len(cfg.AlwaysVisible) == 0 || len(cfg.HiddenItems) == 0 {
-		t.Fatalf("unexpected default MenuBarConfig: %+v", cfg)
+	if cfg.ExpandMode != "tuck_bar" || !cfg.AlwaysHiddenEnabled {
+		t.Fatalf("unexpected defaults: expandMode=%q alwaysHidden=%v", cfg.ExpandMode, cfg.AlwaysHiddenEnabled)
+	}
+	if len(cfg.AlwaysVisible) != 0 || len(cfg.HiddenItems) != 0 || len(cfg.AlwaysHiddenItems) != 0 {
+		t.Fatalf("default config must not contain fabricated fake sample items: %+v", cfg)
 	}
 
-	moved := menubar.MoveItemBetweenZones(cfg, "Docker", false)
-	if !slices.Contains(moved.AlwaysVisible, "Docker") || slices.Contains(moved.HiddenItems, "Docker") {
-		t.Fatalf("expected Docker in AlwaysVisible only: vis=%v hid=%v", moved.AlwaysVisible, moved.HiddenItems)
+	cfg = menubar.MoveItemToSection(cfg, "Raycast", menubar.SectionVisible, "", false)
+	cfg = menubar.MoveItemToSection(cfg, "Docker", menubar.SectionHidden, "", false)
+	cfg = menubar.MoveItemToSection(cfg, "LegacyAgent", menubar.SectionAlwaysHidden, "", false)
+	if !slices.Contains(cfg.AlwaysVisible, "Raycast") ||
+		!slices.Contains(cfg.HiddenItems, "Docker") ||
+		!slices.Contains(cfg.AlwaysHiddenItems, "LegacyAgent") {
+		t.Fatalf("three-zone MoveItemToSection mismatch: %+v", cfg)
 	}
 
-	moved = menubar.MoveItemBetweenZones(moved, "Wi-Fi", true)
-	if slices.Contains(moved.AlwaysVisible, "Wi-Fi") || !slices.Contains(moved.HiddenItems, "Wi-Fi") {
-		t.Fatalf("expected Wi-Fi in HiddenItems only: vis=%v hid=%v", moved.AlwaysVisible, moved.HiddenItems)
-	}
-
-	// Live read-only discovery check: verify Tuck's own separator/spacer/tray items are strictly excluded.
-	p := menubar.New(plugin.HostCallbacks{}, false)
-	defer func() { _ = p.Close() }()
-	if err := p.Activate(); err != nil {
-		t.Fatalf("Activate: %v", err)
-	}
-	st := p.Status()
-	vis := st.VisibleLiveItems()
-	hid := st.HiddenLiveItems()
-	t.Logf("live macOS menu bar items: total=%d visible=%d hidden=%d sepFound=%v sepX=%d sepOnScreen=%v screenCap=%v ax=%v",
-		len(st.LiveItems), len(vis), len(hid), st.SeparatorFound, st.SeparatorX, st.SeparatorOnScreen, st.ScreenCaptureAccess, st.AccessibilityTrusted)
-	for _, it := range st.LiveItems {
-		if it.BundleID == "dev.pocketlake.tuck" || it.AppName == "Tuck" ||
-			strings.Contains(it.Title, ".tuck.menubar.") {
-			t.Fatalf("Tuck own status item leaked into managed LiveItems: %+v", it)
-		}
-	}
-
-	// Headless enableNativeItems=false MUST fail closed on MoveLiveItem (no fake zone mutation).
-	for _, it := range st.LiveItems {
-		if !it.Immovable {
-			beforeZone := it.Zone
-			if _, err := p.MoveLiveItem(it.ID, beforeZone != "hidden"); err == nil {
-				t.Fatalf("expected MoveLiveItem to fail closed when enableNativeItems=false")
-			}
-			for _, after := range p.Status().LiveItems {
-				if after.ID == it.ID && after.Zone != beforeZone {
-					t.Fatalf("zone mutated despite failure: before=%s after=%s", beforeZone, after.Zone)
-				}
-			}
-			break
-		}
-	}
-
-	if !p.Status().Collapsed {
-		t.Fatalf("expected initial collapsed=true")
-	}
-	if collapsed := p.ToggleCollapsed(); collapsed {
-		t.Fatalf("expected collapsed=false after toggle")
-	}
-	if collapsed := p.ToggleCollapsed(); !collapsed {
-		t.Fatalf("expected collapsed=true after second toggle")
+	// Moving LegacyAgent to Hidden before Docker preserves exact order.
+	cfg = menubar.MoveItemToSection(cfg, "LegacyAgent", menubar.SectionHidden, "Docker", true)
+	if len(cfg.AlwaysHiddenItems) != 0 || len(cfg.HiddenItems) != 2 || cfg.HiddenItems[0] != "LegacyAgent" || cfg.HiddenItems[1] != "Docker" {
+		t.Fatalf("expected [LegacyAgent, Docker] in HiddenItems, got hid=%v ah=%v", cfg.HiddenItems, cfg.AlwaysHiddenItems)
 	}
 }

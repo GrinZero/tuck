@@ -13,6 +13,7 @@ import (
 	"github.com/pocketlake/tuck/internal/brand"
 	"github.com/pocketlake/tuck/internal/config"
 	"github.com/pocketlake/tuck/internal/plugins/keepawake"
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/whale3d"
 )
 
@@ -407,9 +408,21 @@ func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
 		p := paletteFor(ctrl.IsDark.Get())
 		switch ctrl.ActivePage.Get() {
 		case PageMenuBar:
-			mc := ctrl.MenuBarConfig.Get()
-			if mc.Enabled && mc.Collapsed {
-				return fmt.Sprintf("顶栏已收纳 %d 项", ctrl.MenuBarHiddenCount()), p.AccentMint
+			st := ctrl.MenuBarStatus.Get()
+			if st.ReadOnlyConflict {
+				return "外部管理器冲突 · 只读保护", p.AccentCoral
+			}
+			if st.Health == menubar.HealthBridgeError {
+				return "原生桥加载失败", p.AccentCoral
+			}
+			if st.Health == menubar.HealthNoPermission {
+				return "等待辅助功能授权", p.AccentAmber
+			}
+			if st.Health == menubar.HealthEntryOffScreen {
+				return "顶栏入口离屏", p.AccentAmber
+			}
+			if st.Enabled && (st.Collapsed || st.ExpandMode == "tuck_bar") {
+				return fmt.Sprintf("顶栏已收纳 %d 项", ctrl.MenuBarHiddenCount()+ctrl.MenuBarAlwaysHiddenCount()), p.AccentMint
 			}
 			return fmt.Sprintf("顶栏全部展开 · %d 项", ctrl.MenuBarVisibleCount()+ctrl.MenuBarHiddenCount()), p.AccentMint
 		case PageCapture:
@@ -868,8 +881,15 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 		p := paletteFor(ctrl.IsDark.Get())
 		switch ctrl.ActivePage.Get() {
 		case PageMenuBar:
-			mc := ctrl.MenuBarConfig.Get()
-			if mc.Enabled && mc.Collapsed {
+			st := ctrl.MenuBarStatus.Get()
+			if st.ReadOnlyConflict {
+				return "顶栏收纳", "外部管理器冲突 · 只读保护中", p.AccentCoral
+			}
+			if st.Enabled && (st.Collapsed || st.ExpandMode == "tuck_bar") {
+				ah := ctrl.MenuBarAlwaysHiddenCount()
+				if ah > 0 {
+					return "顶栏收纳", fmt.Sprintf("已隐藏 %d 项 · 深藏 %d 项", ctrl.MenuBarHiddenCount(), ah), p.AccentMint
+				}
 				return "顶栏收纳", fmt.Sprintf("已隐藏 %d 个顶栏图标", ctrl.MenuBarHiddenCount()), p.AccentMint
 			}
 			return "顶栏收纳", "全部顶栏图标已展开", p.AccentMint
@@ -909,7 +929,10 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 	stageFooterText := func() string {
 		switch ctrl.ActivePage.Get() {
 		case PageMenuBar:
-			return "点击右侧真实顶栏图标即可跨区移动"
+			if ctrl.MenuBarStatus.Get().ReadOnlyConflict {
+				return "已撤回 Tuck 占位条，保护顶栏入口不被挤出"
+			}
+			return "拖动右侧真实图标即可排序或跨三分区迁移"
 		case PageCapture:
 			cc := ctrl.CaptureConfig.Get()
 			return fmt.Sprintf("%s 框选标注 · %s 截屏直贴", formatHotkeyDisplay(cc.RegionHotkey), formatHotkeyDisplay(cc.PinHotkey))

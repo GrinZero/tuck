@@ -2,7 +2,9 @@ package uiapp_test
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 
 	"github.com/pocketlake/tuck/internal/brand"
 	"github.com/pocketlake/tuck/internal/config"
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/safety"
 	"github.com/pocketlake/tuck/internal/uiapp"
 )
@@ -29,6 +32,33 @@ func TestTuckV3MultiPluginUIConsistencyAndAllFourTools(t *testing.T) {
 	}
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 
+	fbMain := &uiFakeMenuBarBackend{
+		snap: menubar.LiveSnapshot{
+			DisplayID:               1,
+			ScreenCaptureAccess:     true,
+			AccessibilityTrusted:    true,
+			SeparatorFound:          true,
+			SeparatorX:              1020,
+			SeparatorWidth:          26,
+			SeparatorOnScreen:       true,
+			SpacerFound:             true,
+			SpacerX:                 1004,
+			SpacerWidth:             16,
+			SpacerOrderValid:        true,
+			AlwaysHiddenSepFound:    true,
+			AlwaysHiddenSepX:        760,
+			AlwaysHiddenSepWidth:    16,
+			AlwaysHiddenSpacerFound: true,
+			AlwaysHiddenSpacerX:     744,
+			AlwaysHiddenSpacerWidth: 16,
+			Items: []menubar.LiveMenuItem{
+				{ID: "ah1", IdentityKey: "com.bg.agent::Item-0::#0", WindowID: 10, Owner: "SyncAgent", X: 620, Width: 30, Height: 30, OnScreen: false},
+				{ID: "h1", IdentityKey: "com.docker::Item-0::#0", WindowID: 11, Owner: "Docker", X: 860, Width: 34, Height: 30, OnScreen: false},
+				{ID: "v1", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 12, Owner: "Wi-Fi", X: 1120, Width: 30, Height: 30, OnScreen: true},
+			},
+		},
+	}
+
 	var ctrl *uiapp.Controller
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
@@ -37,6 +67,7 @@ func TestTuckV3MultiPluginUIConsistencyAndAllFourTools(t *testing.T) {
 			SkipTray:          true,
 			InitialAppearance: core.AppearanceDark,
 			InitialPage:       uiapp.PageOverview,
+			MenuBarBackend:    fbMain,
 			ConflictStatus: safety.ConflictDaemonStatus{
 				Detected: true,
 			},
@@ -69,18 +100,26 @@ func TestTuckV3MultiPluginUIConsistencyAndAllFourTools(t *testing.T) {
 		t.Fatal("expected dark mode after second toggle")
 	}
 
-	// 2. MenuBar page: Ice-style real horizontal capsules + toggle expanded + refresh + live item move
+	// 2. MenuBar page: Three-Zone horizontal capsules + Tuck Bar toggle + refresh + live item move
 	app.Press("id:rail-menubar")
 	if got := app.Find("id:workspace-title").Text; got != "顶栏收纳" {
 		t.Fatalf("menubar title = %q", got)
 	}
-	if app.Find("id:menubar-capsule-visible") == nil || app.Find("id:menubar-capsule-hidden") == nil {
-		t.Fatalf("expected Ice-style visible and hidden horizontal capsules")
+	if app.Find("id:menubar-capsule-visible") == nil ||
+		app.Find("id:menubar-capsule-hidden") == nil ||
+		app.Find("id:menubar-capsule-always-hidden") == nil {
+		t.Fatalf("expected three-zone visible, hidden, and always-hidden capsules")
 	}
 	app.Press("id:btn-menubar-refresh")
 	app.Press("id:menubar-mode-expanded")
+	// Default expand mode is tuck_bar, so pressing quick action opens Tuck Bar!
+	if !ctrl.MenuBarStatus.Get().TuckBar.Open {
+		t.Fatalf("expected Tuck Bar to open in default tuck_bar mode")
+	}
+	app.Press("id:menubar-expandmode-inline")
+	app.Press("id:menubar-mode-expanded")
 	if ctrl.MenuBarConfig.Get().Collapsed {
-		t.Fatalf("expected menubar collapsed=false after clicking 全部展开")
+		t.Fatalf("expected menubar collapsed=false after toggling in inline mode")
 	}
 	// Move a movable live item between zones if any were discovered
 	if items := ctrl.MenuBarStatus.Get().LiveItems; len(items) > 0 {
@@ -369,4 +408,198 @@ func TestMouseDPIWorkspaceUIAndPresets(t *testing.T) {
 	if ctrl.ActiveTab.Get() != uiapp.TabSideChord || ctrl.ActivePage.Get() != uiapp.PageSideChord {
 		t.Fatalf("expected ActiveTab=TabSideChord, got tab=%q page=%q", ctrl.ActiveTab.Get(), ctrl.ActivePage.Get())
 	}
+}
+
+type uiFakeMenuBarBackend struct {
+	mu   sync.Mutex
+	snap menubar.LiveSnapshot
+}
+
+func (f *uiFakeMenuBarBackend) SetController(menubar.ControllerState) error { return nil }
+func (f *uiFakeMenuBarBackend) ProbeGeometry() (menubar.LiveSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := f.snap
+	cp.Items = slices.Clone(f.snap.Items)
+	cp.ConflictManagers = slices.Clone(f.snap.ConflictManagers)
+	return cp, nil
+}
+func (f *uiFakeMenuBarBackend) ResolveAXIdentities(int) (map[uint32]menubar.AXIdentity, error) {
+	return nil, nil
+}
+func (f *uiFakeMenuBarBackend) CaptureIcons([]uint32) (menubar.IconCaptureResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return menubar.IconCaptureResult{ScreenCaptureAccess: f.snap.ScreenCaptureAccess, Icons: map[uint32]menubar.CapturedIcon{}}, nil
+}
+func (f *uiFakeMenuBarBackend) ClearIconCache()                    {}
+func (f *uiFakeMenuBarBackend) CmdDrag(int, int, int, int, int) error { return nil }
+func (f *uiFakeMenuBarBackend) ClickAt(int, int) error             { return nil }
+func (f *uiFakeMenuBarBackend) IsMouseInBar() bool                 { return false }
+func (f *uiFakeMenuBarBackend) WaitEvent(int) (menubar.NativeEvent, bool) {
+	time.Sleep(15 * time.Millisecond)
+	return menubar.NativeEvent{}, false
+}
+func (f *uiFakeMenuBarBackend) WakeEvents() {}
+
+func TestThreeZoneConflictReadOnlyTuckBarAndSettingsUI(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	// 1. Confirmed Ice conflict -> read-only banner shown, NOT notch warning, overview shows not running.
+	t.Run("ConflictReadOnlyBannerAndLoginSetting", func(t *testing.T) {
+		fb := &uiFakeMenuBarBackend{
+			snap: menubar.LiveSnapshot{
+				DisplayID:            1,
+				ScreenCaptureAccess:  true,
+				AccessibilityTrusted: true,
+				ConflictLevel:        "confirmed",
+				ConflictDetected:     true,
+				ConflictManagers:     []string{"Ice"},
+				ExternalSpacerCount:  1,
+				NotchRightX:          825,
+				Items: []menubar.LiveMenuItem{
+					{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 10, Owner: "Wi-Fi", X: 1120, Width: 30, Height: 30, OnScreen: true},
+				},
+			},
+		}
+		var ctrl *uiapp.Controller
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+				ConfigPath:        cfgPath,
+				PluginDirs:        []string{pluginsDir},
+				SkipTray:          true,
+				InitialAppearance: core.AppearanceDark,
+				InitialPage:       uiapp.PageMenuBar,
+				MenuBarBackend:    fb,
+			})
+			return uiapp.SettingsRootView(cx, ctrl)
+		}, nsgotest.Size(1040, 660))
+
+		banner := app.Find("id:menubar-health-banner")
+		if banner == nil || !strings.Contains(banner.Text, "外部菜单栏管理器冲突") || !strings.Contains(banner.Text, "Ice") {
+			t.Fatalf("expected honest Ice conflict read-only banner, got %v", banner)
+		}
+		if strings.Contains(banner.Text, "刘海") {
+			t.Fatalf("must not misdiagnose Ice conflict as notch crowding: %q", banner.Text)
+		}
+
+		// Open Global Settings sheet -> verify Launch at Login (SMAppService), LaunchHidden, ShowTrayTitle, RescueHotkey.
+		app.Press("id:btn-open-advanced-settings")
+		if app.Find("id:settings-launch-at-login") == nil ||
+			app.Find("id:settings-launch-hidden") == nil ||
+			app.Find("id:settings-show-tray-title") == nil ||
+			app.Find("id:settings-rescue-hotkey") == nil {
+			t.Fatalf("expected P0 global settings controls in advanced-settings-sheet")
+		}
+		if st := app.Find("id:settings-login-status"); st == nil || !strings.Contains(st.Text, "/Applications/Tuck.app") {
+			t.Fatalf("expected honest Applications install status in login readback, got %v", st)
+		}
+	})
+
+	// 2. Tuck Bar View (Dark & Light + No Screen Recording graceful fallback + 3rd zone toggle)
+	t.Run("TuckBarGracefulFallbackAndThirdZone", func(t *testing.T) {
+		fb := &uiFakeMenuBarBackend{
+			snap: menubar.LiveSnapshot{
+				DisplayID:               1,
+				ScreenCaptureAccess:     false,
+				AccessibilityTrusted:    true,
+				SeparatorFound:          true,
+				SeparatorX:              1020,
+				SeparatorWidth:          26,
+				SeparatorOnScreen:       true,
+				SpacerFound:             true,
+				SpacerX:                 1004,
+				SpacerWidth:             16,
+				SpacerOrderValid:        true,
+				AlwaysHiddenSepFound:    true,
+				AlwaysHiddenSepX:        760,
+				AlwaysHiddenSepWidth:    16,
+				AlwaysHiddenSpacerFound: true,
+				AlwaysHiddenSpacerX:     744,
+				AlwaysHiddenSpacerWidth: 16,
+				Items: []menubar.LiveMenuItem{
+					{ID: "ah1", IdentityKey: "com.bg.agent::Item-0::#0", WindowID: 20, Owner: "SyncAgent", X: 620, Width: 30, Height: 30, OnScreen: false},
+					{ID: "h1", IdentityKey: "com.docker::Item-0::#0", WindowID: 21, Owner: "Docker", X: 860, Width: 34, Height: 30, OnScreen: false},
+					{ID: "h2", IdentityKey: "com.raycast::Item-0::#0", WindowID: 22, Owner: "Raycast", X: 910, Width: 30, Height: 30, OnScreen: false},
+					{ID: "v1", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 23, Owner: "Wi-Fi", X: 1120, Width: 30, Height: 30, OnScreen: true},
+				},
+			},
+		}
+		var ctrl *uiapp.Controller
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+				ConfigPath:        filepath.Join(t.TempDir(), "tuckbar-cfg.json"),
+				PluginDirs:        []string{pluginsDir},
+				SkipTray:          true,
+				InitialAppearance: core.AppearanceDark,
+				InitialPage:       uiapp.PageMenuBar,
+				MenuBarBackend:    fb,
+			})
+			ctrl.OpenTuckBar()
+			return uiapp.TuckBarView(cx, ctrl)
+		}, nsgotest.Size(520, 64))
+
+		if app.Find("id:tuck-bar-root") == nil {
+			t.Fatalf("expected tuck-bar-root")
+		}
+		if app.Find("id:tuckbar-fallback-badge") == nil {
+			t.Fatalf("expected graceful fallback badge when ScreenCaptureAccess=false")
+		}
+		if app.Find("id:tuckbar-item-com.docker::Item-0::#0") == nil {
+			t.Fatalf("expected hidden Docker item rendered in Tuck Bar")
+		}
+		// Switch Tuck Bar tab to Always-Hidden 3rd section!
+		app.Press("id:tuckbar-tab-always-hidden")
+		if app.Find("id:tuckbar-item-com.bg.agent::Item-0::#0") == nil {
+			t.Fatalf("expected SyncAgent item rendered when switching Tuck Bar to Always-Hidden tab")
+		}
+	})
+
+	// 3. KeepAwake countdown expiry MUST NOT be restarted when MenuBar settings are saved!
+	t.Run("KeepAwakeExpiryNotRestartedByMenuBarSave", func(t *testing.T) {
+		var ctrl *uiapp.Controller
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+				ConfigPath:        filepath.Join(t.TempDir(), "ka-expire.json"),
+				PluginDirs:        []string{pluginsDir},
+				SkipTray:          true,
+				InitialAppearance: core.AppearanceDark,
+			})
+			return uiapp.SettingsRootView(cx, ctrl)
+		}, nsgotest.Size(1040, 660))
+
+		app.PostTest(func() {
+			ctrl.StartKeepAwakeDuration(15)
+		})
+		app.Settle()
+		if !ctrl.KeepAwakeStatus.Get().Active {
+			t.Fatalf("expected KeepAwake active after StartKeepAwakeDuration")
+		}
+
+		// Simulate KeepAwake stopping autonomously on expiry (not via StopKeepAwake UI button).
+		app.PostTest(func() {
+			_ = ctrl.Manager().SetEnabled(brand.KeepAwakePluginID, false, nil)
+		})
+		app.Settle()
+		if ctrl.KeepAwakeStatus.Get().Active {
+			t.Fatalf("expected KeepAwake inactive after expiry")
+		}
+
+		// Now mutate MenuBar settings (persisting config) -> KeepAwake MUST remain inactive!
+		app.PostTest(func() {
+			ctrl.SetMenuBarSeparatorStyle("dots")
+			ctrl.SetMenuBarExpandTrigger("hover")
+		})
+		app.Settle()
+		if ctrl.KeepAwakeStatus.Get().Active {
+			t.Fatalf("BUG REGRESSION: KeepAwake was falsely restarted after saving MenuBar settings!")
+		}
+	})
 }

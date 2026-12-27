@@ -5,16 +5,11 @@ package menubar
 import (
 	"encoding/base64"
 	"encoding/json"
-	"sync"
-	"time"
+	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/pocketlake/tuck/internal/sysbridge"
-)
-
-var (
-	nativeCallbackMu sync.Mutex
-	nativeCallbackFn func()
-	pollOnce         sync.Once
 )
 
 type darwinNativeBackend struct{}
@@ -23,59 +18,130 @@ func newDefaultNativeBackend() NativeBackend {
 	return darwinNativeBackend{}
 }
 
-func (darwinNativeBackend) RegisterToggleCallback(fn func()) {
-	nativeCallbackMu.Lock()
-	nativeCallbackFn = fn
-	nativeCallbackMu.Unlock()
+func (darwinNativeBackend) SetController(state ControllerState) error {
+	return sysbridge.MenuBarSetControllerV2(
+		state.Enabled,
+		state.HiddenCollapsed,
+		state.AlwaysHiddenEnabled,
+		state.AlwaysHiddenCollapsed,
+		state.ShowDragMarkers,
+		state.Style,
+		state.Trigger,
+		state.HoverDelayMs,
+		state.Generation,
+	)
+}
 
-	if fn != nil {
-		pollOnce.Do(func() {
-			go func() {
-				last := sysbridge.MenuBarTriggerSeq()
-				ticker := time.NewTicker(120 * time.Millisecond)
-				defer ticker.Stop()
-				for range ticker.C {
-					cur := sysbridge.MenuBarTriggerSeq()
-					if cur != last {
-						last = cur
-						nativeCallbackMu.Lock()
-						cb := nativeCallbackFn
-						nativeCallbackMu.Unlock()
-						if cb != nil {
-							cb()
-						}
-					}
-				}
-			}()
-		})
+func (darwinNativeBackend) ProbeGeometry() (LiveSnapshot, error) {
+	raw, err := sysbridge.MenuBarProbeGeometryJSON()
+	if err != nil {
+		return LiveSnapshot{}, fmt.Errorf("bridge probe geometry: %w", err)
 	}
-}
-
-func (darwinNativeBackend) SetController(enabled, collapsed bool, style, trigger string) {
-	sysbridge.MenuBarSetController(enabled, collapsed, style, trigger)
-}
-
-func (darwinNativeBackend) DiscoverSnapshot(includeIcons bool) LiveSnapshot {
-	raw := sysbridge.MenuBarListItemsJSONEx(includeIcons)
 	var snap LiveSnapshot
 	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
-		return snap
+		return LiveSnapshot{}, fmt.Errorf("parse geometry json: %w", err)
 	}
-	for i := range snap.Items {
-		if snap.Items[i].IconPNGB64 != "" {
-			if decoded, err := base64.StdEncoding.DecodeString(snap.Items[i].IconPNGB64); err == nil {
-				snap.Items[i].PNGData = decoded
-			}
-			snap.Items[i].IconPNGB64 = ""
+	return snap, nil
+}
+
+func (darwinNativeBackend) ResolveAXIdentities(timeoutMs int) (map[uint32]AXIdentity, error) {
+	raw, err := sysbridge.MenuBarResolveAXJSON(timeoutMs)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Trusted    bool                  `json:"trusted"`
+		Identities map[string]AXIdentity `json:"identities"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return nil, err
+	}
+	out := make(map[uint32]AXIdentity, len(resp.Identities))
+	for k, v := range resp.Identities {
+		if id, err := strconv.ParseUint(k, 10, 32); err == nil && id > 0 {
+			out[uint32(id)] = v
 		}
 	}
-	return snap
+	return out, nil
+}
+
+func (darwinNativeBackend) CaptureIcons(windowIDs []uint32) (IconCaptureResult, error) {
+	if len(windowIDs) == 0 {
+		return IconCaptureResult{Icons: map[uint32]CapturedIcon{}}, nil
+	}
+	parts := make([]string, 0, len(windowIDs))
+	for _, wid := range windowIDs {
+		if wid > 0 {
+			parts = append(parts, strconv.FormatUint(uint64(wid), 10))
+		}
+	}
+	raw, err := sysbridge.MenuBarCaptureIconsJSON(strings.Join(parts, ","))
+	if err != nil {
+		return IconCaptureResult{}, err
+	}
+	var resp struct {
+		ScreenCaptureAccess bool `json:"screen_capture_access"`
+		Icons               map[string]struct {
+			PNGB64        string `json:"png_b64"`
+			HasRealPixels bool   `json:"has_real_pixels"`
+			Source        string `json:"source"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return IconCaptureResult{}, err
+	}
+	res := IconCaptureResult{
+		ScreenCaptureAccess: resp.ScreenCaptureAccess,
+		Icons:               make(map[uint32]CapturedIcon, len(resp.Icons)),
+	}
+	for k, v := range resp.Icons {
+		id, err := strconv.ParseUint(k, 10, 32);
+		if err != nil || id == 0 {
+			continue
+		}
+		var pngBytes []byte
+		if v.PNGB64 != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(v.PNGB64); err == nil {
+				pngBytes = decoded
+			}
+		}
+		res.Icons[uint32(id)] = CapturedIcon{
+			PNGData:       pngBytes,
+			HasRealPixels: v.HasRealPixels,
+			Source:        v.Source,
+		}
+	}
+	return res, nil
+}
+
+func (darwinNativeBackend) ClearIconCache() {
+	sysbridge.MenuBarClearIconCache()
 }
 
 func (darwinNativeBackend) CmdDrag(fromX, fromY, toX, toY, steps int) error {
 	return sysbridge.MenuBarCmdDragEx(fromX, fromY, toX, toY, steps)
 }
 
+func (darwinNativeBackend) ClickAt(x, y int) error {
+	return sysbridge.MenuBarClickAt(x, y)
+}
+
 func (darwinNativeBackend) IsMouseInBar() bool {
 	return sysbridge.MenuBarIsMouseInBar()
+}
+
+func (darwinNativeBackend) WaitEvent(timeoutMs int) (NativeEvent, bool) {
+	raw, err := sysbridge.MenuBarWaitEventJSON(timeoutMs)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return NativeEvent{}, false
+	}
+	var ev NativeEvent
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil || ev.Type == "" {
+		return NativeEvent{}, false
+	}
+	return ev, true
+}
+
+func (darwinNativeBackend) WakeEvents() {
+	sysbridge.MenuBarWakeEvents()
 }

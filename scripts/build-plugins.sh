@@ -150,6 +150,7 @@ clang -shared -fPIC -O2 -fobjc-arc \
   -install_name "@rpath/libtuck_sys.dylib" \
   -o "$SYS_OUT_PATH" \
   "$SYS_DIR/src/tuck_sys.m" \
+  "$SYS_DIR/src/tuck_menubar.m" \
   "$SYS_DIR/src/tuck_capture.m"
 
 echo "Built $SYS_OUT_PATH"

@@ -1,0 +1,328 @@
+package menubar
+
+import (
+	"strings"
+	"time"
+)
+
+// Section identifies one of Tuck's three macOS menu bar zones.
+type Section string
+
+const (
+	SectionVisible      Section = "visible"
+	SectionHidden       Section = "hidden"
+	SectionAlwaysHidden Section = "always_hidden"
+)
+
+// NormalizeSection clamps unknown section names to SectionVisible.
+func NormalizeSection(s string) Section {
+	switch Section(strings.ToLower(strings.TrimSpace(s))) {
+	case SectionHidden:
+		return SectionHidden
+	case SectionAlwaysHidden:
+		return SectionAlwaysHidden
+	default:
+		return SectionVisible
+	}
+}
+
+// SectionLabel returns the Chinese display label for a section.
+func SectionLabel(s Section) string {
+	switch s {
+	case SectionHidden:
+		return "隐藏区"
+	case SectionAlwaysHidden:
+		return "始终隐藏区"
+	default:
+		return "常显区"
+	}
+}
+
+// HealthState truthfully reports the live operational status of the menu bar organizer.
+type HealthState string
+
+const (
+	HealthRunning         HealthState = "running"
+	HealthDisabled        HealthState = "disabled"
+	HealthEntryOffScreen  HealthState = "entry_off_screen"
+	HealthManagerConflict HealthState = "manager_conflict"
+	HealthNoPermission    HealthState = "no_permission"
+	HealthBridgeError     HealthState = "bridge_error"
+	HealthNoData          HealthState = "no_data"
+)
+
+// LiveMenuItem describes one real macOS menu bar icon discovered via CGWindowList + bounded AX cache,
+// separating persistent identity (IdentityKey/BundleID/Title/Disambiguator) from session WindowID.
+type LiveMenuItem struct {
+	ID            string `json:"id"`
+	IdentityKey   string `json:"identity_key,omitempty"`
+	Disambiguator string `json:"disambiguator,omitempty"`
+	WindowID      uint32 `json:"window_id"`
+	DisplayID     uint32 `json:"display_id,omitempty"`
+	SourcePID     int32  `json:"source_pid,omitempty"`
+	Owner         string `json:"owner"`
+	AppName       string `json:"app_name,omitempty"`
+	BundleID      string `json:"bundle_id,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Badge         string `json:"badge,omitempty"`
+	Zone          string `json:"zone"` // "visible", "hidden", or "always_hidden"
+	X             int    `json:"x"`
+	Y             int    `json:"y"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
+	OnScreen      bool   `json:"on_screen"`
+	Immovable     bool   `json:"immovable"`
+	HasRealPixels bool   `json:"has_real_pixels"`
+	PixelSource   string `json:"pixel_source,omitempty"` // "live", "cache", "fallback", ""
+	IconPNGB64    string `json:"icon_png_b64,omitempty"`
+	PNGData       []byte `json:"-"`
+
+	// Optional secondary-display on-screen drag mirror when the primary display's menu bar is clipped by a notch.
+	AltOnScreen bool `json:"alt_on_screen,omitempty"`
+	AltX        int  `json:"alt_x,omitempty"`
+	AltY        int  `json:"alt_y,omitempty"`
+}
+
+// StableKey returns the best persistent identifier for UI keying and move intents.
+func (it LiveMenuItem) StableKey() string {
+	if strings.TrimSpace(it.IdentityKey) != "" {
+		return it.IdentityKey
+	}
+	if strings.TrimSpace(it.ID) != "" {
+		return it.ID
+	}
+	return it.Owner
+}
+
+// LiveSnapshot is the fast geometry & conflict snapshot returned from macOS status bar inspection.
+type LiveSnapshot struct {
+	ScreenCaptureAccess     bool           `json:"screen_capture_access"`
+	AccessibilityTrusted    bool           `json:"accessibility_trusted"`
+	MenuBarAutoHide         bool           `json:"menu_bar_auto_hide"`
+	DisplayID               uint32         `json:"display_id"`
+	ConflictLevel           string         `json:"conflict_level"` // "none", "suspected", "confirmed"
+	ConflictDetected        bool           `json:"conflict_detected"`
+	ConflictManagers        []string       `json:"conflict_managers,omitempty"`
+	ExternalSpacerCount     int            `json:"external_spacer_count"`
+	SeparatorFound          bool           `json:"separator_found"`
+	SeparatorX              int            `json:"separator_x"`
+	SeparatorY              int            `json:"separator_y"`
+	SeparatorWidth          int            `json:"separator_width"`
+	SeparatorHeight         int            `json:"separator_height"`
+	SeparatorOnScreen       bool           `json:"separator_on_screen"`
+	SpacerFound             bool           `json:"spacer_found"`
+	SpacerX                 int            `json:"spacer_x"`
+	SpacerWidth             int            `json:"spacer_width"`
+	SpacerOrderValid        bool           `json:"spacer_order_valid"`
+	AlwaysHiddenSepFound    bool           `json:"always_hidden_sep_found"`
+	AlwaysHiddenSepX        int            `json:"always_hidden_sep_x"`
+	AlwaysHiddenSepWidth    int            `json:"always_hidden_sep_width"`
+	AlwaysHiddenSpacerFound bool           `json:"always_hidden_spacer_found"`
+	AlwaysHiddenSpacerX     int            `json:"always_hidden_spacer_x"`
+	AlwaysHiddenSpacerWidth int            `json:"always_hidden_spacer_width"`
+	ScreenOriginX           int            `json:"screen_origin_x"`
+	ScreenWidth             int            `json:"screen_width"`
+	NotchLeftX              int            `json:"notch_left_x"`
+	NotchRightX             int            `json:"notch_right_x"`
+	AltDragAvailable        bool           `json:"alt_drag_available"`
+	AltSepX                 int            `json:"alt_sep_x"`
+	AltSepY                 int            `json:"alt_sep_y"`
+	AltSepWidth             int            `json:"alt_sep_width"`
+	AltSepHeight            int            `json:"alt_sep_height"`
+	AltSpacerFound          bool           `json:"alt_spacer_found"`
+	AltSpacerX              int            `json:"alt_spacer_x"`
+	AltSpacerWidth          int            `json:"alt_spacer_width"`
+	AltScreenOriginX        int            `json:"alt_screen_origin_x"`
+	AltScreenWidth          int            `json:"alt_screen_width"`
+	Items                   []LiveMenuItem `json:"items"`
+}
+
+// ControllerState is the diff-friendly native controller payload sent to ObjC main thread.
+type ControllerState struct {
+	Enabled               bool
+	HiddenCollapsed       bool
+	AlwaysHiddenEnabled   bool
+	AlwaysHiddenCollapsed bool
+	ShowDragMarkers       bool
+	Style                 string
+	Trigger               string
+	HoverDelayMs          int
+	Generation            uint64
+}
+
+// NativeEvent is an ordered event produced on the ObjC main thread (zero 120ms polling).
+type NativeEvent struct {
+	Type       string `json:"type"` // toggle, show, hide, sys_drag_start, sys_drag_end, mouse_left_bar, layout_changed, applied
+	Source     string `json:"source,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+	AnchorX    int    `json:"anchor_x,omitempty"`
+	AnchorY    int    `json:"anchor_y,omitempty"`
+	DisplayID  uint32 `json:"display_id,omitempty"`
+	Enabled    bool   `json:"enabled,omitempty"`
+}
+
+// AXIdentity holds asynchronously resolved source app identity under macOS 26 Control Center hosting.
+type AXIdentity struct {
+	PID      int32  `json:"pid"`
+	AppName  string `json:"app_name"`
+	BundleID string `json:"bundle_id"`
+	Title    string `json:"title"`
+	Desc     string `json:"desc"`
+}
+
+// CapturedIcon holds an on-demand captured icon payload and its provenance.
+type CapturedIcon struct {
+	PNGData       []byte
+	HasRealPixels bool
+	Source        string // "live", "cache", "fallback"
+}
+
+// IconCaptureResult is the batch response from on-demand icon capture.
+type IconCaptureResult struct {
+	ScreenCaptureAccess bool
+	Icons               map[uint32]CapturedIcon
+}
+
+// MoveIntent unifies 60fps drag-and-drop, quick-click, and keyboard moves onto one verified transaction pipeline.
+type MoveIntent struct {
+	ItemKey       string  `json:"item_key"`
+	WindowID      uint32  `json:"window_id,omitempty"`
+	TargetSection Section `json:"target_section"`
+	AnchorKey     string  `json:"anchor_key,omitempty"` // empty => section boundary / empty section drop
+	InsertBefore  bool    `json:"insert_before"`
+	DisplayID     uint32  `json:"display_id,omitempty"`
+	Generation    uint64  `json:"generation,omitempty"`
+	Source        string  `json:"source,omitempty"` // "drag", "click", "keyboard"
+}
+
+// TuckBarState describes the floating Tuck Bar presentation state.
+type TuckBarState struct {
+	Open             bool           `json:"open"`
+	AnchorX          int            `json:"anchor_x"`
+	AnchorY          int            `json:"anchor_y"`
+	DisplayID        uint32         `json:"display_id"`
+	ShowAlwaysHidden bool           `json:"show_always_hidden"`
+	BusyItemKey      string         `json:"busy_item_key,omitempty"`
+	Notice           string         `json:"notice,omitempty"`
+	Items            []LiveMenuItem `json:"items,omitempty"`
+}
+
+// TelemetryMetrics tracks split pipeline latencies and correctness invariants.
+type TelemetryMetrics struct {
+	LastInputAt             time.Time `json:"last_input_at,omitempty"`
+	LastNativeAppliedMs     int64     `json:"last_native_applied_ms"`
+	LastLayoutStableMs      int64     `json:"last_layout_stable_ms"`
+	LastAXResolveMs         int64     `json:"last_ax_resolve_ms"`
+	LastPixelCaptureMs      int64     `json:"last_pixel_capture_ms"`
+	LastMoveVerifyMs        int64     `json:"last_move_verify_ms"`
+	BackgroundPixelCaptures uint64    `json:"background_pixel_captures"`
+	PixelCaptureRequests    uint64    `json:"pixel_capture_requests"`
+	UnverifiedSuccesses     uint64    `json:"unverified_successes"`
+	MoveAttempts            uint64    `json:"move_attempts"`
+	MoveSuccesses           uint64    `json:"move_successes"`
+	MoveFailures            uint64    `json:"move_failures"`
+	MoveUserCancelled       uint64    `json:"move_user_cancelled"`
+	StaleSnapshotsDropped   uint64    `json:"stale_snapshots_dropped"`
+}
+
+// Status is the runtime snapshot exposed by the MenuBar organizer plugin.
+type Status struct {
+	Enabled               bool             `json:"enabled"`
+	Collapsed             bool             `json:"collapsed"`
+	ExpandMode            string           `json:"expand_mode"` // "tuck_bar" or "inline"
+	ExpandTrigger         string           `json:"expand_trigger"`
+	HoverDelayMs          int              `json:"hover_delay_ms"`
+	AutoCollapse          bool             `json:"auto_collapse"`
+	AutoCollapseSec       int              `json:"auto_collapse_sec"`
+	SeparatorStyle        string           `json:"separator_style"`
+	AlwaysHiddenEnabled   bool             `json:"always_hidden_enabled"`
+	AlwaysHiddenCollapsed bool             `json:"always_hidden_collapsed"`
+	AlwaysVisible         []string         `json:"always_visible"`
+	HiddenItems           []string         `json:"hidden_items"`
+	AlwaysHiddenItems     []string         `json:"always_hidden_items"`
+	LiveItems             []LiveMenuItem   `json:"live_items,omitempty"`
+	Health                HealthState      `json:"health"`
+	HealthMessage         string           `json:"health_message,omitempty"`
+	ConflictLevel         string           `json:"conflict_level"`
+	ConflictDetected      bool             `json:"conflict_detected"`
+	ConflictManagers      []string         `json:"conflict_managers,omitempty"`
+	ExternalSpacerCount   int              `json:"external_spacer_count"`
+	ReadOnlyConflict      bool             `json:"read_only_conflict"`
+	BridgeError           string           `json:"bridge_error,omitempty"`
+	ScreenCaptureAccess   bool             `json:"screen_capture_access"`
+	AccessibilityTrusted  bool             `json:"accessibility_trusted"`
+	NativeSpacerOn        bool             `json:"native_spacer_on"`
+	SystemDragActive      bool             `json:"system_drag_active"`
+	TrayVisible           bool             `json:"tray_visible"`
+	FullScreen            bool             `json:"full_screen"`
+	MenuBarAutoHide       bool             `json:"menu_bar_auto_hide"`
+	SeparatorFound        bool             `json:"separator_found"`
+	SeparatorX            int              `json:"separator_x"`
+	SeparatorWidth        int              `json:"separator_width"`
+	SeparatorOnScreen     bool             `json:"separator_on_screen"`
+	SpacerOrderValid      bool             `json:"spacer_order_valid"`
+	NotchLeftX            int              `json:"notch_left_x"`
+	NotchRightX           int              `json:"notch_right_x"`
+	TuckBar               TuckBarState     `json:"tuck_bar"`
+	Metrics               TelemetryMetrics `json:"metrics"`
+	Generation            uint64           `json:"generation"`
+	LastActionNote        string           `json:"last_action_note,omitempty"`
+	LastError             string           `json:"last_error,omitempty"`
+}
+
+// VisibleLiveItems returns all live macOS menu bar items in the Visible zone, in real left-to-right order.
+func (s Status) VisibleLiveItems() []LiveMenuItem {
+	out := make([]LiveMenuItem, 0, len(s.LiveItems))
+	for _, it := range s.LiveItems {
+		if it.Zone == "" || it.Zone == string(SectionVisible) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// HiddenLiveItems returns all live macOS menu bar items in the Hidden zone, in real left-to-right order.
+func (s Status) HiddenLiveItems() []LiveMenuItem {
+	out := make([]LiveMenuItem, 0, len(s.LiveItems))
+	for _, it := range s.LiveItems {
+		if it.Zone == string(SectionHidden) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// AlwaysHiddenLiveItems returns all live macOS menu bar items in the Always-Hidden zone, in real left-to-right order.
+func (s Status) AlwaysHiddenLiveItems() []LiveMenuItem {
+	out := make([]LiveMenuItem, 0, len(s.LiveItems))
+	for _, it := range s.LiveItems {
+		if it.Zone == string(SectionAlwaysHidden) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// NativeBackend abstracts macOS NSStatusItem / CGWindowList / AX / Icon Capture / Cmd+Drag / Event Queue.
+type NativeBackend interface {
+	SetController(state ControllerState) error
+	ProbeGeometry() (LiveSnapshot, error)
+	ResolveAXIdentities(timeoutMs int) (map[uint32]AXIdentity, error)
+	CaptureIcons(windowIDs []uint32) (IconCaptureResult, error)
+	ClearIconCache()
+	CmdDrag(fromX, fromY, toX, toY, steps int) error
+	ClickAt(x, y int) error
+	IsMouseInBar() bool
+	WaitEvent(timeoutMs int) (NativeEvent, bool)
+	WakeEvents()
+}
+
+// DragPlan describes one verified physical Cmd+Drag gesture.
+type DragPlan struct {
+	FromX    int
+	FromY    int
+	ToX      int
+	ToY      int
+	Steps    int
+	UsingAlt bool
+}

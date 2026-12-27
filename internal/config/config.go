@@ -195,36 +195,56 @@ func (c *SideChordConfig) Normalize() {
 
 // MenuBarConfig configures the macOS top menu bar organizer plugin.
 type MenuBarConfig struct {
-	Enabled         bool     `json:"enabled"`
-	Collapsed       bool     `json:"collapsed"`
-	ExpandTrigger   string   `json:"expand_trigger"`    // "click", "hover", "scroll"
-	AutoCollapse    bool     `json:"auto_collapse"`     // auto re-collapse after mouse leaves
-	AutoCollapseSec int      `json:"auto_collapse_sec"` // 3, 5, 10, 15
-	SeparatorStyle  string   `json:"separator_style"`   // "chevron", "dots", "whale"
-	AlwaysVisible   []string `json:"always_visible"`
-	HiddenItems     []string `json:"hidden_items"`
+	Enabled             bool     `json:"enabled"`
+	Collapsed           bool     `json:"collapsed"`
+	ExpandMode          string   `json:"expand_mode"`           // "tuck_bar" (floating Tuck Bar) or "inline" (original menu bar expand)
+	ExpandTrigger       string   `json:"expand_trigger"`        // "click", "hover", "scroll"
+	HoverDelayMs        int      `json:"hover_delay_ms"`        // delay before hover opens/expands (100..1200ms)
+	AutoCollapse        bool     `json:"auto_collapse"`         // auto re-collapse after mouse leaves bar
+	AutoCollapseSec     int      `json:"auto_collapse_sec"`     // 3, 5, 10, 15
+	SeparatorStyle      string   `json:"separator_style"`       // "chevron", "dots", "whale"
+	AlwaysHiddenEnabled bool     `json:"always_hidden_enabled"` // enables 3rd section ("始终隐藏")
+	AlwaysVisible       []string `json:"always_visible"`
+	HiddenItems         []string `json:"hidden_items"`
+	AlwaysHiddenItems   []string `json:"always_hidden_items"`
 }
 
 // DefaultMenuBarConfig returns sensible defaults for top menu bar organization.
+// Preference lists start empty and are never used to fabricate fake live icons.
 func DefaultMenuBarConfig() MenuBarConfig {
 	return MenuBarConfig{
-		Enabled:         true,
-		Collapsed:       true,
-		ExpandTrigger:   "click",
-		AutoCollapse:    true,
-		AutoCollapseSec: 5,
-		SeparatorStyle:  "chevron",
-		AlwaysVisible:   []string{"Tuck", "Wi-Fi", "电池", "控制中心", "输入法"},
-		HiddenItems:     []string{"Docker", "Clash", "Raycast", "飞书", "微信", "Dropbox", "OneDrive"},
+		Enabled:             true,
+		Collapsed:           true,
+		ExpandMode:          "tuck_bar",
+		ExpandTrigger:       "click",
+		HoverDelayMs:        250,
+		AutoCollapse:        true,
+		AutoCollapseSec:     5,
+		SeparatorStyle:      "chevron",
+		AlwaysHiddenEnabled: true,
+		AlwaysVisible:       []string{},
+		HiddenItems:         []string{},
+		AlwaysHiddenItems:   []string{},
 	}
 }
 
-// Normalize ensures MenuBarConfig fields hold valid values.
+// Normalize ensures MenuBarConfig fields hold valid values without injecting fake sample icons.
 func (c *MenuBarConfig) Normalize() {
+	switch c.ExpandMode {
+	case "tuck_bar", "inline":
+	default:
+		c.ExpandMode = "tuck_bar"
+	}
 	switch c.ExpandTrigger {
 	case "click", "hover", "scroll":
 	default:
 		c.ExpandTrigger = "click"
+	}
+	if c.HoverDelayMs < 100 {
+		c.HoverDelayMs = 250
+	}
+	if c.HoverDelayMs > 1200 {
+		c.HoverDelayMs = 1200
 	}
 	if c.AutoCollapseSec < 2 {
 		c.AutoCollapseSec = 5
@@ -237,11 +257,25 @@ func (c *MenuBarConfig) Normalize() {
 	default:
 		c.SeparatorStyle = "chevron"
 	}
-	if len(c.AlwaysVisible) == 0 && len(c.HiddenItems) == 0 {
-		def := DefaultMenuBarConfig()
-		c.AlwaysVisible = append([]string(nil), def.AlwaysVisible...)
-		c.HiddenItems = append([]string(nil), def.HiddenItems...)
+	seen := make(map[string]struct{})
+	dedupe := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		for _, raw := range in {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				continue
+			}
+			if _, dup := seen[item]; dup {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+		return out
 	}
+	c.AlwaysVisible = dedupe(c.AlwaysVisible)
+	c.HiddenItems = dedupe(c.HiddenItems)
+	c.AlwaysHiddenItems = dedupe(c.AlwaysHiddenItems)
 }
 
 // CaptureConfig configures the lightweight screenshot, annotation & pin plugin.
@@ -399,7 +433,16 @@ type AppConfig struct {
 	SchemaVersion int                     `json:"schema_version"`
 	LaunchHidden  bool                    `json:"launch_hidden"`
 	ShowTrayTitle bool                    `json:"show_tray_title"`
+	RescueHotkey  string                  `json:"rescue_hotkey,omitempty"`
 	Plugins       map[string]PluginRecord `json:"plugins"`
+}
+
+// Normalize clamps top-level app preferences.
+func (a *AppConfig) Normalize() {
+	a.RescueHotkey = strings.ToLower(strings.TrimSpace(a.RescueHotkey))
+	if a.RescueHotkey == "" {
+		a.RescueHotkey = brand.DefaultRescueHotkey
+	}
 }
 
 // DefaultAppConfig constructs a ready-to-use default v3 configuration with all built-in plugins.
@@ -408,6 +451,7 @@ func DefaultAppConfig() AppConfig {
 		SchemaVersion: 3,
 		LaunchHidden:  true,
 		ShowTrayTitle: true,
+		RescueHotkey:  brand.DefaultRescueHotkey,
 		Plugins:       make(map[string]PluginRecord),
 	}
 	cfg.SetMenuBar(DefaultMenuBarConfig())
@@ -594,6 +638,7 @@ func EnsureAndLoad(path string) (AppConfig, error) {
 	if cfg.SchemaVersion < 3 {
 		cfg.SchemaVersion = 3
 	}
+	cfg.Normalize()
 	if cfg.Plugins == nil {
 		cfg.Plugins = make(map[string]PluginRecord)
 	}

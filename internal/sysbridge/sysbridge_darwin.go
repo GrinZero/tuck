@@ -21,14 +21,22 @@ var (
 	fnIOPMRelease   func(assertionID uint32) int32
 	fnIOPSReadPower func(hasBattery, percent, onAC *int32)
 
-	fnMenuBarSetCtrl      func(enabled, collapsed int32, style, trigger string)
-	fnMenuBarSanitizePos  func()
-	fnMenuBarListJSON     func() uintptr
-	fnMenuBarListJSONEx   func(includeIcons int32) uintptr
-	fnMenuBarTrigSeq      func() uint64
-	fnMenuBarMouseInBar   func() int32
-	fnMenuBarCmdDrag      func(fromX, toX int32) int32
-	fnMenuBarCmdDragEx    func(fromX, fromY, toX, toY, steps int32) int32
+	fnMenuBarSetCtrl       func(enabled, collapsed int32, style, trigger string)
+	fnMenuBarSetCtrlV2     func(enabled, hiddenCollapsed, alwaysHiddenEnabled, alwaysHiddenCollapsed, showDragMarkers int32, style, trigger string, hoverDelayMs int32, generation uint64)
+	fnMenuBarSanitizePos   func()
+	fnMenuBarListJSON      func() uintptr
+	fnMenuBarListJSONEx    func(includeIcons int32) uintptr
+	fnMenuBarProbeGeomJSON func() uintptr
+	fnMenuBarResolveAXJSON func(timeoutMs int32) uintptr
+	fnMenuBarCaptureIcons  func(widsCSV string) uintptr
+	fnMenuBarClearIcons    func()
+	fnMenuBarWaitEventJSON func(timeoutMs int32) uintptr
+	fnMenuBarWakeEvents    func()
+	fnMenuBarTrigSeq       func() uint64
+	fnMenuBarMouseInBar    func() int32
+	fnMenuBarCmdDrag       func(fromX, toX int32) int32
+	fnMenuBarCmdDragEx     func(fromX, fromY, toX, toY, steps int32) int32
+	fnMenuBarClickAt       func(x, y int32) int32
 	fnCapturePreflight    func() int32
 	fnCaptureRequest      func() int32
 	fnCaptureListJSON     func() uintptr
@@ -108,13 +116,21 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnIOPMRelease, lib, "tuck_iopm_release")
 		purego.RegisterLibFunc(&fnIOPSReadPower, lib, "tuck_iops_read_power")
 		purego.RegisterLibFunc(&fnMenuBarSetCtrl, lib, "tuck_menubar_set_controller")
+		purego.RegisterLibFunc(&fnMenuBarSetCtrlV2, lib, "tuck_menubar_set_controller_v2")
 		purego.RegisterLibFunc(&fnMenuBarSanitizePos, lib, "tuck_menubar_sanitize_positions")
 		purego.RegisterLibFunc(&fnMenuBarListJSON, lib, "tuck_menubar_list_items_json")
 		purego.RegisterLibFunc(&fnMenuBarListJSONEx, lib, "tuck_menubar_list_items_json_ex")
+		purego.RegisterLibFunc(&fnMenuBarProbeGeomJSON, lib, "tuck_menubar_probe_geometry_json")
+		purego.RegisterLibFunc(&fnMenuBarResolveAXJSON, lib, "tuck_menubar_resolve_ax_json")
+		purego.RegisterLibFunc(&fnMenuBarCaptureIcons, lib, "tuck_menubar_capture_icons_json")
+		purego.RegisterLibFunc(&fnMenuBarClearIcons, lib, "tuck_menubar_clear_icon_cache")
+		purego.RegisterLibFunc(&fnMenuBarWaitEventJSON, lib, "tuck_menubar_wait_event_json")
+		purego.RegisterLibFunc(&fnMenuBarWakeEvents, lib, "tuck_menubar_wake_events")
 		purego.RegisterLibFunc(&fnMenuBarTrigSeq, lib, "tuck_menubar_trigger_seq")
 		purego.RegisterLibFunc(&fnMenuBarMouseInBar, lib, "tuck_menubar_is_mouse_in_bar")
 		purego.RegisterLibFunc(&fnMenuBarCmdDrag, lib, "tuck_menubar_cmd_drag")
 		purego.RegisterLibFunc(&fnMenuBarCmdDragEx, lib, "tuck_menubar_cmd_drag_ex")
+		purego.RegisterLibFunc(&fnMenuBarClickAt, lib, "tuck_menubar_click_at")
 		purego.RegisterLibFunc(&fnCapturePreflight, lib, "tuck_capture_preflight_access")
 		purego.RegisterLibFunc(&fnCaptureRequest, lib, "tuck_capture_request_access")
 		purego.RegisterLibFunc(&fnCaptureListJSON, lib, "tuck_capture_list_windows_json")
@@ -200,18 +216,34 @@ func IOPSReadPower() (hasBattery bool, percent int, onAC bool) {
 	return hb != 0, int(pct), ac != 0
 }
 
+// BridgeError returns any dlopen/symbol load error from libtuck_sys.dylib so callers never silently swallow failures.
+func BridgeError() error {
+	return ensureLoaded()
+}
+
 func MenuBarSetController(enabled, collapsed bool, style, trigger string) {
 	if err := ensureLoaded(); err != nil {
 		return
 	}
-	e, c := int32(0), int32(0)
-	if enabled {
-		e = 1
+	fnMenuBarSetCtrl(boolToInt32(enabled), boolToInt32(collapsed), style, trigger)
+}
+
+func MenuBarSetControllerV2(enabled, hiddenCollapsed, alwaysHiddenEnabled, alwaysHiddenCollapsed, showDragMarkers bool, style, trigger string, hoverDelayMs int, generation uint64) error {
+	if err := ensureLoaded(); err != nil {
+		return err
 	}
-	if collapsed {
-		c = 1
-	}
-	fnMenuBarSetCtrl(e, c, style, trigger)
+	fnMenuBarSetCtrlV2(
+		boolToInt32(enabled),
+		boolToInt32(hiddenCollapsed),
+		boolToInt32(alwaysHiddenEnabled),
+		boolToInt32(alwaysHiddenCollapsed),
+		boolToInt32(showDragMarkers),
+		style,
+		trigger,
+		int32(hoverDelayMs),
+		generation,
+	)
+	return nil
 }
 
 func MenuBarSanitizePositions() {
@@ -219,6 +251,48 @@ func MenuBarSanitizePositions() {
 		return
 	}
 	fnMenuBarSanitizePos()
+}
+
+func MenuBarProbeGeometryJSON() (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	return cstrToGoAndFree(fnMenuBarProbeGeomJSON()), nil
+}
+
+func MenuBarResolveAXJSON(timeoutMs int) (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	return cstrToGoAndFree(fnMenuBarResolveAXJSON(int32(timeoutMs))), nil
+}
+
+func MenuBarCaptureIconsJSON(widsCSV string) (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	return cstrToGoAndFree(fnMenuBarCaptureIcons(widsCSV)), nil
+}
+
+func MenuBarClearIconCache() {
+	if err := ensureLoaded(); err != nil || fnMenuBarClearIcons == nil {
+		return
+	}
+	fnMenuBarClearIcons()
+}
+
+func MenuBarWaitEventJSON(timeoutMs int) (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	return cstrToGoAndFree(fnMenuBarWaitEventJSON(int32(timeoutMs))), nil
+}
+
+func MenuBarWakeEvents() {
+	if err := ensureLoaded(); err != nil || fnMenuBarWakeEvents == nil {
+		return
+	}
+	fnMenuBarWakeEvents()
 }
 
 func MenuBarListItemsJSON() string {
@@ -250,7 +324,7 @@ func MenuBarIsMouseInBar() bool {
 }
 
 func MenuBarCmdDrag(fromX, toX int) error {
-	return MenuBarCmdDragEx(fromX, 16, toX, 16, 16)
+	return MenuBarCmdDragEx(fromX, 16, toX, 16, 10)
 }
 
 func MenuBarCmdDragEx(fromX, fromY, toX, toY, steps int) error {
@@ -263,8 +337,22 @@ func MenuBarCmdDragEx(fromX, fromY, toX, toY, steps int) error {
 	} else {
 		rc = fnMenuBarCmdDrag(int32(fromX), int32(toX))
 	}
+	if rc == -10 {
+		return fmt.Errorf("user_intervened")
+	}
 	if rc != 0 {
 		return fmt.Errorf("cmd-drag returned %d", rc)
+	}
+	return nil
+}
+
+func MenuBarClickAt(x, y int) error {
+	if err := ensureLoaded(); err != nil {
+		return err
+	}
+	rc := fnMenuBarClickAt(int32(x), int32(y))
+	if rc != 0 {
+		return fmt.Errorf("click-at returned %d", rc)
 	}
 	return nil
 }

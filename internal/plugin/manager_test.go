@@ -378,3 +378,83 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 }
+
+type countingStubPlugin struct {
+	meta          plugin.PluginMeta
+	state         plugin.PluginState
+	applyCalls    int
+	activateCalls int
+}
+
+func (s *countingStubPlugin) ID() string                 { return s.meta.ID }
+func (s *countingStubPlugin) Track() plugin.RuntimeTrack { return plugin.TrackBuiltin }
+func (s *countingStubPlugin) Meta() plugin.PluginMeta    { return s.meta }
+func (s *countingStubPlugin) State() plugin.PluginState  { return s.state }
+func (s *countingStubPlugin) Activate() error {
+	s.activateCalls++
+	s.state = plugin.StateActive
+	return nil
+}
+func (s *countingStubPlugin) Deactivate() error {
+	s.state = plugin.StateDeactivated
+	return nil
+}
+func (s *countingStubPlugin) ApplyConfig(json.RawMessage) error {
+	s.applyCalls++
+	return nil
+}
+func (s *countingStubPlugin) Invoke(string, []byte) ([]byte, error) { return []byte("{}"), nil }
+func (s *countingStubPlugin) Resident() bool                        { return false }
+func (s *countingStubPlugin) RestartRequired() bool                 { return false }
+func (s *countingStubPlugin) Close() error                          { return s.Deactivate() }
+
+func TestManagerPerPluginDiffDispatchZeroUnchangedApply(t *testing.T) {
+	bb := plugin.NewBuiltinBackend()
+	mbStub := &countingStubPlugin{meta: plugin.PluginMeta{ID: brand.MenuBarPluginID, Name: "MB", Track: plugin.TrackBuiltin}}
+	kaStub := &countingStubPlugin{meta: plugin.PluginMeta{ID: brand.KeepAwakePluginID, Name: "KA", Track: plugin.TrackBuiltin}}
+	bb.Register(mbStub.meta, func(plugin.HostCallbacks) plugin.PluginInstance { return mbStub })
+	bb.Register(kaStub.meta, func(plugin.HostCallbacks) plugin.PluginInstance { return kaStub })
+
+	mgr := plugin.NewManager(nil, plugin.HostCallbacks{}, bb)
+	cfg := config.DefaultAppConfig()
+	if err := mgr.DiscoverAndLoad(context.Background(), cfg); err != nil {
+		t.Fatalf("DiscoverAndLoad: %v", err)
+	}
+
+	mbBefore := mbStub.applyCalls
+	kaBefore := kaStub.applyCalls
+	kaActBefore := kaStub.activateCalls
+
+	// Mutate ONLY MenuBar config and call ApplyAppConfig -> KeepAwake must receive ZERO ApplyConfig/Activate calls!
+	mc := cfg.MenuBar()
+	mc.SeparatorStyle = "dots"
+	cfg.SetMenuBar(mc)
+	if err := mgr.ApplyAppConfig(cfg); err != nil {
+		t.Fatalf("ApplyAppConfig: %v", err)
+	}
+	if mbStub.applyCalls != mbBefore+1 {
+		t.Fatalf("expected MenuBar applyCalls=%d, got %d", mbBefore+1, mbStub.applyCalls)
+	}
+	if kaStub.applyCalls != kaBefore || kaStub.activateCalls != kaActBefore {
+		t.Fatalf("unchanged KeepAwake plugin must receive 0 calls; apply=%d->%d activate=%d->%d",
+			kaBefore, kaStub.applyCalls, kaActBefore, kaStub.activateCalls)
+	}
+
+	// Simulate KeepAwake running, then autonomously expiring via SyncAppliedRecord -> subsequent MenuBar change MUST NOT restart KeepAwake!
+	kc := cfg.KeepAwake()
+	kc.Enabled = true
+	cfg.SetKeepAwake(kc)
+	_ = mgr.ApplyPluginConfig(brand.KeepAwakePluginID, cfg.Plugins[brand.KeepAwakePluginID])
+	_ = kaStub.Deactivate()
+	kc.Enabled = false
+	cfg.SetKeepAwake(kc)
+	mgr.SyncAppliedRecord(brand.KeepAwakePluginID, cfg.Plugins[brand.KeepAwakePluginID])
+	kaActAfterExpire := kaStub.activateCalls
+
+	mc.ExpandTrigger = "hover"
+	cfg.SetMenuBar(mc)
+	_ = mgr.ApplyAppConfig(cfg)
+	if kaStub.activateCalls != kaActAfterExpire || kaStub.State() == plugin.StateActive {
+		t.Fatalf("expired KeepAwake was wrongly restarted after MenuBar config update")
+	}
+}
