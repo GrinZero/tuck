@@ -1,8 +1,10 @@
 package uiapp
 
 import (
+	"encoding/json"
 	"fmt"
 	"image"
+	"os"
 	"strings"
 	"time"
 
@@ -11,7 +13,28 @@ import (
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 
 	"github.com/GrinZero/tuck/internal/plugins/capture"
+	"github.com/GrinZero/tuck/internal/sysbridge"
 )
+
+type nativeCaptureEvent struct {
+	Action   string  `json:"action"`
+	PNGPath  string  `json:"png_path"`
+	LogicalW int     `json:"logical_w"`
+	LogicalH int     `json:"logical_h"`
+	PixelW   int     `json:"pixel_w"`
+	PixelH   int     `json:"pixel_h"`
+	ScreenX  float64 `json:"screen_x"`
+	ScreenY  float64 `json:"screen_y"`
+	Title    string  `json:"title"`
+	Message  string  `json:"message"`
+}
+
+type nativePinEvent struct {
+	PinID      string `json:"pin_id"`
+	Action     string `json:"action"`
+	ScalePct   int    `json:"scale_pct"`
+	OpacityPct int    `json:"opacity_pct"`
+}
 
 // CaptureOverlayState holds live reactive state for the active screenshot selection & annotation HUD.
 type CaptureOverlayState struct {
@@ -89,12 +112,42 @@ func (s *CaptureOverlayState) exportImage() *image.RGBA {
 	return capture.RenderAnnotatedImage(s.BaseImage, region, s.Stack.Items)
 }
 
-// StartRegionCapture opens the native screenshot selection & two-tier annotation HUD panel.
+// StartRegionCapture launches the Snipaste-grade native full-screen frozen screenshot selector
+// & annotation HUD on macOS (or falls back to the in-process panel during headless SkipTray tests).
 func (c *Controller) StartRegionCapture(directPin bool) {
 	if c.capturePlugin == nil {
 		return
 	}
 	cc := c.CaptureConfig.Get()
+
+	// Real macOS desktop path: native full-screen frozen AppKit overlay (covers menu bar, Retina 2x,
+	// live crosshair + magnifier + window auto-snap + 8 handles + 7 real annotation tools).
+	if !c.opts.SkipTray {
+		if c.trayPanel != nil {
+			c.trayPanel.Hide()
+		}
+		if err := sysbridge.CaptureOverlayStart(
+			directPin,
+			c.IsDark.Get(),
+			cc.AutoWindowSnap,
+			cc.DefaultTool,
+			cc.DefaultColor,
+			cc.DefaultStroke,
+		); err != nil {
+			c.BannerNotice.Set("启动区域截图失败：" + err.Error())
+			c.appendLog("启动区域截图失败：" + err.Error())
+			return
+		}
+		c.BannerNotice.Set("")
+		if directPin {
+			c.appendLog("已进入快速贴图模式（松手即置顶贴图）")
+		} else {
+			c.appendLog("已进入全屏区域截图（悬停吸附窗口 / 拖拽框选 / Esc 或右键退出）")
+		}
+		return
+	}
+
+	// Headless / SkipTray unit-test path
 	img, _, fallback := c.capturePlugin.CaptureScreen(c.IsDark.Get())
 	wins := capture.ListSnapWindows()
 
@@ -130,6 +183,146 @@ func (c *Controller) StartRegionCapture(directPin bool) {
 
 	sess.Active.Set(true)
 	c.openOverlayPanel(false)
+}
+
+// RequestScreenCapturePermission prompts macOS Screen Recording access or opens System Settings.
+func (c *Controller) RequestScreenCapturePermission() {
+	granted := capture.RequestScreenCapturePermission()
+	if !granted {
+		_ = capture.OpenScreenCaptureSettings()
+		c.BannerNotice.Set("请在「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 Tuck，完成后即可实时冻结屏幕。")
+		c.appendLog("已打开屏幕录制权限设置")
+	} else {
+		c.BannerNotice.Set("")
+		c.appendLog("屏幕录制权限已就绪")
+	}
+	if c.capturePlugin != nil {
+		c.CaptureStatus.Set(c.capturePlugin.Status())
+	}
+}
+
+func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
+	stopCh := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(30 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				for {
+					raw := sysbridge.CaptureOverlayPollEventJSON()
+					if raw == "" {
+						break
+					}
+					var ev nativeCaptureEvent
+					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+						evCopy := ev
+						cx.Post(func() { c.handleNativeCaptureEvent(evCopy) })
+					}
+				}
+				for {
+					raw := sysbridge.PinPollEventJSON()
+					if raw == "" {
+						break
+					}
+					var ev nativePinEvent
+					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+						evCopy := ev
+						cx.Post(func() { c.handleNativePinEvent(evCopy) })
+					}
+				}
+			}
+		}
+	}()
+	return func() { close(stopCh) }
+}
+
+func (c *Controller) handleNativeCaptureEvent(ev nativeCaptureEvent) {
+	if c.capturePlugin == nil {
+		return
+	}
+	var pngBytes []byte
+	if ev.PNGPath != "" {
+		if data, err := os.ReadFile(ev.PNGPath); err == nil {
+			pngBytes = data
+		}
+		_ = os.Remove(ev.PNGPath)
+	}
+
+	switch ev.Action {
+	case "copy":
+		if len(pngBytes) > 0 {
+			_ = c.capturePlugin.CopyPNGBytesToClipboard(pngBytes)
+		}
+		c.BannerNotice.Set("")
+		c.appendLog(fmt.Sprintf("已复制标注截图至剪贴板 (%d×%d px)", ev.PixelW, ev.PixelH))
+	case "save":
+		if len(pngBytes) == 0 {
+			c.BannerNotice.Set("保存截图失败：未获取到图像数据")
+			return
+		}
+		path, err := c.capturePlugin.SavePNGBytes(pngBytes)
+		if err != nil {
+			c.BannerNotice.Set("保存截图失败：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+			c.appendLog("已保存截图：" + path)
+		}
+	case "saved_custom":
+		c.BannerNotice.Set("")
+		c.appendLog("已另存截图：" + ev.Message)
+	case "pin":
+		if len(pngBytes) == 0 {
+			c.BannerNotice.Set("贴图失败：未获取到图像数据")
+			return
+		}
+		title := ev.Title
+		if title == "" {
+			title = "桌面贴图"
+		}
+		if _, err := c.capturePlugin.AddPinFromPNG(title, pngBytes, ev.LogicalW, ev.LogicalH, ev.ScreenX, ev.ScreenY, true); err != nil {
+			c.BannerNotice.Set("置顶贴图失败：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+			c.appendLog(fmt.Sprintf("已置顶贴图「%s」(%d×%d pt)", title, ev.LogicalW, ev.LogicalH))
+		}
+	case "color_copied":
+		c.appendLog("已复制像素色值：" + ev.Message)
+	case "error":
+		c.BannerNotice.Set(ev.Message)
+		c.appendLog("截图提示：" + ev.Message)
+		c.CaptureStatus.Set(c.capturePlugin.Status())
+	case "cancel":
+		c.appendLog("已退出区域截图")
+	}
+}
+
+func (c *Controller) handleNativePinEvent(ev nativePinEvent) {
+	if c.capturePlugin == nil || ev.PinID == "" {
+		return
+	}
+	switch ev.Action {
+	case "close":
+		c.mu.Lock()
+		delete(c.nativePinIDs, ev.PinID)
+		c.mu.Unlock()
+		c.capturePlugin.RemovePin(ev.PinID)
+		c.appendLog("已关闭桌面贴图 " + ev.PinID)
+	case "copy":
+		c.appendLog("已复制贴图至剪贴板")
+	case "save":
+		path, err := c.capturePlugin.SavePinByID(ev.PinID)
+		if err != nil {
+			c.BannerNotice.Set("保存贴图失败：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+			c.appendLog("已保存贴图：" + path)
+		}
+	case "transform":
+		c.capturePlugin.SetPinScaleAndOpacity(ev.PinID, ev.ScalePct, ev.OpacityPct)
+	}
 }
 
 // OpenCaptureOverlayDemo opens a pre-annotated selection & HUD showcase window for inspection/tests.
@@ -242,6 +435,9 @@ func (c *Controller) openOverlayPanel(demoSize bool) {
 }
 
 func (c *Controller) CloseCaptureOverlay() {
+	if !c.opts.SkipTray {
+		sysbridge.CaptureOverlayClose()
+	}
 	c.CaptureSession.Active.Set(false)
 	c.mu.Lock()
 	w := c.overlayWin
@@ -694,48 +890,47 @@ func (c *Controller) syncPinWindows(st capture.Status) {
 	}
 
 	c.mu.Lock()
-	for id, win := range c.pinWindows {
+	for id := range c.nativePinIDs {
 		if _, ok := want[id]; !ok {
-			delete(c.pinWindows, id)
-			if win != nil {
-				win.Close()
-			}
+			delete(c.nativePinIDs, id)
+			sysbridge.PinClose(id)
 		}
 	}
 	c.mu.Unlock()
 
+	isDark := c.IsDark.Get()
 	for _, it := range st.Pins {
 		visible := !st.PinsHidden && it.Visible
 		c.mu.Lock()
-		win, exists := c.pinWindows[it.ID]
+		exists := c.nativePinIDs[it.ID]
 		c.mu.Unlock()
 
 		if !exists {
-			pinID := it.ID
-			w := core.Points(max(240, min(560, it.Width*it.ScalePct/100)))
-			h := core.Points(max(150, min(420, it.Height*it.ScalePct/100)))
-			newWin := desktop.OpenPanel(c.scope, desktop.PanelOptions{
-				Key:         "tuck-pin-" + pinID,
-				Width:       w,
-				Height:      h,
-				Transparent: true,
-				NoActivate:  true,
-				NoAnimation: true,
-			}, func(cx *core.Scope) core.Node {
-				desktop.SetWindowLevel(cx, core.WindowLevelFloating)
-				return FloatingPinView(cx, c, pinID)
-			})
-			c.mu.Lock()
-			c.pinWindows[pinID] = newWin
-			c.mu.Unlock()
-			win = newWin
-		}
-		if win != nil {
-			if visible {
-				win.Show()
-			} else {
-				win.Hide()
+			if len(it.PNGData) == 0 {
+				continue
 			}
+			if err := sysbridge.PinShow(
+				it.ID,
+				it.Title,
+				it.PNGData,
+				it.Width,
+				it.Height,
+				it.ScreenX,
+				it.ScreenY,
+				it.HasOrigin,
+				it.ScalePct,
+				it.OpacityPct,
+				isDark,
+			); err == nil {
+				c.mu.Lock()
+				c.nativePinIDs[it.ID] = true
+				c.mu.Unlock()
+				if !visible {
+					sysbridge.PinUpdate(it.ID, false, it.ScalePct, it.OpacityPct, isDark)
+				}
+			}
+		} else {
+			sysbridge.PinUpdate(it.ID, visible, it.ScalePct, it.OpacityPct, isDark)
 		}
 	}
 }
@@ -886,7 +1081,7 @@ func FloatingPinView(cx *core.Scope, ctrl *Controller, pinID string) core.Node {
 						},
 						core.View{
 							TestID:  "pin-bar-annotate-" + pinID,
-							OnPress: func(core.PressEvent) { ctrl.OpenCaptureOverlayDemo() },
+							OnPress: func(core.PressEvent) { ctrl.StartRegionCapture(false) },
 							Children: []core.Node{
 								lucideIcon(lucide.Pen(), 13, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
 							},

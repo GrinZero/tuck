@@ -23,6 +23,7 @@ import (
 	"github.com/GrinZero/tuck/internal/plugins/capture"
 	"github.com/GrinZero/tuck/internal/plugins/keepawake"
 	"github.com/GrinZero/tuck/internal/plugins/menubar"
+	"github.com/GrinZero/tuck/internal/sysbridge"
 )
 
 // Controller holds all reactive state, the unified native plugin host, config watcher,
@@ -47,6 +48,7 @@ type Controller struct {
 	frontmostSnap plugin.FrontmostSnapshot
 	trialTimer    *time.Timer
 	pinWindows    map[string]*core.Window
+	nativePinIDs  map[string]bool
 	overlayWin    *core.Window
 
 	// Appearance state synced across main window, 3D stage, tray panel, HUD, and Pins.
@@ -150,6 +152,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		scope:            cx,
 		appCfg:           cfg,
 		pinWindows:       make(map[string]*core.Window),
+		nativePinIDs:     make(map[string]bool),
 		Appearance:       core.NewSignal(cx, initAppearance),
 		IsDark:           core.NewSignal(cx, initDark),
 		ActivePage:       core.NewSignal(cx, initPage),
@@ -185,15 +188,19 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		CaptureSession:   NewCaptureOverlayState(cx),
 	}
 
-	// Keep IsDark in sync when following system appearance.
+	// Keep IsDark in sync when following system appearance, and propagate theme to native Capture/Pin panels.
 	cx.Effect(func() {
 		a := c.Appearance.Get()
+		dark := cx.Dark()
 		if a == core.AppearanceDark {
-			c.IsDark.Set(true)
+			dark = true
 		} else if a == core.AppearanceLight {
-			c.IsDark.Set(false)
-		} else {
-			c.IsDark.Set(cx.Dark())
+			dark = false
+		}
+		c.IsDark.Set(dark)
+		if !opts.SkipTray {
+			sysbridge.CaptureOverlaySetDark(dark)
+			sysbridge.PinSetAllDark(dark)
 		}
 	})
 
@@ -279,9 +286,11 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.ExpandGroup(opts.InitialExpand)
 	}
 
-	// Register global hotkeys when running in real desktop mode (not headless tests).
+	// Register global hotkeys & start native Capture/Pin event poller in real desktop mode.
+	var stopCapturePoll func()
 	if !opts.SkipTray {
 		c.registerGlobalHotkeys(cx)
+		stopCapturePoll = c.startNativeCapturePoller(cx)
 	}
 
 	c.watcher = config.NewWatcher(opts.ConfigPath, 400*time.Millisecond,
@@ -317,6 +326,13 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 
 	cx.Cleanup(func() {
 		close(stopPoll)
+		if stopCapturePoll != nil {
+			stopCapturePoll()
+		}
+		if !opts.SkipTray {
+			sysbridge.CaptureOverlayClose()
+			sysbridge.PinCloseAll()
+		}
 		c.mu.Lock()
 		if c.trialTimer != nil {
 			c.trialTimer.Stop()

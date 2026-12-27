@@ -1219,6 +1219,53 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 				Content: "轻量极速：框选、画标注、一键复制保存，或直接钉在桌面对照参考。",
 				StyleFunc: func() core.Style { return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 			},
+			core.Show{
+				When: func() bool { return !ctrl.CaptureStatus.Get().ScreenCaptureAccess },
+				Then: func(*core.Scope) core.Node {
+					return hstackDyn(
+						func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{
+								Padding:        core.Symmetric(9, 12),
+								CornerRadius:   10,
+								Background:     p.SoftFill(p.AccentAmber),
+								BorderWidth:    1,
+								BorderColor:    p.SoftBorder(p.AccentAmber),
+								AlignItems:     core.AlignCenter,
+								JustifyContent: core.JustifySpaceBetween,
+								Gap:            10,
+							}
+						},
+						core.Text{
+							Content: "尚未授予 macOS「屏幕录制」权限，开启后可瞬时冻结屏幕并精准框选。",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							},
+						},
+						core.View{
+							TestID: "btn-grant-screen-capture",
+							StyleFunc: func() core.Style {
+								p := paletteFor(ctrl.IsDark.Get())
+								return core.Style{
+									Height:         core.Pt(26),
+									Padding:        core.Symmetric(0, 10),
+									CornerRadius:   7,
+									Background:     p.AccentAmber,
+									AlignItems:     core.AlignCenter,
+									JustifyContent: core.JustifyCenter,
+								}
+							},
+							OnPress: func(core.PressEvent) { ctrl.RequestScreenCapturePermission() },
+							Children: []core.Node{
+								core.Text{
+									Content: "前往授权",
+									Style:   core.Style{FontSize: 11, FontWeight: core.FontWeightBold, Color: core.RGB(0x0B101B)},
+								},
+							},
+						},
+					)
+				},
+			},
 		),
 
 		// 3 Hotkey rows
@@ -1397,7 +1444,10 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 												core.Style{Gap: 2, MinWidth: core.Pt(0)},
 												core.Text{Content: item.Title, StyleFunc: func() core.Style { return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text} }},
 												core.Text{
-													Content: fmt.Sprintf("%d×%d · %d%% · %s", item.Width, item.Height, item.ScalePct, boolText(item.Visible, "置顶", "已隐藏")),
+													ContentFunc: func() string {
+														it := itemFn()
+														return fmt.Sprintf("%d×%d · %d%% · %s", it.Width, it.Height, it.ScalePct, boolText(it.Visible, "置顶", "已隐藏"))
+													},
 													StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 												},
 											),

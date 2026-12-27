@@ -1,15 +1,138 @@
 package capture_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/GrinZero/tuck/internal/config"
 	"github.com/GrinZero/tuck/internal/plugin"
 	"github.com/GrinZero/tuck/internal/plugins/capture"
 )
+
+func TestCaptureSelectionStateMachineWindowSnapHandlesAndNudge(t *testing.T) {
+	windows := []capture.WindowBounds{
+		{Owner: "Safari", Title: "Docs", X: 120, Y: 80, Width: 900, Height: 620},
+		{Owner: "Finder", Title: "Desktop", X: 50, Y: 40, Width: 1200, Height: 800},
+		// Partially off-screen window to test screen clamping
+		{Owner: "Terminal", Title: "Edge", X: 1400, Y: 900, Width: 600, Height: 400},
+	}
+
+	sess := capture.NewSelectionSession(0, 0, 1728, 1117, windows, true)
+	if sess.Phase != capture.PhaseSelecting {
+		t.Fatalf("initial phase = %s, want selecting", sess.Phase)
+	}
+
+	// 1. Hover over Safari (topmost) -> single click snaps to Safari window
+	sess.OnMouseMove(300, 200)
+	if !sess.HasHoverWindow || sess.HoveredWindow.Owner != "Safari" {
+		t.Fatalf("expected Safari hover snap, got has=%v owner=%q", sess.HasHoverWindow, sess.HoveredWindow.Owner)
+	}
+	sess.OnMouseDown(300, 200)
+	if !sess.OnMouseUp(301, 201) {
+		t.Fatalf("single click should lock snapped Safari window")
+	}
+	if sess.Phase != capture.PhaseSelected {
+		t.Fatalf("phase after snap click = %s, want selected", sess.Phase)
+	}
+	if sess.Selection != (capture.FloatRect{X: 120, Y: 80, W: 900, H: 620}) {
+		t.Fatalf("unexpected snapped rect: %+v", sess.Selection)
+	}
+
+	// 2. Click outside -> reverse drag (bottom-right to top-left) creates normalized free selection
+	sess.OnMouseDown(1500, 900)
+	sess.OnMouseMove(1100, 600)
+	if !sess.OnMouseUp(1100, 600) {
+		t.Fatalf("reverse drag should lock selection")
+	}
+	if sess.Selection != (capture.FloatRect{X: 1100, Y: 600, W: 400, H: 300}) {
+		t.Fatalf("reverse drag rect = %+v, want {1100 600 400 300}", sess.Selection)
+	}
+
+	// 3. Drag interior to move + clamp to screen edge
+	sess.OnMouseDown(1200, 700)
+	sess.OnMouseMove(1800, 1200)
+	sess.OnMouseUp(1800, 1200)
+	if sess.Selection.X != 1728-400 || sess.Selection.Y != 1117-300 || sess.Selection.W != 400 || sess.Selection.H != 300 {
+		t.Fatalf("clamped move rect = %+v", sess.Selection)
+	}
+
+	// 4. All 8 handles hit-test accurately
+	for _, h := range capture.AllHandles {
+		pt := capture.HandlePoint(sess.Selection, h)
+		got := capture.HitTestSelection(sess.Selection, pt.X, pt.Y, 9.0)
+		if got != h {
+			t.Fatalf("HitTestSelection(%s) at (%.1f, %.1f) = %s", h, pt.X, pt.Y, got)
+		}
+	}
+
+	// 5. Resize NW handle past SE corner -> normalizes flipped edges cleanly
+	orig := capture.FloatRect{X: 200, Y: 200, W: 100, H: 80}
+	flipped := capture.ResizeRectFromHandle(orig, capture.HandleNW, 400, 350, 1728, 1117)
+	if flipped != (capture.FloatRect{X: 300, Y: 280, W: 100, H: 70}) {
+		t.Fatalf("flipped NW resize = %+v, want {300 280 100 70}", flipped)
+	}
+
+	// 6. Drag SE handle via session
+	sess.Selection = capture.FloatRect{X: 100, Y: 100, W: 200, H: 150}
+	sess.Phase = capture.PhaseSelected
+	sePt := capture.HandlePoint(sess.Selection, capture.HandleSE)
+	sess.OnMouseDown(sePt.X, sePt.Y)
+	sess.OnMouseMove(sePt.X+50, sePt.Y+40)
+	sess.OnMouseUp(sePt.X+50, sePt.Y+40)
+	if sess.Selection != (capture.FloatRect{X: 100, Y: 100, W: 250, H: 190}) {
+		t.Fatalf("SE handle resize rect = %+v, want {100 100 250 190}", sess.Selection)
+	}
+
+	// 7. 1px precision keyboard nudge & edge clamp
+	if !sess.Nudge(-1, 1) {
+		t.Fatalf("expected Nudge to succeed in PhaseSelected")
+	}
+	if sess.Selection.X != 99 || sess.Selection.Y != 101 {
+		t.Fatalf("after 1px nudge = %+v, want X=99 Y=101", sess.Selection)
+	}
+	sess.Nudge(-5000, -5000)
+	if sess.Selection.X != 0 || sess.Selection.Y != 0 {
+		t.Fatalf("nudge should clamp at (0, 0), got %+v", sess.Selection)
+	}
+
+	// 8. Off-screen window snap clamps cleanly inside screen
+	_, edgeRect, ok := capture.FindSnapWindowOnScreen(windows, 0, 0, 1728, 1117, 1500, 950)
+	if !ok {
+		t.Fatalf("expected edge Terminal window snap")
+	}
+	if edgeRect != (capture.FloatRect{X: 1400, Y: 900, W: 328, H: 217}) {
+		t.Fatalf("clamped edge window rect = %+v", edgeRect)
+	}
+}
+
+func TestRetinaCoordinateMappingAndColorFormatting(t *testing.T) {
+	// 2x Retina 1728x1117 -> 3456x2234 zero-offset check
+	sel := capture.FloatRect{X: 123, Y: 45, W: 400, H: 250}
+	px := capture.LogicalRectToPixelRect(sel, 2.0, 3456, 2234)
+	if px != (capture.Rect2D{X: 246, Y: 90, W: 800, H: 500}) {
+		t.Fatalf("2x Retina pixel rect = %+v, want {246 90 800 500}", px)
+	}
+
+	// Edge clamping on out-of-bounds logical rect
+	edge := capture.LogicalRectToPixelRect(capture.FloatRect{X: 1700, Y: 1100, W: 200, H: 200}, 2.0, 3456, 2234)
+	if edge.X+edge.W > 3456 || edge.Y+edge.H > 2234 || edge.W <= 0 || edge.H <= 0 {
+		t.Fatalf("edge pixel rect out of bounds: %+v", edge)
+	}
+
+	if got := capture.FormatHexColor(0x4C, 0xC9, 0xFF); got != "#4CC9FF" {
+		t.Fatalf("FormatHexColor = %q", got)
+	}
+	if got := capture.FormatRGBColor(76, 201, 255); got != "rgb(76, 201, 255)" {
+		t.Fatalf("FormatRGBColor = %q", got)
+	}
+}
 
 func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 	// QA Fix #4: 6th swatch must be high-contrast in both Dark and Light
@@ -19,7 +142,7 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 		t.Fatalf("unexpected 6th swatch colors: dark=%s light=%s", darkSwatches[5], lightSwatches[5])
 	}
 
-	// Annotation stack with all 7 tools + Undo/Redo
+	// Annotation stack with all 7 tools + multi-digit numbered badges + Undo/Redo
 	stack := capture.NewAnnotationStack()
 	tools := []capture.ToolKind{
 		capture.ToolRect, capture.ToolEllipse, capture.ToolArrow,
@@ -33,22 +156,45 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 			Start:       capture.Point2D{X: 20, Y: 20},
 			End:         capture.Point2D{X: 160, Y: 100},
 			Points:      []capture.Point2D{{X: 20, Y: 20}, {X: 80, Y: 60}, {X: 140, Y: 90}},
-			Text:        "测试标注",
+			Text:        "HELLO 123",
 		})
 	}
-	if len(stack.Items) != 7 {
-		t.Fatalf("expected 7 annotations, got %d", len(stack.Items))
+	// Add a 10th badge to ensure two-digit numerals render cleanly
+	stack.Add(capture.Annotation{
+		Tool:     capture.ToolNumber,
+		ColorHex: "#4CC9FF",
+		Start:    capture.Point2D{X: 260, Y: 80},
+		Number:   12,
+	})
+	if len(stack.Items) != 8 {
+		t.Fatalf("expected 8 annotations, got %d", len(stack.Items))
 	}
-	if !stack.Undo() || len(stack.Items) != 6 {
+	if !stack.Undo() || len(stack.Items) != 7 {
 		t.Fatalf("Undo failed")
 	}
-	if !stack.Redo() || len(stack.Items) != 7 {
+	if !stack.Redo() || len(stack.Items) != 8 {
 		t.Fatalf("Redo failed")
 	}
 
-	// Raster rendering produces valid PNG & JPG
-	base := capture.GeneratePreviewCanvas(420, 260, true)
-	out := capture.RenderAnnotatedImage(base, capture.Rect2D{X: 0, Y: 0, W: 420, H: 260}, stack.Items)
+	// Verify 2x Retina scaled raster rendering modifies pixels vs unannotated base
+	base := image.NewRGBA(image.Rect(0, 0, 840, 520))
+	for y := 0; y < 520; y++ {
+		for x := 0; x < 840; x++ {
+			base.SetRGBA(x, y, color.RGBA{R: uint8(x % 255), G: uint8(y % 255), B: 90, A: 255})
+		}
+	}
+	plain := capture.RenderAnnotatedImageScaled(base, capture.Rect2D{X: 0, Y: 0, W: 840, H: 520}, nil, 2.0)
+	out := capture.RenderAnnotatedImageScaled(base, capture.Rect2D{X: 0, Y: 0, W: 840, H: 520}, stack.Items, 2.0)
+	diffPixels := 0
+	for i := 0; i < len(out.Pix); i += 4 {
+		if out.Pix[i] != plain.Pix[i] || out.Pix[i+1] != plain.Pix[i+1] || out.Pix[i+2] != plain.Pix[i+2] {
+			diffPixels++
+		}
+	}
+	if diffPixels < 1500 {
+		t.Fatalf("expected significant annotated pixel diff across 7 tools, got %d", diffPixels)
+	}
+
 	pngBytes, err := capture.EncodeImage(out, "png")
 	if err != nil || len(pngBytes) < 100 {
 		t.Fatalf("EncodeImage PNG failed: err=%v len=%d", err, len(pngBytes))
@@ -58,7 +204,7 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 		t.Fatalf("EncodeImage JPG failed: err=%v len=%d", err, len(jpgBytes))
 	}
 
-	// Plugin Pin lifecycle & file save
+	// Plugin Pin lifecycle, SavePNGBytes, & in-place Pin placement
 	p := capture.New(plugin.HostCallbacks{})
 	defer func() { _ = p.Close() }()
 	_ = p.Activate()
@@ -71,17 +217,29 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 		t.Fatalf("ApplyConfig: %v", err)
 	}
 
-	savedPath, err := p.SaveImage(out)
+	savedPath, err := p.SavePNGBytes(pngBytes)
 	if err != nil {
-		t.Fatalf("SaveImage: %v", err)
+		t.Fatalf("SavePNGBytes: %v", err)
 	}
-	if _, err := os.Stat(savedPath); err != nil {
-		t.Fatalf("saved screenshot missing: %v", err)
+	savedRaw, err := os.ReadFile(savedPath)
+	if err != nil || len(savedRaw) < 100 {
+		t.Fatalf("saved screenshot invalid: err=%v len=%d", err, len(savedRaw))
+	}
+	decodedCfg, err := png.DecodeConfig(bytes.NewReader(savedRaw))
+	if err != nil || decodedCfg.Width != 840 || decodedCfg.Height != 520 {
+		t.Fatalf("saved PNG dims = %dx%d err=%v, want 840x520", decodedCfg.Width, decodedCfg.Height, err)
 	}
 
-	pin, err := p.AddPin("测试贴图", out)
+	pin, err := p.AddPinFromPNG("Safari 贴图", pngBytes, 420, 260, 120, 240, true)
 	if err != nil || pin.ID == "" {
-		t.Fatalf("AddPin failed: %v", err)
+		t.Fatalf("AddPinFromPNG failed: %v", err)
+	}
+	if !pin.HasOrigin || pin.ScreenX != 120 || pin.ScreenY != 240 || pin.Width != 420 || pin.PixelW != 840 {
+		t.Fatalf("pin metadata mismatch: %+v", pin)
+	}
+	p.SetPinScaleAndOpacity(pin.ID, 150, 75)
+	if st := p.Status(); st.Pins[0].ScalePct != 150 || st.Pins[0].OpacityPct != 75 {
+		t.Fatalf("SetPinScaleAndOpacity mismatch: %+v", st.Pins[0])
 	}
 	if got := p.AdjustPinScale(pin.ID, 500); got != 400 {
 		t.Fatalf("scale upper clamp = %d want 400", got)
@@ -89,8 +247,8 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 	if got := p.AdjustPinScale(pin.ID, -500); got != 25 {
 		t.Fatalf("scale lower clamp = %d want 25", got)
 	}
-	if got := p.CyclePinOpacity(pin.ID, 0); got != 80 {
-		t.Fatalf("opacity cycle = %d want 80", got)
+	if got := p.CyclePinOpacity(pin.ID, 0); got != 55 {
+		t.Fatalf("opacity cycle from 75 = %d want 55", got)
 	}
 	if hidden := p.ToggleAllPinsVisibility(); !hidden || p.Status().VisiblePinCount() != 0 {
 		t.Fatalf("expected all pins hidden, got hidden=%v visible=%d", hidden, p.Status().VisiblePinCount())
@@ -101,5 +259,20 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 	p.RemovePin(pin.ID)
 	if len(p.Status().Pins) != 0 {
 		t.Fatalf("expected 0 pins after RemovePin")
+	}
+
+	// Real macOS NSPasteboard PNG round-trip check
+	if runtime.GOOS == "darwin" {
+		if err := capture.CopyPNGToClipboard(pngBytes); err != nil {
+			t.Fatalf("CopyPNGToClipboard: %v", err)
+		}
+		gotPB, err := capture.ReadPNGFromClipboard()
+		if err != nil || len(gotPB) < 100 {
+			t.Fatalf("ReadPNGFromClipboard failed: err=%v len=%d", err, len(gotPB))
+		}
+		pbCfg, err := png.DecodeConfig(bytes.NewReader(gotPB))
+		if err != nil || pbCfg.Width != 840 || pbCfg.Height != 520 {
+			t.Fatalf("clipboard PNG dims = %dx%d err=%v, want 840x520", pbCfg.Width, pbCfg.Height, err)
+		}
 	}
 }

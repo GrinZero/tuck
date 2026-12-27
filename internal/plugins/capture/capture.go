@@ -31,9 +31,14 @@ type WindowBounds struct {
 type PinItem struct {
 	ID         string    `json:"id"`
 	Title      string    `json:"title"`
-	Width      int       `json:"width"`
-	Height     int       `json:"height"`
-	ScalePct   int       `json:"scale_pct"`   // 25 .. 400
+	Width      int       `json:"width"`      // logical width in points
+	Height     int       `json:"height"`     // logical height in points
+	PixelW     int       `json:"pixel_w"`    // backing pixel width
+	PixelH     int       `json:"pixel_h"`    // backing pixel height
+	ScreenX    float64   `json:"screen_x"`   // initial AppKit screen origin X (when HasOrigin)
+	ScreenY    float64   `json:"screen_y"`   // initial AppKit screen origin Y (when HasOrigin)
+	HasOrigin  bool      `json:"has_origin"` // true when pinned directly from screen selection
+	ScalePct   int       `json:"scale_pct"`  // 25 .. 400
 	OpacityPct int       `json:"opacity_pct"` // 20 .. 100
 	Visible    bool      `json:"visible"`
 	CreatedAt  time.Time `json:"created_at"`
@@ -222,6 +227,26 @@ func (p *Plugin) AddPin(title string, img image.Image) (PinItem, error) {
 		return PinItem{}, err
 	}
 	b := img.Bounds()
+	return p.AddPinFromPNG(title, raw, b.Dx(), b.Dy(), 0, 0, false)
+}
+
+// AddPinFromPNG creates and stores a new desktop pin directly from encoded PNG bytes,
+// preserving exact logical points and optional on-screen selection placement.
+func (p *Plugin) AddPinFromPNG(title string, raw []byte, logicalW, logicalH int, screenX, screenY float64, hasOrigin bool) (PinItem, error) {
+	if len(raw) == 0 {
+		return PinItem{}, fmt.Errorf("empty pin PNG data")
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	pixelW, pixelH := logicalW, logicalH
+	if err == nil && cfg.Width > 0 && cfg.Height > 0 {
+		pixelW, pixelH = cfg.Width, cfg.Height
+	}
+	if logicalW <= 0 {
+		logicalW = pixelW
+	}
+	if logicalH <= 0 {
+		logicalH = pixelH
+	}
 	p.mu.Lock()
 	seq := p.nextPinSeq
 	p.nextPinSeq++
@@ -231,13 +256,18 @@ func (p *Plugin) AddPin(title string, img image.Image) (PinItem, error) {
 	item := PinItem{
 		ID:         fmt.Sprintf("pin-%d", seq),
 		Title:      title,
-		Width:      b.Dx(),
-		Height:     b.Dy(),
+		Width:      logicalW,
+		Height:     logicalH,
+		PixelW:     pixelW,
+		PixelH:     pixelH,
+		ScreenX:    screenX,
+		ScreenY:    screenY,
+		HasOrigin:  hasOrigin,
 		ScalePct:   100,
 		OpacityPct: 100,
 		Visible:    true,
 		CreatedAt:  time.Now(),
-		PNGData:    raw,
+		PNGData:    append([]byte(nil), raw...),
 	}
 	p.pins = append([]PinItem{item}, p.pins...)
 	p.pinsHidden = false
@@ -245,6 +275,29 @@ func (p *Plugin) AddPin(title string, img image.Image) (PinItem, error) {
 	p.mu.Unlock()
 	p.notify()
 	return item, nil
+}
+
+// SetPinScaleAndOpacity updates a pin's exact zoom/opacity from native window gestures without feedback loops.
+func (p *Plugin) SetPinScaleAndOpacity(id string, scalePct, opacityPct int) {
+	p.mu.Lock()
+	changed := false
+	for i := range p.pins {
+		if p.pins[i].ID == id {
+			if scalePct >= 25 && scalePct <= 400 && p.pins[i].ScalePct != scalePct {
+				p.pins[i].ScalePct = scalePct
+				changed = true
+			}
+			if opacityPct >= 20 && opacityPct <= 100 && p.pins[i].OpacityPct != opacityPct {
+				p.pins[i].OpacityPct = opacityPct
+				changed = true
+			}
+			break
+		}
+	}
+	p.mu.Unlock()
+	if changed {
+		p.notify()
+	}
 }
 
 // RemovePin closes and deletes a desktop pin by ID.
@@ -388,6 +441,74 @@ func (p *Plugin) CopyPinByID(id string) error {
 	p.mu.Unlock()
 	p.notify()
 	return nil
+}
+
+// CopyPNGBytesToClipboard writes pre-encoded PNG bytes directly into NSPasteboard.
+func (p *Plugin) CopyPNGBytesToClipboard(raw []byte) error {
+	if err := CopyPNGToClipboard(raw); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.lastNotice = "已复制标注截图到剪贴板"
+	p.mu.Unlock()
+	p.notify()
+	return nil
+}
+
+// SavePNGBytes writes pre-encoded PNG bytes (converting to JPG if configured) to SaveDir.
+func (p *Plugin) SavePNGBytes(pngRaw []byte) (string, error) {
+	if len(pngRaw) == 0 {
+		return "", fmt.Errorf("empty screenshot data")
+	}
+	p.mu.Lock()
+	saveDir := p.cfg.SaveDir
+	format := p.cfg.SaveFormat
+	p.mu.Unlock()
+
+	if saveDir == "" {
+		saveDir = brand.DefaultScreenshotsDir()
+	}
+	if err := os.MkdirAll(saveDir, 0o755); err != nil {
+		return "", fmt.Errorf("create screenshots dir: %w", err)
+	}
+	ext := "png"
+	outBytes := pngRaw
+	if format == "jpg" {
+		ext = "jpg"
+		if decoded, err := png.Decode(bytes.NewReader(pngRaw)); err == nil {
+			if encoded, encErr := EncodeImage(decoded, "jpg"); encErr == nil {
+				outBytes = encoded
+			}
+		}
+	}
+	name := fmt.Sprintf("Tuck-%s.%s", time.Now().Format("20060102-150405"), ext)
+	fullPath := filepath.Join(saveDir, name)
+	if err := os.WriteFile(fullPath, outBytes, 0o644); err != nil {
+		return "", err
+	}
+	p.mu.Lock()
+	p.lastSavedPath = fullPath
+	p.lastNotice = "已保存至 " + name
+	p.mu.Unlock()
+	p.notify()
+	return fullPath, nil
+}
+
+// SavePinByID saves an existing pin's image to SaveDir.
+func (p *Plugin) SavePinByID(id string) (string, error) {
+	p.mu.Lock()
+	var raw []byte
+	for _, it := range p.pins {
+		if it.ID == id {
+			raw = it.PNGData
+			break
+		}
+	}
+	p.mu.Unlock()
+	if len(raw) == 0 {
+		return "", fmt.Errorf("pin %s not found", id)
+	}
+	return p.SavePNGBytes(raw)
 }
 
 // SaveImage writes the annotated image to SaveDir using the configured format (png/jpg).

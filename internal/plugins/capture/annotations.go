@@ -158,6 +158,15 @@ func ParseHexColor(hex string) color.RGBA {
 
 // RenderAnnotatedImage crops baseImg to region (if non-empty) and renders all annotations onto an RGBA image.
 func RenderAnnotatedImage(baseImg image.Image, region Rect2D, annotations []Annotation) *image.RGBA {
+	return RenderAnnotatedImageScaled(baseImg, region, annotations, 1.0)
+}
+
+// RenderAnnotatedImageScaled crops baseImg to pixel region and renders logical-coordinate annotations
+// scaled by backingScale (e.g. 2.0 on Retina displays) so exported bitmaps match live display pixels 1:1.
+func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations []Annotation, scale float64) *image.RGBA {
+	if scale <= 0 {
+		scale = 1.0
+	}
 	if baseImg == nil {
 		w, h := region.W, region.H
 		if w <= 0 {
@@ -181,35 +190,40 @@ func RenderAnnotatedImage(baseImg image.Image, region Rect2D, annotations []Anno
 	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
 	draw.Draw(dst, dst.Bounds(), baseImg, crop.Min, draw.Src)
 
+	scalePt := func(pt Point2D) Point2D {
+		return Point2D{X: pt.X * scale, Y: pt.Y * scale}
+	}
+
 	for _, a := range annotations {
 		col := ParseHexColor(a.ColorHex)
 		sw := a.StrokeWidth
 		if sw <= 0 {
 			sw = 3.0
 		}
+		swPx := sw * scale
+		start := scalePt(a.Start)
+		end := scalePt(a.End)
 		switch a.Tool {
 		case ToolMosaic:
-			applyMosaic(dst, a.Start, a.End, int(math.Max(8, sw*3.5)))
+			applyMosaic(dst, start, end, int(math.Max(8*scale, swPx*3.5)))
 		case ToolRect:
-			drawRectStroke(dst, a.Start, a.End, sw, col)
+			drawRectStroke(dst, start, end, swPx, col)
 		case ToolEllipse:
-			drawEllipseStroke(dst, a.Start, a.End, sw, col)
+			drawEllipseStroke(dst, start, end, swPx, col)
 		case ToolArrow:
-			drawArrow(dst, a.Start, a.End, sw, col)
+			drawArrow(dst, start, end, swPx, col)
 		case ToolPen:
 			pts := a.Points
 			if len(pts) < 2 {
 				pts = []Point2D{a.Start, a.End}
 			}
 			for i := 1; i < len(pts); i++ {
-				drawThickLine(dst, pts[i-1], pts[i], sw, col)
+				drawThickLine(dst, scalePt(pts[i-1]), scalePt(pts[i]), swPx, col)
 			}
 		case ToolNumber:
-			drawNumberBadge(dst, a.Start, a.Number, col)
+			drawNumberBadgeScaled(dst, start, a.Number, col, scale)
 		case ToolText:
-			// Draw a crisp rounded pill callout at a.Start (text glyph rendering is drawn live in Canvas;
-			// in exported raster we place a clean accent pill marker).
-			drawTextPillMarker(dst, a.Start, len([]rune(a.Text)), col)
+			drawTextAnnotation(dst, start, a.Text, swPx, col, scale)
 		}
 	}
 	return dst
@@ -420,38 +434,144 @@ func applyMosaic(img *image.RGBA, p0, p1 Point2D, block int) {
 }
 
 func drawNumberBadge(img *image.RGBA, center Point2D, num int, c color.RGBA) {
-	drawFilledCircle(img, center.X, center.Y, 13, color.RGBA{255, 255, 255, 255})
-	drawFilledCircle(img, center.X, center.Y, 11.5, c)
-	// Draw minimal crisp vector numeral (1..9) inside the badge
+	drawNumberBadgeScaled(img, center, num, c, 1.0)
+}
+
+func drawNumberBadgeScaled(img *image.RGBA, center Point2D, num int, c color.RGBA, scale float64) {
+	if num < 1 {
+		num = 1
+	}
+	rOuter := 13.0 * scale
+	rInner := 11.2 * scale
+	drawFilledCircle(img, center.X, center.Y, rOuter, color.RGBA{255, 255, 255, 255})
+	drawFilledCircle(img, center.X, center.Y, rInner, c)
+
 	fg := color.RGBA{255, 255, 255, 255}
-	cx, cy := center.X, center.Y
-	switch num % 10 {
-	case 1:
-		drawThickLine(img, Point2D{cx, cy - 5}, Point2D{cx, cy + 5}, 2.2, fg)
-		drawThickLine(img, Point2D{cx - 2.5, cy - 2.5}, Point2D{cx, cy - 5}, 2.0, fg)
-	case 2:
-		drawThickLine(img, Point2D{cx - 3.5, cy - 4}, Point2D{cx + 3.5, cy - 4}, 2.0, fg)
-		drawThickLine(img, Point2D{cx + 3.5, cy - 4}, Point2D{cx + 3.5, cy}, 2.0, fg)
-		drawThickLine(img, Point2D{cx + 3.5, cy}, Point2D{cx - 3.5, cy + 4.5}, 2.0, fg)
-		drawThickLine(img, Point2D{cx - 3.5, cy + 4.5}, Point2D{cx + 3.5, cy + 4.5}, 2.0, fg)
-	case 3:
-		drawThickLine(img, Point2D{cx - 3.5, cy - 4.5}, Point2D{cx + 3.5, cy - 4.5}, 2.0, fg)
-		drawThickLine(img, Point2D{cx - 2, cy}, Point2D{cx + 3.5, cy}, 2.0, fg)
-		drawThickLine(img, Point2D{cx - 3.5, cy + 4.5}, Point2D{cx + 3.5, cy + 4.5}, 2.0, fg)
-		drawThickLine(img, Point2D{cx + 3.5, cy - 4.5}, Point2D{cx + 3.5, cy + 4.5}, 2.0, fg)
-	default:
-		drawFilledCircle(img, cx, cy, 3.2, fg)
+	// If badge fill is very light (e.g. #F8FAFC), use dark numeral ink for high contrast.
+	luma := 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
+	if luma > 205 {
+		fg = color.RGBA{0x1E, 0x29, 0x3B, 0xFF}
+	}
+
+	label := strconv.Itoa(num)
+	px := max(1, int(math.Round(1.8*scale)))
+	if len(label) >= 2 {
+		px = max(1, int(math.Round(1.4*scale)))
+	}
+	charW := 5 * px
+	gap := px
+	totalW := len(label)*charW + (len(label)-1)*gap
+	charH := 7 * px
+	startX := int(math.Round(center.X)) - totalW/2
+	startY := int(math.Round(center.Y)) - charH/2
+	for i, ch := range label {
+		drawBitmapGlyph5x7(img, startX+i*(charW+gap), startY, ch, px, fg)
 	}
 }
 
-func drawTextPillMarker(img *image.RGBA, origin Point2D, runeCount int, c color.RGBA) {
-	if runeCount < 4 {
-		runeCount = 6
+func drawTextAnnotation(img *image.RGBA, origin Point2D, text string, strokeWidthPx float64, c color.RGBA, scale float64) {
+	txt := strings.TrimSpace(text)
+	if txt == "" {
+		return
 	}
-	w := float64(min(220, runeCount*12+24))
-	h := 26.0
-	x0, y0 := int(origin.X), int(origin.Y)
-	r := image.Rect(x0, y0, x0+int(w), y0+int(h))
-	draw.Draw(img, r, &image.Uniform{c}, image.Point{}, draw.Src)
+	px := max(2, int(math.Round((strokeWidthPx/1.5)*0.9)))
+	if px < int(math.Round(2*scale)) {
+		px = max(2, int(math.Round(2*scale)))
+	}
+	runes := []rune(txt)
+	charW := 5 * px
+	gap := max(1, px)
+	charH := 7 * px
+	padX := 8 * px / 2
+	padY := 5 * px / 2
+	totalW := len(runes)*charW + max(0, len(runes)-1)*gap
+
+	// Subtle dark backdrop pill for readability over bright or noisy screenshots.
+	x0 := int(math.Round(origin.X))
+	y0 := int(math.Round(origin.Y))
+	bg := color.RGBA{0x0D, 0x13, 0x22, 0xD8}
+	luma := 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
+	if luma < 75 {
+		bg = color.RGBA{0xF8, 0xFA, 0xFC, 0xE6}
+	}
+	for y := y0; y < y0+charH+padY*2; y++ {
+		for x := x0; x < x0+totalW+padX*2; x++ {
+			blendPixel(img, x, y, bg, float64(bg.A)/255.0)
+		}
+	}
+	gx := x0 + padX
+	gy := y0 + padY
+	for i, r := range runes {
+		drawBitmapGlyph5x7(img, gx+i*(charW+gap), gy, r, px, c)
+	}
 	_ = fmt.Sprintf("")
+}
+
+var bitmapFont5x7 = map[rune][7]uint8{
+	'0': {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+	'1': {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+	'2': {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F},
+	'3': {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E},
+	'4': {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+	'5': {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+	'6': {0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E},
+	'7': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+	'8': {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+	'9': {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E},
+	'A': {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'B': {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
+	'C': {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},
+	'D': {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C},
+	'E': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
+	'F': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},
+	'G': {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},
+	'H': {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'I': {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},
+	'J': {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C},
+	'K': {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},
+	'L': {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
+	'M': {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+	'N': {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
+	'O': {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+	'P': {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+	'Q': {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},
+	'R': {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},
+	'S': {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+	'T': {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
+	'U': {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+	'V': {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
+	'W': {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},
+	'X': {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+	'Y': {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
+	'Z': {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},
+	' ': {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+	'-': {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00},
+	':': {0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00},
+	'.': {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04},
+	'!': {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04},
+	'#': {0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00},
+}
+
+func drawBitmapGlyph5x7(img *image.RGBA, x0, y0 int, ch rune, px int, c color.RGBA) {
+	if ch >= 'a' && ch <= 'z' {
+		ch = ch - 'a' + 'A'
+	}
+	rows, ok := bitmapFont5x7[ch]
+	if !ok {
+		// Non-ASCII (e.g. CJK in Go headless fallback): render a crisp outlined glyph block.
+		rows = [7]uint8{0x1F, 0x11, 0x15, 0x15, 0x11, 0x1F, 0x00}
+	}
+	for r := 0; r < 7; r++ {
+		bits := rows[r]
+		for col := 0; col < 5; col++ {
+			if (bits & (1 << (4 - col))) == 0 {
+				continue
+			}
+			for dy := 0; dy < px; dy++ {
+				for dx := 0; dx < px; dx++ {
+					blendPixel(img, x0+col*px+dx, y0+r*px+dy, c, 1.0)
+				}
+			}
+		}
+	}
 }
