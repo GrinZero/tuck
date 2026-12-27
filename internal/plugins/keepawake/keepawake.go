@@ -254,10 +254,16 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	cfg := p.cfg
 	// Check low battery protection before acquiring assertion.
 	if cfg.LowBatteryDisable && pwr.HasBattery && !pwr.OnACPower && pwr.BatteryPercent > 0 && pwr.BatteryPercent < cfg.LowBatteryThreshold {
+		msg := fmt.Sprintf("当前电量 %d%% 低于阈值 %d%%，已暂停防休眠", pwr.BatteryPercent, cfg.LowBatteryThreshold)
 		p.lowBatteryTriggered = true
-		p.lastMessage = fmt.Sprintf("当前电量 %d%% 低于阈值 %d%%，已暂停防休眠", pwr.BatteryPercent, cfg.LowBatteryThreshold)
+		p.lastMessage = msg
+		listener := p.onStatusChange
+		wasActive := p.active
 		p.mu.Unlock()
-		p.Stop(p.lastMessage)
+		p.Stop(msg)
+		if !wasActive && listener != nil {
+			listener(p.Status())
+		}
 		return nil
 	}
 

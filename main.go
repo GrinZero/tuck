@@ -97,6 +97,8 @@ func main() {
 		initPage = uiapp.PageKeepAwake
 	case "sidechord":
 		initPage = uiapp.PageSideChord
+	case "mousedpi", "mouse-dpi":
+		initPage = uiapp.PageMouseDPI
 	}
 
 	initExpand := uiapp.GroupNone

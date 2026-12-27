@@ -19,6 +19,7 @@ typedef struct sc_tap_engine {
 
     bool live_requested;
     bool running;
+    bool stop_requested;
     pthread_t thread;
     CFRunLoopRef runloop;
     CFMachPortRef tap;
@@ -318,13 +319,15 @@ static void *tap_thread_main(void *arg) {
         eng->tap_source = src;
         eng->deadline_timer = timer;
         eng->last_error[0] = '\0';
+        bool already_stopped = eng->stop_requested;
         pthread_mutex_unlock(&eng->lock);
 
         CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
         CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
-
-        CFRunLoopRun();
+        if (!already_stopped) {
+            CGEventTapEnable(tap, true);
+            CFRunLoopRun();
+        }
 
         pthread_mutex_lock(&eng->lock);
         sc_fsm_reset(&eng->fsm, monotonic_ms());
@@ -360,6 +363,7 @@ void sc_tap_engine_stop(sc_tap_engine_t *eng) {
     if (!eng) return;
     pthread_mutex_lock(&eng->lock);
     bool was_running = eng->running;
+    eng->stop_requested = true;
     CFRunLoopRef rl = eng->runloop;
     pthread_t th = eng->thread;
     pthread_mutex_unlock(&eng->lock);
@@ -419,6 +423,7 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
         pthread_mutex_lock(&eng->lock);
         if (!eng->running) {
             eng->running = true;
+            eng->stop_requested = false;
             if (pthread_create(&eng->thread, NULL, tap_thread_main, eng) != 0) {
                 eng->running = false;
                 snprintf(eng->last_error, sizeof(eng->last_error), "failed to start event tap thread");
