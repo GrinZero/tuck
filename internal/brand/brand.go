@@ -12,7 +12,7 @@ const (
 	BundleID       = "dev.grinzero.tuck"
 	InstanceKey    = "dev.grinzero.tuck.singleton"
 	Version        = "0.1.0"
-	License        = "MIT"
+	License        = "AGPL-3.0"
 	ConfigDirName  = "tuck"
 	ConfigFileName = "config.json"
 

@@ -61,4 +61,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the dual-track plugin contr
 
 ## License
 
-[MIT](LICENSE)
+Copyright (C) 2026 Tuck Contributors.
+
+Tuck is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) (`SPDX-License-Identifier: AGPL-3.0-only`).
