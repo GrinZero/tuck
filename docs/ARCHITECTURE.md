@@ -1,6 +1,6 @@
 # Architecture & Plugin Authoring
 
-This document holds maintainer and plugin-author internals kept out of the top-level [README.md](../README.md).
+This document holds maintainer and plugin-author internals kept out of the top-level [README.md](../README.md) ([简体中文](../README.zh-CN.md)). For local development setup, CLI flags, and contribution guidelines, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Dual-Track Plugin Runtime
 
@@ -41,10 +41,10 @@ Brand metadata (`Tuck`, `dev.grinzero.tuck`, `~/.config/tuck/config.json`, `/tmp
 ## Build & Verification Commands
 
 ```sh
-# 1. Build plugin #1 (.dylib + SHA-256 manifest)
+# 1. Build all native plugins & system bridge (.dylib + SHA-256 manifests)
 ./scripts/build-plugins.sh
 
-# 2. Run all unit & nsgotest UI integration tests
+# 2. Run all unit, nsgotest UI integration, and documentation tests
 go test -v -count=1 ./...
 
 # 3. Package macOS arm64 Tuck.app bundle with embedded plugins
