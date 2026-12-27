@@ -16,6 +16,15 @@ const (
 	PageCapture   PageID = "capture"
 	PageKeepAwake PageID = "keepawake"
 	PageSideChord PageID = "sidechord"
+	PageMouseDPI  PageID = "mousedpi"
+)
+
+// WorkspaceTab identifies the active mouse sub-view (Side-Buttons vs Mouse DPI).
+type WorkspaceTab string
+
+const (
+	TabSideChord WorkspaceTab = "side-chord"
+	TabMouseDPI  WorkspaceTab = "mouse-dpi"
 )
 
 // StageMode maps a PageID to its corresponding 3D Tuck Whale stage prop mode.
@@ -27,7 +36,7 @@ func (p PageID) StageMode() whale3d.SceneMode {
 		return whale3d.SceneCapture
 	case PageKeepAwake:
 		return whale3d.SceneKeepAwake
-	case PageSideChord:
+	case PageSideChord, PageMouseDPI:
 		return whale3d.SceneSideChord
 	default:
 		return whale3d.SceneOverview
@@ -45,6 +54,7 @@ type LaunchOptions struct {
 	InitialAppearance core.Appearance // core.AppearanceSystem / Dark / Light
 	InitialPage       PageID          // Optional initial rail destination
 	InitialExpand     GroupID         // Optional initial expanded side-chord drawer group
+	InitialTab        WorkspaceTab    // Optional initial mouse tab (default TabSideChord)
 	DemoCaptureHUD    bool            // Open Capture Selection & Annotation HUD in isolated preview mode
 	DemoPin           bool            // Open a floating desktop Pin window on launch
 	ConflictStatus    safety.ConflictDaemonStatus
@@ -94,4 +104,44 @@ type SimResponse struct {
 	DryRun                  bool        `json:"dry_run"`
 	MiddleButtonPassthrough bool        `json:"middle_button_passthrough"`
 	Actions                 []SimAction `json:"actions"`
+}
+
+// DPIDevice mirrors one Logitech HID++ 2.0 mouse reported by plugin #2 (mouse-dpi).
+type DPIDevice struct {
+	DeviceKey      string `json:"device_key"`
+	ModelKey       string `json:"model_key"`
+	Product        string `json:"product"`
+	Manufacturer   string `json:"manufacturer"`
+	VendorIDHex    string `json:"vendor_id_hex"`
+	ProductIDHex   string `json:"product_id_hex"`
+	Transport      string `json:"transport"`
+	BatteryPercent *int   `json:"battery_percent,omitempty"`
+	IsM575         bool   `json:"is_m575"`
+	DeviceIndex    int    `json:"device_index"`
+	HIDPPSupported bool   `json:"hidpp_supported"`
+	FeatureIndex   int    `json:"feature_index"`
+	CurrentDPI     int    `json:"current_dpi"`
+	DefaultDPI     int    `json:"default_dpi"`
+	IsRange        bool   `json:"is_range"`
+	MinDPI         int    `json:"min_dpi"`
+	MaxDPI         int    `json:"max_dpi"`
+	Step           int    `json:"step"`
+	DiscreteDPIs   []int  `json:"discrete_dpis,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// DPIListResponse mirrors plugin #2's list_devices response JSON.
+type DPIListResponse struct {
+	Devices []DPIDevice `json:"devices"`
+}
+
+// DPISetResponse mirrors plugin #2's set_dpi response JSON.
+type DPISetResponse struct {
+	OK           bool       `json:"ok"`
+	RequestedDPI int        `json:"requested_dpi,omitempty"`
+	SnappedDPI   int        `json:"snapped_dpi,omitempty"`
+	AppliedDPI   int        `json:"applied_dpi,omitempty"`
+	PreviousDPI  int        `json:"previous_dpi,omitempty"`
+	Device       *DPIDevice `json:"device,omitempty"`
+	Error        string     `json:"error,omitempty"`
 }

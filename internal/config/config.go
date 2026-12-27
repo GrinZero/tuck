@@ -247,8 +247,8 @@ func (c *MenuBarConfig) Normalize() {
 // CaptureConfig configures the lightweight screenshot, annotation & pin plugin.
 type CaptureConfig struct {
 	Enabled          bool   `json:"enabled"`
-	RegionHotkey     string `json:"region_hotkey"` // e.g. "cmd+shift+a"
-	PinHotkey        string `json:"pin_hotkey"`    // e.g. "cmd+shift+p"
+	RegionHotkey     string `json:"region_hotkey"` // default: "f1"
+	PinHotkey        string `json:"pin_hotkey"`    // default: "f3"
 	TogglePinsHotkey string `json:"toggle_pins_hotkey"`
 	DefaultTool      string `json:"default_tool"` // rect, ellipse, arrow, pen, mosaic, text, number
 	DefaultColor     string `json:"default_color"`
@@ -262,8 +262,8 @@ type CaptureConfig struct {
 func DefaultCaptureConfig() CaptureConfig {
 	return CaptureConfig{
 		Enabled:          true,
-		RegionHotkey:     "cmd+shift+a",
-		PinHotkey:        "cmd+shift+p",
+		RegionHotkey:     "f1",
+		PinHotkey:        "f3",
 		TogglePinsHotkey: "cmd+shift+h",
 		DefaultTool:      "arrow",
 		DefaultColor:     "#FF5C72",
@@ -276,13 +276,16 @@ func DefaultCaptureConfig() CaptureConfig {
 
 // Normalize clamps and validates CaptureConfig fields.
 func (c *CaptureConfig) Normalize() {
-	if strings.TrimSpace(c.RegionHotkey) == "" {
-		c.RegionHotkey = "cmd+shift+a"
+	c.RegionHotkey = strings.ToLower(strings.TrimSpace(c.RegionHotkey))
+	if c.RegionHotkey == "" {
+		c.RegionHotkey = "f1"
 	}
-	if strings.TrimSpace(c.PinHotkey) == "" {
-		c.PinHotkey = "cmd+shift+p"
+	c.PinHotkey = strings.ToLower(strings.TrimSpace(c.PinHotkey))
+	if c.PinHotkey == "" {
+		c.PinHotkey = "f3"
 	}
-	if strings.TrimSpace(c.TogglePinsHotkey) == "" {
+	c.TogglePinsHotkey = strings.ToLower(strings.TrimSpace(c.TogglePinsHotkey))
+	if c.TogglePinsHotkey == "" {
 		c.TogglePinsHotkey = "cmd+shift+h"
 	}
 	switch c.DefaultTool {
@@ -349,6 +352,42 @@ func (c *KeepAwakeConfig) Normalize() {
 	}
 }
 
+// MouseDPIConfig configures the HID++ 2.0 hardware DPI controller plugin.
+type MouseDPIConfig struct {
+	Enabled           bool           `json:"enabled"`
+	AutoApplyOnLaunch bool           `json:"auto_apply_on_launch"`
+	PreferredDPI      map[string]int `json:"preferred_dpi,omitempty"`
+}
+
+// DefaultMouseDPIConfig returns the safe default DPI plugin configuration:
+// enabled for live hardware read/write, with auto-apply on startup OFF by default
+// so isolated runs never unexpectedly mutate hardware DPI.
+func DefaultMouseDPIConfig() MouseDPIConfig {
+	return MouseDPIConfig{
+		Enabled:           true,
+		AutoApplyOnLaunch: false,
+		PreferredDPI:      map[string]int{},
+	}
+}
+
+// Normalize ensures PreferredDPI is non-nil and removes out-of-range entries.
+func (c *MouseDPIConfig) Normalize() {
+	if c.PreferredDPI == nil {
+		c.PreferredDPI = map[string]int{}
+	}
+	for k, v := range c.PreferredDPI {
+		tk := strings.TrimSpace(k)
+		if tk == "" || v < 50 || v > 32000 {
+			delete(c.PreferredDPI, k)
+			continue
+		}
+		if tk != k {
+			delete(c.PreferredDPI, k)
+			c.PreferredDPI[tk] = v
+		}
+	}
+}
+
 // PluginRecord stores generic per-plugin enablement and raw JSON config.
 type PluginRecord struct {
 	Enabled bool            `json:"enabled"`
@@ -363,10 +402,10 @@ type AppConfig struct {
 	Plugins       map[string]PluginRecord `json:"plugins"`
 }
 
-// DefaultAppConfig constructs a ready-to-use default v3 configuration with all 4 built-in plugins.
+// DefaultAppConfig constructs a ready-to-use default v3 configuration with all built-in plugins.
 func DefaultAppConfig() AppConfig {
 	cfg := AppConfig{
-		SchemaVersion: 2,
+		SchemaVersion: 3,
 		LaunchHidden:  true,
 		ShowTrayTitle: true,
 		Plugins:       make(map[string]PluginRecord),
@@ -375,6 +414,7 @@ func DefaultAppConfig() AppConfig {
 	cfg.SetCapture(DefaultCaptureConfig())
 	cfg.SetKeepAwake(DefaultKeepAwakeConfig())
 	cfg.SetSideChord(DefaultSideChordConfig())
+	cfg.SetMouseDPI(DefaultMouseDPIConfig())
 	return cfg
 }
 
@@ -502,6 +542,37 @@ func (a *AppConfig) SetKeepAwake(kc KeepAwakeConfig) {
 	}
 }
 
+// MouseDPI extracts and normalizes the mouse-dpi plugin's configuration.
+func (a *AppConfig) MouseDPI() MouseDPIConfig {
+	md := DefaultMouseDPIConfig()
+	if a == nil || a.Plugins == nil {
+		return md
+	}
+	rec, ok := a.Plugins[brand.MouseDPIPluginID]
+	if !ok {
+		return md
+	}
+	if len(rec.Config) > 0 {
+		_ = json.Unmarshal(rec.Config, &md)
+	}
+	md.Enabled = rec.Enabled
+	md.Normalize()
+	return md
+}
+
+// SetMouseDPI writes the mouse-dpi plugin's configuration back into the generic map.
+func (a *AppConfig) SetMouseDPI(md MouseDPIConfig) {
+	md.Normalize()
+	if a.Plugins == nil {
+		a.Plugins = make(map[string]PluginRecord)
+	}
+	raw, _ := json.Marshal(md)
+	a.Plugins[brand.MouseDPIPluginID] = PluginRecord{
+		Enabled: md.Enabled,
+		Config:  raw,
+	}
+}
+
 // EnsureAndLoad reads config from path, creating defaults if missing.
 func EnsureAndLoad(path string) (AppConfig, error) {
 	data, err := os.ReadFile(path)
@@ -519,17 +590,29 @@ func EnsureAndLoad(path string) (AppConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return DefaultAppConfig(), fmt.Errorf("parse config %s: %w", path, err)
 	}
-	if cfg.SchemaVersion < 2 {
-		cfg.SchemaVersion = 2
+	migratedFromV2 := cfg.SchemaVersion < 3
+	if cfg.SchemaVersion < 3 {
+		cfg.SchemaVersion = 3
 	}
 	if cfg.Plugins == nil {
 		cfg.Plugins = make(map[string]PluginRecord)
 	}
-	// Ensure all 4 built-in plugin records are normalized & present.
+	// Ensure all built-in plugin records are normalized & present.
 	cfg.SetMenuBar(cfg.MenuBar())
-	cfg.SetCapture(cfg.Capture())
+	cc := cfg.Capture()
+	if migratedFromV2 {
+		// Upgrade untouched pre-v3 capture default hotkeys to F1 (Region) / F3 (Pin).
+		if strings.EqualFold(cc.RegionHotkey, "cmd+shift+a") {
+			cc.RegionHotkey = "f1"
+		}
+		if strings.EqualFold(cc.PinHotkey, "cmd+shift+p") {
+			cc.PinHotkey = "f3"
+		}
+	}
+	cfg.SetCapture(cc)
 	cfg.SetKeepAwake(cfg.KeepAwake())
 	cfg.SetSideChord(cfg.SideChord())
+	cfg.SetMouseDPI(cfg.MouseDPI())
 	return cfg, nil
 }
 

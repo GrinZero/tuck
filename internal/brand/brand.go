@@ -12,7 +12,7 @@ const (
 	BundleID       = "dev.grinzero.tuck"
 	InstanceKey    = "dev.grinzero.tuck.singleton"
 	Version        = "0.3.0"
-	License        = "MIT"
+	License        = "AGPL-3.0"
 	ConfigDirName  = "tuck"
 	ConfigFileName = "config.json"
 
@@ -28,6 +28,7 @@ const (
 	CapturePluginID   = "dev.grinzero.tuck.capture"
 	KeepAwakePluginID = "dev.grinzero.tuck.keepawake"
 	SideChordPluginID = "dev.grinzero.tuck.side-chord"
+	MouseDPIPluginID  = "dev.grinzero.tuck.mouse-dpi"
 )
 
 // ConfigDir returns the active configuration directory (~/.config/tuck by default).

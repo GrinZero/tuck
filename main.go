@@ -27,8 +27,9 @@ func main() {
 		lockPath       = flag.String("lock-file", brand.LockFilePath, "isolated single-instance lock path")
 		enableLiveHook = flag.Bool("enable-live-hook", false, "explicitly enable live side-button interception on startup (default false for safe isolation)")
 		appearanceFlag = flag.String("appearance", "system", "initial appearance: system, dark, or light")
-		pageFlag       = flag.String("page", "overview", "initial page: overview, menubar, capture, keepawake, or sidechord")
+		pageFlag       = flag.String("page", "overview", "initial page: overview, menubar, capture, keepawake, sidechord, or mousedpi")
 		expandFlag     = flag.String("expand", "", "initial expanded side-chord gesture drawer: up, down, or chord")
+		tabFlag        = flag.String("tab", "side-chord", "initial mouse workspace tab: side-chord or mouse-dpi")
 		demoCaptureHUD = flag.Bool("demo-capture-hud", false, "open the capture selection & annotation HUD showcase window on launch")
 		demoPin        = flag.Bool("demo-pin", false, "open a floating desktop Pin showcase window on launch")
 		windowWidth    = flag.Float64("window-width", 1040, "initial main window width in points")
@@ -108,6 +109,12 @@ func main() {
 		initExpand = uiapp.GroupChord
 	}
 
+	initTab := uiapp.TabSideChord
+	switch strings.ToLower(strings.TrimSpace(*tabFlag)) {
+	case "mouse-dpi", "dpi":
+		initTab = uiapp.TabMouseDPI
+	}
+
 	launchOpts := uiapp.LaunchOptions{
 		ConfigPath:        *configPath,
 		PluginDirs:        dirs,
@@ -119,6 +126,7 @@ func main() {
 		InitialExpand:     initExpand,
 		DemoCaptureHUD:    *demoCaptureHUD,
 		DemoPin:           *demoPin,
+		InitialTab:        initTab,
 		ConflictStatus:    conflictStatus,
 	}
 

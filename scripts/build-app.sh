@@ -18,11 +18,17 @@ if [[ -z "$APP_BUNDLE" ]]; then
 fi
 
 echo "==> Step 3: Embedding built-in native plugins & system bridge into $APP_BUNDLE/Contents/Resources/plugins"
-DEST_PLUGIN="$APP_BUNDLE/Contents/Resources/plugins/side-chord"
-rm -rf "$DEST_PLUGIN"
-mkdir -p "$DEST_PLUGIN/lib/macos-arm64"
-cp "$ROOT_DIR/plugins/side-chord/nsgo-extension.yaml" "$DEST_PLUGIN/nsgo-extension.yaml"
-cp "$ROOT_DIR/plugins/side-chord/lib/macos-arm64/libside_chord.dylib" "$DEST_PLUGIN/lib/macos-arm64/libside_chord.dylib"
+DEST_SIDE="$APP_BUNDLE/Contents/Resources/plugins/side-chord"
+rm -rf "$DEST_SIDE"
+mkdir -p "$DEST_SIDE/lib/macos-arm64"
+cp "$ROOT_DIR/plugins/side-chord/nsgo-extension.yaml" "$DEST_SIDE/nsgo-extension.yaml"
+cp "$ROOT_DIR/plugins/side-chord/lib/macos-arm64/libside_chord.dylib" "$DEST_SIDE/lib/macos-arm64/libside_chord.dylib"
+
+DEST_DPI="$APP_BUNDLE/Contents/Resources/plugins/mouse-dpi"
+rm -rf "$DEST_DPI"
+mkdir -p "$DEST_DPI/lib/macos-arm64"
+cp "$ROOT_DIR/plugins/mouse-dpi/nsgo-extension.yaml" "$DEST_DPI/nsgo-extension.yaml"
+cp "$ROOT_DIR/plugins/mouse-dpi/lib/macos-arm64/libmouse_dpi.dylib" "$DEST_DPI/lib/macos-arm64/libmouse_dpi.dylib"
 
 DEST_SYS="$APP_BUNDLE/Contents/Resources/plugins/tuck-sys"
 rm -rf "$DEST_SYS"
@@ -33,4 +39,4 @@ echo "==> Step 4: Re-applying ad-hoc codesign after embedding native libraries"
 codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "==> Build complete: $APP_BUNDLE"
-ls -la "$APP_BUNDLE/Contents/MacOS" "$DEST_PLUGIN" "$DEST_SYS/lib/macos-arm64"
+ls -la "$APP_BUNDLE/Contents/MacOS" "$DEST_SIDE" "$DEST_DPI" "$DEST_SYS/lib/macos-arm64"

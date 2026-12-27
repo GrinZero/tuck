@@ -223,6 +223,9 @@ func TestTrayPopoverAndCaptureHUDAndPinViews(t *testing.T) {
 		if got := app.Find("id:tray-brand-title").Text; got != brand.AppName {
 			t.Fatalf("tray brand = %q", got)
 		}
+		if got := app.Find("id:tray-capture-hotkey").Text; got != "F1" {
+			t.Fatalf("tray capture hotkey = %q, want F1", got)
+		}
 		app.Press("id:tray-btn-theme")
 		if ctrl.IsDark.Get() {
 			t.Fatalf("expected tray theme toggle to switch to light mode")
@@ -253,4 +256,117 @@ func TestTrayPopoverAndCaptureHUDAndPinViews(t *testing.T) {
 			t.Fatalf("expected 1 pin created from HUD, got %d", len(ctrl.CaptureStatus.Get().Pins))
 		}
 	})
+}
+
+func TestMouseDPIWorkspaceUIAndPresets(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+
+	// Unit-test DPI snapping and preset generation for ERGO M575 and Pebble profiles.
+	m575 := uiapp.DPIDevice{
+		DeviceKey:      "046D:B027:MOCK",
+		ModelKey:       "046D:B027",
+		Product:        "ERGO M575",
+		Transport:      "Bluetooth Low Energy",
+		IsM575:         true,
+		HIDPPSupported: true,
+		CurrentDPI:     400,
+		DefaultDPI:     400,
+		IsRange:        true,
+		MinDPI:         100,
+		MaxDPI:         2000,
+		Step:           50,
+	}
+	pebble := uiapp.DPIDevice{
+		DeviceKey:      "046D:B021:MOCK",
+		ModelKey:       "046D:B021",
+		Product:        "Logitech Pebble",
+		Transport:      "Bluetooth Low Energy",
+		HIDPPSupported: true,
+		CurrentDPI:     1000,
+		DefaultDPI:     1000,
+		IsRange:        true,
+		MinDPI:         400,
+		MaxDPI:         4000,
+		Step:           100,
+	}
+
+	if got := uiapp.SnapDPIFor(m575, 1120); got != 1100 {
+		t.Fatalf("SnapDPIFor(m575, 1120) = %d, want 1100", got)
+	}
+	if got := uiapp.SnapDPIFor(pebble, 1140); got != 1100 {
+		t.Fatalf("SnapDPIFor(pebble, 1140) = %d, want 1100", got)
+	}
+	presets := uiapp.DPIPresetsFor(m575)
+	if len(presets) != 4 || presets[0] != 400 || presets[2] != 1100 {
+		t.Fatalf("unexpected M575 presets: %v", presets)
+	}
+
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	var ctrl *uiapp.Controller
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+			ConfigPath:        cfgPath,
+			PluginDirs:        []string{pluginsDir},
+			SkipTray:          true,
+			InitialAppearance: core.AppearanceDark,
+		})
+		return uiapp.SettingsRootView(cx, ctrl)
+	}, nsgotest.Size(1040, 660))
+
+	// Navigate to Side-Buttons page, then switch to Mouse DPI tab via top-bar pill switcher.
+	app.Press("id:rail-sidechord")
+	app.Press("id:tab-mouse-dpi")
+	if ctrl.ActiveTab.Get() != uiapp.TabMouseDPI || ctrl.ActivePage.Get() != uiapp.PageMouseDPI {
+		t.Fatalf("expected ActiveTab=TabMouseDPI & PageMouseDPI, got tab=%q page=%q", ctrl.ActiveTab.Get(), ctrl.ActivePage.Get())
+	}
+	if got := app.Find("id:dpi-workspace-title").Text; got != "鼠标 DPI" {
+		t.Fatalf("dpi-workspace-title = %q, want 鼠标 DPI", got)
+	}
+
+	// Inject deterministic device state (no hardware writes during unit test) and verify device switching + Dark/Light rendering.
+	app.PostTest(func() {
+		ctrl.DPIDevices.Set([]uiapp.DPIDevice{m575, pebble})
+		ctrl.SelectedDPIKey.Set(m575.DeviceKey)
+		ctrl.DraftDPI.Set(1100)
+		ctrl.DPIBusy.Set(false)
+	})
+	app.Settle()
+
+	if got := app.Find("id:dpi-value-readout").Text; got != "1100" {
+		t.Fatalf("dpi-value-readout = %q, want 1100", got)
+	}
+	if got := app.Find("id:dpi-sync-status").Text; !strings.Contains(got, "400 DPI") {
+		t.Fatalf("dpi-sync-status = %q, want mention of current 400 DPI", got)
+	}
+	if got := app.Find("id:stage-title").Text; got != "ERGO M575" {
+		t.Fatalf("stage-title = %q, want ERGO M575", got)
+	}
+
+	// Switch to second mouse (Logitech Pebble) via device pill.
+	app.Press("id:dpi-device-pill-1")
+	if got := app.Find("id:stage-title").Text; got != "Logitech Pebble" {
+		t.Fatalf("stage-title after switching = %q, want Logitech Pebble", got)
+	}
+	if got := app.Find("id:dpi-value-readout").Text; got != "1000" {
+		t.Fatalf("dpi-value-readout for Pebble = %q, want 1000", got)
+	}
+
+	// Toggle Light mode while on DPI workspace.
+	app.Press("id:btn-toggle-appearance")
+	if ctrl.IsDark.Get() {
+		t.Fatalf("expected Light appearance on DPI workspace")
+	}
+
+	// Switch back to Side-Buttons tab cleanly.
+	app.Press("id:tab-side-chord")
+	if ctrl.ActiveTab.Get() != uiapp.TabSideChord || ctrl.ActivePage.Get() != uiapp.PageSideChord {
+		t.Fatalf("expected ActiveTab=TabSideChord, got tab=%q page=%q", ctrl.ActiveTab.Get(), ctrl.ActivePage.Get())
+	}
 }

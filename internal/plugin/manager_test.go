@@ -45,6 +45,9 @@ func repoPluginsDir(t *testing.T) string {
 	if _, err := os.Stat(filepath.Join(dir, "side-chord", "nsgo-extension.yaml")); err != nil {
 		t.Fatalf("side-chord plugin manifest missing at %s (run ./scripts/build-plugins.sh first): %v", dir, err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "mouse-dpi", "nsgo-extension.yaml")); err != nil {
+		t.Fatalf("mouse-dpi plugin manifest missing at %s (run ./scripts/build-plugins.sh first): %v", dir, err)
+	}
 	return dir
 }
 
@@ -123,20 +126,27 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 	}
 
 	snaps := mgr.Snapshots()
-	if len(snaps) != 4 {
-		t.Fatalf("expected 4 unified native plugins (3 builtin + 1 nativeext), got %d: %+v", len(snaps), snaps)
+	if len(snaps) != 5 {
+		t.Fatalf("expected 5 unified native plugins (3 builtin + 2 nativeext), got %d: %+v", len(snaps), snaps)
 	}
-	if snaps[0].ID != brand.MenuBarPluginID || snaps[0].Track != plugin.TrackBuiltin || snaps[0].State != plugin.StateActive {
-		t.Fatalf("unexpected menubar snapshot: %+v", snaps[0])
+	snapByID := make(map[string]plugin.Snapshot, len(snaps))
+	for _, s := range snaps {
+		snapByID[s.ID] = s
 	}
-	if snaps[1].ID != brand.CapturePluginID || snaps[1].Track != plugin.TrackBuiltin || snaps[1].State != plugin.StateActive {
-		t.Fatalf("unexpected capture snapshot: %+v", snaps[1])
+	if s := snapByID[brand.MenuBarPluginID]; s.ID == "" || s.Track != plugin.TrackBuiltin || s.State != plugin.StateActive {
+		t.Fatalf("unexpected menubar snapshot: %+v", s)
 	}
-	if snaps[2].ID != brand.KeepAwakePluginID || snaps[2].Track != plugin.TrackBuiltin || snaps[2].State != plugin.StateLoaded {
-		t.Fatalf("unexpected keepawake snapshot (should start safely inactive): %+v", snaps[2])
+	if s := snapByID[brand.CapturePluginID]; s.ID == "" || s.Track != plugin.TrackBuiltin || s.State != plugin.StateActive {
+		t.Fatalf("unexpected capture snapshot: %+v", s)
 	}
-	if snaps[3].ID != brand.SideChordPluginID || snaps[3].Track != plugin.TrackNativeExt || snaps[3].State != plugin.StateActive {
-		t.Fatalf("unexpected side-chord nativeext snapshot: %+v", snaps[3])
+	if s := snapByID[brand.KeepAwakePluginID]; s.ID == "" || s.Track != plugin.TrackBuiltin || s.State != plugin.StateLoaded {
+		t.Fatalf("unexpected keepawake snapshot (should start safely inactive): %+v", s)
+	}
+	if s := snapByID[brand.SideChordPluginID]; s.ID == "" || s.Track != plugin.TrackNativeExt || s.State != plugin.StateActive {
+		t.Fatalf("unexpected side-chord nativeext snapshot: %+v", s)
+	}
+	if s := snapByID[brand.MouseDPIPluginID]; s.ID == "" || s.Track != plugin.TrackNativeExt || s.State != plugin.StateActive {
+		t.Fatalf("unexpected mouse-dpi nativeext snapshot: %+v", s)
 	}
 
 	// 1. Default ▲ tap -> Enter (return)
@@ -282,7 +292,54 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 12. Deactivate -> Reactivate -> Close lifecycle
+	// 11b. Mouse DPI HID++ 2.0 codec self-test & read-only list_devices
+	t.Run("MouseDPIHIDPP20CodecAndList", func(t *testing.T) {
+		var codecRaw []byte
+		var codecErr error
+		app.PostTest(func() {
+			codecRaw, codecErr = mgr.Invoke(brand.MouseDPIPluginID, "test_codec", nil)
+		})
+		app.Settle()
+		if codecErr != nil {
+			t.Fatalf("mouse-dpi test_codec failed: %v", codecErr)
+		}
+		var codec struct {
+			M575OK           bool `json:"m575_ok"`
+			M575Snap1120     int  `json:"m575_snap_1120"`
+			M575Snap1130     int  `json:"m575_snap_1130"`
+			M575SnapLow      int  `json:"m575_snap_low"`
+			M575SnapHigh     int  `json:"m575_snap_high"`
+			DiscreteOK       bool `json:"discrete_ok"`
+			DiscreteSnap1100 int  `json:"discrete_snap_1100"`
+			ErrorMatchOK     bool `json:"error_match_ok"`
+		}
+		if err := json.Unmarshal(codecRaw, &codec); err != nil {
+			t.Fatalf("unmarshal test_codec: %v (raw=%s)", err, string(codecRaw))
+		}
+		if !codec.M575OK || codec.M575Snap1120 != 1100 || codec.M575Snap1130 != 1150 ||
+			codec.M575SnapLow != 100 || codec.M575SnapHigh != 2000 ||
+			!codec.DiscreteOK || codec.DiscreteSnap1100 != 1200 || !codec.ErrorMatchOK {
+			t.Fatalf("HID++ 2.0 codec self-test failed: %+v", codec)
+		}
+
+		var listRaw []byte
+		var listErr error
+		app.PostTest(func() {
+			listRaw, listErr = mgr.Invoke(brand.MouseDPIPluginID, "list_devices", nil)
+		})
+		app.Settle()
+		if listErr != nil {
+			t.Fatalf("mouse-dpi list_devices failed: %v", listErr)
+		}
+		var resp struct {
+			Devices []map[string]any `json:"devices"`
+		}
+		if err := json.Unmarshal(listRaw, &resp); err != nil {
+			t.Fatalf("mouse-dpi list_devices invalid JSON: %v (raw=%s)", err, string(listRaw))
+		}
+	})
+
+	// 12. Deactivate -> Reactivate -> Close resident lifecycle
 	t.Run("PluginLifecycle", func(t *testing.T) {
 		var err error
 		app.PostTest(func() { err = mgr.SetEnabled(brand.SideChordPluginID, false, nil) })
@@ -290,7 +347,15 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("deactivate failed: %v", err)
 		}
-		if got := mgr.Snapshots()[3].State; got != plugin.StateDeactivated {
+		findState := func(id string) plugin.PluginState {
+			for _, s := range mgr.Snapshots() {
+				if s.ID == id {
+					return s.State
+				}
+			}
+			return ""
+		}
+		if got := findState(brand.SideChordPluginID); got != plugin.StateDeactivated {
 			t.Fatalf("state after deactivate = %s, want deactivated", got)
 		}
 
@@ -299,7 +364,7 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reactivate failed: %v", err)
 		}
-		if got := mgr.Snapshots()[3].State; got != plugin.StateActive {
+		if got := findState(brand.SideChordPluginID); got != plugin.StateActive {
 			t.Fatalf("state after reactivate = %s, want active", got)
 		}
 

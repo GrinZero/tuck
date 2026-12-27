@@ -17,6 +17,50 @@ import (
 	"github.com/GrinZero/tuck/internal/plugins/menubar"
 )
 
+// formatHotkeyKeycaps splits a normalized shortcut string like "f1", "f3", or "cmd+shift+h"
+// into display keycap tokens (e.g. ["F1"], ["F3"], ["⌘", "⇧", "H"]).
+func formatHotkeyKeycaps(expr string) []string {
+	raw := strings.TrimSpace(expr)
+	if raw == "" {
+		return []string{"F1"}
+	}
+	parts := strings.Split(raw, "+")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tok := strings.ToLower(strings.TrimSpace(p))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "cmd", "command", "meta", "mod", "super":
+			out = append(out, "⌘")
+		case "shift":
+			out = append(out, "⇧")
+		case "alt", "opt", "option":
+			out = append(out, "⌥")
+		case "ctrl", "control":
+			out = append(out, "⌃")
+		case "enter", "return":
+			out = append(out, "↩")
+		case "escape", "esc":
+			out = append(out, "Esc")
+		case "space":
+			out = append(out, "Space")
+		default:
+			out = append(out, strings.ToUpper(tok))
+		}
+	}
+	if len(out) == 0 {
+		return []string{strings.ToUpper(raw)}
+	}
+	return out
+}
+
+// formatHotkeyDisplay renders a compact inline label like "F1", "F3", or "⌘⇧H".
+func formatHotkeyDisplay(expr string) string {
+	return strings.Join(formatHotkeyKeycaps(expr), "")
+}
+
 // =========================================================================
 // 1. Overview Workspace (2x2 Bento + Unified Semantics Filter + Plugin Hub Banner)
 // =========================================================================
@@ -378,10 +422,27 @@ func renderOverviewWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 				hstack(
 					core.Style{Width: core.Pct(100), AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
 					hstack(
-						core.Style{Gap: 4, AlignItems: core.AlignCenter},
-						keycapText(ctrl, "⌘"),
-						keycapText(ctrl, "⇧"),
-						keycapText(ctrl, "A"),
+						core.Style{Gap: 5, AlignItems: core.AlignCenter},
+						core.Dynamic(func(*core.Scope) core.Node {
+							cc := ctrl.CaptureConfig.Get()
+							caps := formatHotkeyKeycaps(cc.RegionHotkey)
+							nodes := make([]core.Node, 0, len(caps)+2)
+							for _, k := range caps {
+								nodes = append(nodes, keycapText(ctrl, k))
+							}
+							nodes = append(nodes,
+								core.Text{
+									Content: "/",
+									StyleFunc: func() core.Style {
+										return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+									},
+								},
+							)
+							for _, k := range formatHotkeyKeycaps(cc.PinHotkey) {
+								nodes = append(nodes, keycapText(ctrl, k))
+							}
+							return hstack(core.Style{Gap: 4, AlignItems: core.AlignCenter}, nodes...)
+						}),
 					),
 					smallActionBtn("overview-start-capture", "开始截图", func(p Palette) core.Color { return p.AccentCyan }, func() {
 						ctrl.StartRegionCapture(false)
@@ -1214,12 +1275,9 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 // =========================================================================
 
 func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
-	hotkeyRow := func(icon *core.SVG, accentFn func(Palette) core.Color, title, desc string, keys []string, onPress func()) core.Node {
-		caps := make([]core.Node, 0, len(keys))
-		for _, k := range keys {
-			caps = append(caps, keycapText(ctrl, k))
-		}
+	hotkeyRow := func(testID string, icon *core.SVG, accentFn func(Palette) core.Color, title, desc string, hotkeyFn func() string, onPress func()) core.Node {
 		return core.View{
+			TestID: testID,
 			StyleFunc: func() core.Style {
 				return core.Style{
 					Direction:      core.Row,
@@ -1261,7 +1319,14 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 						core.Text{Content: desc, StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint} }},
 					),
 				),
-				hstack(core.Style{Gap: 5, AlignItems: core.AlignCenter}, caps...),
+				core.Dynamic(func(*core.Scope) core.Node {
+					keys := formatHotkeyKeycaps(hotkeyFn())
+					caps := make([]core.Node, 0, len(keys))
+					for _, k := range keys {
+						caps = append(caps, keycapText(ctrl, k))
+					}
+					return hstack(core.Style{Gap: 5, AlignItems: core.AlignCenter}, caps...)
+				}),
 			},
 		}
 	}
@@ -1468,12 +1533,12 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 			},
 		),
 
-		// 3 Hotkey rows
+		// 3 Hotkey rows (default F1 Region Capture, F3 Direct Pin, ⌘⇧H Toggle All Pins)
 		vstack(
 			core.Style{Width: core.Pct(100)},
-			hotkeyRow(lucide.Scan(), func(p Palette) core.Color { return p.AccentCyan }, "区域截图与标注", "自动吸附窗口边界，选完弹出悬浮标注栏", []string{"⌘", "⇧", "A"}, func() { ctrl.StartRegionCapture(false) }),
-			hotkeyRow(lucide.Pin(), func(p Palette) core.Color { return p.AccentLavender }, "截屏并直接贴图（Pin）", "松手即浮于所有窗口之上，滚轮缩放、双击关闭", []string{"⌘", "⇧", "P"}, func() { ctrl.StartRegionCapture(true) }),
-			hotkeyRow(lucide.Layers(), func(p Palette) core.Color { return p.AccentMint }, "显示 / 隐藏全部贴图", "一键清场桌面，再次按下原地恢复", []string{"⌘", "⇧", "H"}, ctrl.ToggleAllPins),
+			hotkeyRow("capture-hotkey-region", lucide.Scan(), func(p Palette) core.Color { return p.AccentCyan }, "区域截图与标注", "自动吸附窗口边界，选完弹出悬浮标注栏", func() string { return ctrl.CaptureConfig.Get().RegionHotkey }, func() { ctrl.StartRegionCapture(false) }),
+			hotkeyRow("capture-hotkey-pin", lucide.Pin(), func(p Palette) core.Color { return p.AccentLavender }, "截屏并直接贴图（Pin）", "松手即浮于所有窗口之上，滚轮缩放、双击关闭", func() string { return ctrl.CaptureConfig.Get().PinHotkey }, func() { ctrl.StartRegionCapture(true) }),
+			hotkeyRow("capture-hotkey-toggle", lucide.Layers(), func(p Palette) core.Color { return p.AccentMint }, "显示 / 隐藏全部贴图", "一键清场桌面，再次按下原地恢复", func() string { return ctrl.CaptureConfig.Get().TogglePinsHotkey }, ctrl.ToggleAllPins),
 		),
 
 		// Default annotation toolbar card
@@ -1593,7 +1658,9 @@ func renderCaptureWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 							}
 						},
 						core.Text{
-							Content: "当前暂无置顶贴图，按 ⌘⇧P 或点击上方「开始区域截图」后选「贴图」即可钉在桌面。",
+							ContentFunc: func() string {
+								return fmt.Sprintf("当前暂无置顶贴图，按 %s 或点击上方「开始区域截图」后选「贴图」即可钉在桌面。", formatHotkeyDisplay(ctrl.CaptureConfig.Get().PinHotkey))
+							},
 							StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 						},
 					)
@@ -2269,7 +2336,13 @@ func TrayPanelView(_ *core.Scope, ctrl *Controller, openMain func(), quitApp fun
 								return core.Style{Padding: core.Symmetric(2, 6), CornerRadius: 5, Background: p.KeyBg, BorderWidth: 1, BorderColor: p.Edge}
 							},
 							Children: []core.Node{
-								core.Text{Content: "⌘⇧A", StyleFunc: func() core.Style { return core.Style{FontSize: 10, FontWeight: core.FontWeightSemibold, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Mid} }},
+								core.Text{
+									TestID: "tray-capture-hotkey",
+									ContentFunc: func() string {
+										return formatHotkeyDisplay(ctrl.CaptureConfig.Get().RegionHotkey)
+									},
+									StyleFunc: func() core.Style { return core.Style{FontSize: 10, FontWeight: core.FontWeightSemibold, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Mid} },
+								},
 							},
 						},
 					),

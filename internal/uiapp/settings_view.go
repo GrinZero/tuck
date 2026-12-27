@@ -324,6 +324,84 @@ func SettingsRootView(cx *core.Scope, ctrl *Controller) core.Node {
 	}
 }
 
+// renderWorkspaceTabSwitcher renders the compact centered top-bar pill switcher
+// ("鼠标侧键" | "鼠标 DPI") with WindowDragOff so clicks never drag the window.
+func renderWorkspaceTabSwitcher(ctrl *Controller) core.Node {
+	tabBtn := func(tab WorkspaceTab, label string, icon *core.SVG, testID string) core.Node {
+		return core.View{
+			TestID:  testID,
+			Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				active := ctrl.ActiveTab.Get() == tab
+				s := core.Style{
+					Direction:      core.Row,
+					Height:         core.Pt(28),
+					Padding:        core.Symmetric(0, 12),
+					CornerRadius:   7,
+					Gap:            6,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+				}
+				if active {
+					s.Background = p.TabSelBg
+				}
+				return s
+			},
+			OnPress: func(core.PressEvent) {
+				ctrl.SetActiveTab(tab)
+			},
+			Children: []core.Node{
+				core.Icon{
+					SVG: icon,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						col := p.Hint
+						if ctrl.ActiveTab.Get() == tab {
+							col = p.Blue
+						}
+						return core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: col}
+					},
+				},
+				core.Text{
+					Content: label,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						col := p.Hint
+						w := core.FontWeightMedium
+						if ctrl.ActiveTab.Get() == tab {
+							col = p.Text
+							w = core.FontWeightSemibold
+						}
+						return core.Style{FontSize: 13, FontWeight: w, Color: col}
+					},
+				},
+			},
+		}
+	}
+
+	return core.View{
+		Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+		StyleFunc: func() core.Style {
+			p := paletteFor(ctrl.IsDark.Get())
+			return core.Style{
+				Direction:    core.Row,
+				Padding:      core.All(3),
+				CornerRadius: 10,
+				Background:   p.WellBg,
+				BorderWidth:  1,
+				BorderColor:  p.Line,
+				Gap:          2,
+				AlignItems:   core.AlignCenter,
+			}
+		},
+		Children: []core.Node{
+			tabBtn(TabSideChord, "鼠标侧键", lucide.MousePointer2(), "tab-side-chord"),
+			tabBtn(TabMouseDPI, "鼠标 DPI", lucide.Gauge(), "tab-mouse-dpi"),
+		},
+	}
+}
+
 func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
 	topPillState := func() (string, core.Color) {
 		p := paletteFor(ctrl.IsDark.Get())
@@ -405,6 +483,21 @@ func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
 				},
 			),
 			// Flexible window drag spacer
+			core.View{
+				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
+				Style:   core.Style{FlexGrow: 1, Height: core.Pct(100)},
+			},
+			// Mouse sub-tab switcher shown cleanly when inside Side-Buttons / Mouse DPI
+			core.Show{
+				When: func() bool {
+					pg := ctrl.ActivePage.Get()
+					return pg == PageSideChord || pg == PageMouseDPI
+				},
+				Then: func(*core.Scope) core.Node {
+					return renderWorkspaceTabSwitcher(ctrl)
+				},
+			},
+			// Flexible right drag spacer
 			core.View{
 				Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
 				Style:   core.Style{FlexGrow: 1, Height: core.Pct(100)},
@@ -792,7 +885,17 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 				return "防休眠", "清醒中 · 剩余 " + keepawake.FormatShortCountdown(st), p.AccentAmber
 			}
 			return "防休眠", "当前待机 · 跟随系统休眠", p.Hint
-		case PageSideChord:
+		case PageSideChord, PageMouseDPI:
+			if ctrl.ActivePage.Get() == PageMouseDPI {
+				prod, transport, liveDPI, ok := ctrl.StageDeviceDisplay()
+				if ok && liveDPI > 0 {
+					return prod, fmt.Sprintf("%s · %d DPI", transport, liveDPI), p.AccentMint
+				}
+				if ok {
+					return prod, transport, p.AccentMint
+				}
+				return prod, transport, p.Hint
+			}
 			if d, ok := ctrl.PrimaryDevice(); ok {
 				return d.Product, FriendlyTransport(d.Transport), p.AccentMint
 			}
@@ -808,7 +911,8 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 		case PageMenuBar:
 			return "点击右侧真实顶栏图标即可跨区移动"
 		case PageCapture:
-			return "⌘⇧A 框选标注 · ⌘⇧P 截屏直贴"
+			cc := ctrl.CaptureConfig.Get()
+			return fmt.Sprintf("%s 框选标注 · %s 截屏直贴", formatHotkeyDisplay(cc.RegionHotkey), formatHotkeyDisplay(cc.PinHotkey))
 		case PageKeepAwake:
 			st := ctrl.KeepAwakeStatus.Get()
 			if st.Active {
@@ -818,6 +922,8 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 				return "已阻止屏幕熄屏与系统休眠"
 			}
 			return "未持有 IOKit 电源断言"
+		case PageMouseDPI:
+			return "HID++ 2.0 直连读写硬件灵敏度"
 		case PageSideChord:
 			if g := ctrl.ExpandedGroup.Get(); g != GroupNone {
 				return "正在编辑" + GroupTitle(g)
@@ -1080,6 +1186,10 @@ func renderRightWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 			core.Show{
 				When: func() bool { return ctrl.ActivePage.Get() == PageSideChord },
 				Then: func(scx *core.Scope) core.Node { return renderSideChordWorkspace(scx, ctrl) },
+			},
+			core.Show{
+				When: func() bool { return ctrl.ActivePage.Get() == PageMouseDPI },
+				Then: func(scx *core.Scope) core.Node { return renderDPIWorkspace(scx, ctrl) },
 			},
 		},
 	}

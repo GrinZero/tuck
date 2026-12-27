@@ -95,3 +95,102 @@ func TestEnsureSaveAndHotReloadWatcher(t *testing.T) {
 		t.Fatal("timed out waiting for config.json hot reload")
 	}
 }
+
+func TestMouseDPIConfigDefaultsNormalizeAndPersist(t *testing.T) {
+	cfg := DefaultAppConfig()
+	md := cfg.MouseDPI()
+	if !md.Enabled {
+		t.Fatalf("MouseDPI should be enabled by default")
+	}
+	if md.AutoApplyOnLaunch {
+		t.Fatalf("AutoApplyOnLaunch must default to false for safe isolation")
+	}
+
+	md.AutoApplyOnLaunch = true
+	md.PreferredDPI = map[string]int{
+		" 046D:B027 ": 1100,
+		"invalid-low": 10,
+		"invalid-hi":  99999,
+		"":            800,
+	}
+	cfg.SetMouseDPI(md)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := SaveAtomic(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveAtomic failed: %v", err)
+	}
+	reloaded, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+	got := reloaded.MouseDPI()
+	if !got.AutoApplyOnLaunch {
+		t.Fatalf("expected AutoApplyOnLaunch=true after reload")
+	}
+	if len(got.PreferredDPI) != 1 || got.PreferredDPI["046D:B027"] != 1100 {
+		t.Fatalf("unexpected normalized PreferredDPI: %+v", got.PreferredDPI)
+	}
+}
+
+func TestCaptureHotkeysDefaultF1F3AndMigration(t *testing.T) {
+	cfg := DefaultAppConfig()
+	cc := cfg.Capture()
+	if cc.RegionHotkey != "f1" {
+		t.Fatalf("default RegionHotkey = %q, want f1", cc.RegionHotkey)
+	}
+	if cc.PinHotkey != "f3" {
+		t.Fatalf("default PinHotkey = %q, want f3", cc.PinHotkey)
+	}
+	if cc.TogglePinsHotkey != "cmd+shift+h" {
+		t.Fatalf("default TogglePinsHotkey = %q, want cmd+shift+h", cc.TogglePinsHotkey)
+	}
+
+	// Normalize recovers empty hotkey fields to F1 / F3.
+	empty := CaptureConfig{RegionHotkey: "  ", PinHotkey: "", TogglePinsHotkey: ""}
+	empty.Normalize()
+	if empty.RegionHotkey != "f1" || empty.PinHotkey != "f3" || empty.TogglePinsHotkey != "cmd+shift+h" {
+		t.Fatalf("Normalize failed to restore F1/F3 defaults: %+v", empty)
+	}
+
+	// Legacy v2 untouched defaults (cmd+shift+a / cmd+shift+p) migrate cleanly to f1 / f3.
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "legacy.json")
+	legacyCfg := DefaultAppConfig()
+	legacyCfg.SchemaVersion = 2
+	legacyCap := DefaultCaptureConfig()
+	legacyCap.RegionHotkey = "cmd+shift+a"
+	legacyCap.PinHotkey = "cmd+shift+p"
+	legacyCfg.SetCapture(legacyCap)
+	if err := SaveAtomic(legacyPath, legacyCfg); err != nil {
+		t.Fatalf("SaveAtomic legacy failed: %v", err)
+	}
+	migrated, err := EnsureAndLoad(legacyPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad legacy failed: %v", err)
+	}
+	if migrated.SchemaVersion != 3 {
+		t.Fatalf("migrated SchemaVersion = %d, want 3", migrated.SchemaVersion)
+	}
+	if got := migrated.Capture(); got.RegionHotkey != "f1" || got.PinHotkey != "f3" {
+		t.Fatalf("legacy default hotkeys did not migrate to f1/f3: %+v", got)
+	}
+
+	// Explicit custom hotkeys are preserved across migration.
+	customPath := filepath.Join(dir, "custom.json")
+	customCfg := DefaultAppConfig()
+	customCfg.SchemaVersion = 2
+	customCap := DefaultCaptureConfig()
+	customCap.RegionHotkey = "alt+f2"
+	customCap.PinHotkey = "alt+f4"
+	customCfg.SetCapture(customCap)
+	if err := SaveAtomic(customPath, customCfg); err != nil {
+		t.Fatalf("SaveAtomic custom failed: %v", err)
+	}
+	loadedCustom, err := EnsureAndLoad(customPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad custom failed: %v", err)
+	}
+	if got := loadedCustom.Capture(); got.RegionHotkey != "alt+f2" || got.PinHotkey != "alt+f4" {
+		t.Fatalf("custom hotkeys were overwritten during migration: %+v", got)
+	}
+}
