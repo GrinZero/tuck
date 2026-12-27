@@ -1163,7 +1163,7 @@ func renderInlineEditorDrawer(_ *core.Scope, ctrl *Controller, g GroupID) core.N
 				Options:    tapKindOpts,
 				Value:      ctrl.DraftTapKind.Get,
 				OnChange:   ctrl.DraftTapKind.Set,
-				Style:      core.Style{Width: core.Pt(156), FlexShrink: core.Shrink(0)},
+				Style:      core.Style{Width: core.Pt(156), FlexShrink: core.Shrink(0), AlignSelf: core.AlignCenter},
 				PopupStyle: core.Style{Width: core.Pt(164)},
 			},
 			core.View{
@@ -1191,7 +1191,7 @@ func renderInlineEditorDrawer(_ *core.Scope, ctrl *Controller, g GroupID) core.N
 				Options:    holdKindOpts,
 				Value:      ctrl.DraftHoldKind.Get,
 				OnChange:   ctrl.DraftHoldKind.Set,
-				Style:      core.Style{Width: core.Pt(156), FlexShrink: core.Shrink(0)},
+				Style:      core.Style{Width: core.Pt(156), FlexShrink: core.Shrink(0), AlignSelf: core.AlignCenter},
 				PopupStyle: core.Style{Width: core.Pt(164)},
 			},
 			core.View{
@@ -1425,7 +1425,7 @@ func renderTrialBar(_ *core.Scope, ctrl *Controller) core.Node {
 			OnChange: func(sc string) {
 				ctrl.RunSimulation(sc)
 			},
-			Style:      core.Style{Width: core.Pt(140), FlexShrink: core.Shrink(0)},
+			Style:      core.Style{Width: core.Pt(140), FlexShrink: core.Shrink(0), AlignSelf: core.AlignCenter},
 			PopupStyle: core.Style{Width: core.Pt(156)},
 		},
 	)
