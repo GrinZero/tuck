@@ -582,6 +582,45 @@ func (c *Controller) ToggleMenuBarCollapsed() {
 	c.SetMenuBarCollapsed(!c.MenuBarConfig.Get().Collapsed)
 }
 
+func (c *Controller) RefreshLiveMenuBar() {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	c.menuBarPlugin.RefreshLiveItems()
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+}
+
+func (c *Controller) MoveLiveMenuBarItem(itemID string, toHidden bool) {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	note, err := c.menuBarPlugin.MoveLiveItem(itemID, toHidden)
+	if err != nil {
+		c.BannerNotice.Set(err.Error())
+		return
+	}
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	if note != "" {
+		c.appendLog(note)
+	}
+}
+
+func (c *Controller) MenuBarHiddenCount() int {
+	st := c.MenuBarStatus.Get()
+	if len(st.LiveItems) > 0 {
+		return len(st.HiddenLiveItems())
+	}
+	return len(c.MenuBarConfig.Get().HiddenItems)
+}
+
+func (c *Controller) MenuBarVisibleCount() int {
+	st := c.MenuBarStatus.Get()
+	if len(st.LiveItems) > 0 {
+		return len(st.VisibleLiveItems())
+	}
+	return len(c.MenuBarConfig.Get().AlwaysVisible)
+}
+
 func (c *Controller) MoveMenuBarItem(name string, toHidden bool) {
 	c.mu.Lock()
 	mc := menubar.MoveItemBetweenZones(c.appCfg.MenuBar(), name, toHidden)

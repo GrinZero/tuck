@@ -331,9 +331,9 @@ func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
 		case PageMenuBar:
 			mc := ctrl.MenuBarConfig.Get()
 			if mc.Enabled && mc.Collapsed {
-				return fmt.Sprintf("顶栏已收纳 %d 项", len(mc.HiddenItems)), p.AccentMint
+				return fmt.Sprintf("顶栏已收纳 %d 项", ctrl.MenuBarHiddenCount()), p.AccentMint
 			}
-			return fmt.Sprintf("顶栏全部展开 · %d 项", len(mc.AlwaysVisible)+len(mc.HiddenItems)), p.AccentMint
+			return fmt.Sprintf("顶栏全部展开 · %d 项", ctrl.MenuBarVisibleCount()+ctrl.MenuBarHiddenCount()), p.AccentMint
 		case PageCapture:
 			cnt := ctrl.CaptureStatus.Get().VisiblePinCount()
 			if cnt > 0 {
@@ -777,7 +777,7 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 		case PageMenuBar:
 			mc := ctrl.MenuBarConfig.Get()
 			if mc.Enabled && mc.Collapsed {
-				return "顶栏收纳", fmt.Sprintf("已隐藏 %d 个顶栏图标", len(mc.HiddenItems)), p.AccentMint
+				return "顶栏收纳", fmt.Sprintf("已隐藏 %d 个顶栏图标", ctrl.MenuBarHiddenCount()), p.AccentMint
 			}
 			return "顶栏收纳", "全部顶栏图标已展开", p.AccentMint
 		case PageCapture:
@@ -806,7 +806,7 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 	stageFooterText := func() string {
 		switch ctrl.ActivePage.Get() {
 		case PageMenuBar:
-			return "点击右侧芯片即可切换常显 / 隐藏"
+			return "点击右侧真实顶栏图标即可跨区移动"
 		case PageCapture:
 			return "⌘⇧A 框选标注 · ⌘⇧P 截屏直贴"
 		case PageKeepAwake:

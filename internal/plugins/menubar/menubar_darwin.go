@@ -3,6 +3,7 @@
 package menubar
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"sync"
 	"time"
@@ -48,9 +49,23 @@ func nativeSetMenuBarController(enabled, collapsed bool, style, trigger string) 
 	sysbridge.MenuBarSetController(enabled, collapsed, style, trigger)
 }
 
-func nativeDiscoverMenuBarItems() []LiveMenuItem {
+func nativeDiscoverMenuBarSnapshot() LiveSnapshot {
 	raw := sysbridge.MenuBarListItemsJSON()
-	var items []LiveMenuItem
-	_ = json.Unmarshal([]byte(raw), &items)
-	return items
+	var snap LiveSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		return snap
+	}
+	for i := range snap.Items {
+		if snap.Items[i].IconPNGB64 != "" {
+			if decoded, err := base64.StdEncoding.DecodeString(snap.Items[i].IconPNGB64); err == nil {
+				snap.Items[i].PNGData = decoded
+			}
+			snap.Items[i].IconPNGB64 = ""
+		}
+	}
+	return snap
+}
+
+func nativeCmdDragMenuBarItem(fromX, toX int) error {
+	return sysbridge.MenuBarCmdDrag(fromX, toX)
 }

@@ -84,6 +84,7 @@ clang -shared -fPIC -O2 -fobjc-arc \
   -framework Foundation \
   -framework CoreFoundation \
   -framework CoreGraphics \
+  -framework ApplicationServices \
   -framework IOKit \
   -install_name "@rpath/libtuck_sys.dylib" \
   -o "$SYS_OUT_PATH" \

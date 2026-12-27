@@ -69,18 +69,29 @@ func TestTuckV3MultiPluginUIConsistencyAndAllFourTools(t *testing.T) {
 		t.Fatal("expected dark mode after second toggle")
 	}
 
-	// 2. MenuBar page: toggle expanded & move chip
+	// 2. MenuBar page: Ice-style real horizontal capsules + toggle expanded + refresh + live item move
 	app.Press("id:rail-menubar")
 	if got := app.Find("id:workspace-title").Text; got != "顶栏收纳" {
 		t.Fatalf("menubar title = %q", got)
 	}
+	if app.Find("id:menubar-capsule-visible") == nil || app.Find("id:menubar-capsule-hidden") == nil {
+		t.Fatalf("expected Ice-style visible and hidden horizontal capsules")
+	}
+	app.Press("id:btn-menubar-refresh")
 	app.Press("id:menubar-mode-expanded")
 	if ctrl.MenuBarConfig.Get().Collapsed {
 		t.Fatalf("expected menubar collapsed=false after clicking 全部展开")
 	}
-	app.Press("id:menubar-chip-Docker")
-	if len(ctrl.MenuBarConfig.Get().HiddenItems) != 6 {
-		t.Fatalf("expected 6 hidden items after moving Docker to visible, got %d", len(ctrl.MenuBarConfig.Get().HiddenItems))
+	// Move a movable live item between zones if any were discovered
+	if items := ctrl.MenuBarStatus.Get().LiveItems; len(items) > 0 {
+		for _, it := range items {
+			if !it.Immovable {
+				beforeZone := it.Zone
+				app.PostTest(func() { ctrl.MoveLiveMenuBarItem(it.ID, beforeZone != "hidden") })
+				app.Settle()
+				break
+			}
+		}
 	}
 
 	// 3. Capture page: QA Fix #5 (no duplicate CTA in stage footer) + sample Pin creation

@@ -339,8 +339,8 @@ func BuildSceneProps() []PropPart {
 		Transform: Mat4Mul(barTf, Mat4Translate(-0.14, 0, 0.16)),
 	})
 
-	// Right 4 bright visible beads
-	dotBright := buildSphere(0.078, 14, 20)
+	// Right 4 bright visible beads (with vivid saturated Light-mode overrides so they stand out cleanly above hidden dots)
+	dotBright := buildSphere(0.080, 14, 20)
 	visXs := []float32{0.22, 0.50, 0.78, 1.06}
 	visCols := [][3]float32{
 		srgb(0.76, 0.90, 1.00),
@@ -348,7 +348,14 @@ func BuildSceneProps() []PropPart {
 		srgb(0.84, 0.80, 1.00),
 		srgb(0.46, 0.94, 0.86),
 	}
+	visLightCols := [][3]float32{
+		srgb(0.06, 0.54, 0.94), // Vivid Tide Blue
+		srgb(0.04, 0.68, 0.62), // Crisp Teal
+		srgb(0.46, 0.34, 0.90), // Rich Lavender
+		srgb(0.06, 0.66, 0.48), // Bright Mint
+	}
 	for i, x := range visXs {
+		lcol := visLightCols[i]
 		parts = append(parts, PropPart{
 			Scene: SceneMenuBar,
 			Tag:   "menubar_vis_dot",
@@ -358,6 +365,12 @@ func BuildSceneProps() []PropPart {
 				BaseColor: visCols[i],
 				Emissive:  [3]float32{visCols[i][0] * 0.16, visCols[i][1] * 0.16, visCols[i][2] * 0.16},
 				Roughness: 0.22,
+			},
+			LightMat: &Material{
+				Name:      "MenuBarVisDotLight",
+				BaseColor: lcol,
+				Emissive:  [3]float32{lcol[0] * 0.12, lcol[1] * 0.12, lcol[2] * 0.12},
+				Roughness: 0.20,
 			},
 			Transform: Mat4Mul(barTf, Mat4Translate(x, 0, 0.17)),
 		})

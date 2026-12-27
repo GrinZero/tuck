@@ -24,6 +24,7 @@ var (
 	fnMenuBarSetCtrl   func(enabled, collapsed int32, style, trigger string)
 	fnMenuBarListJSON  func() uintptr
 	fnMenuBarTrigSeq   func() uint64
+	fnMenuBarCmdDrag   func(fromX, toX int32) int32
 	fnCapturePreflight func() int32
 	fnCaptureListJSON  func() uintptr
 	fnCaptureCopyPNG   func(ptr uintptr, length uint64) int32
@@ -48,7 +49,6 @@ func candidatePaths() []string {
 		)
 	}
 	if wd, err := os.Getwd(); err == nil {
-		// Walk up a few directories so `go test ./internal/plugins/...` also locates repo plugins/tuck-sys.
 		cur := wd
 		for i := 0; i < 5; i++ {
 			out = append(out, filepath.Join(cur, "plugins", rel))
@@ -91,6 +91,7 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnMenuBarSetCtrl, lib, "tuck_menubar_set_controller")
 		purego.RegisterLibFunc(&fnMenuBarListJSON, lib, "tuck_menubar_list_items_json")
 		purego.RegisterLibFunc(&fnMenuBarTrigSeq, lib, "tuck_menubar_trigger_seq")
+		purego.RegisterLibFunc(&fnMenuBarCmdDrag, lib, "tuck_menubar_cmd_drag")
 		purego.RegisterLibFunc(&fnCapturePreflight, lib, "tuck_capture_preflight_access")
 		purego.RegisterLibFunc(&fnCaptureListJSON, lib, "tuck_capture_list_windows_json")
 		purego.RegisterLibFunc(&fnCaptureCopyPNG, lib, "tuck_capture_copy_png_clipboard")
@@ -108,9 +109,9 @@ func cstrToGoAndFree(ptr uintptr) string {
 			fnFreeCString(ptr)
 		}
 	}()
-	// Read null-terminated C string safely.
+	// Cap at 8MB so base64-encoded real menu bar PNG icons are never truncated.
 	var buf []byte
-	for i := uintptr(0); i < 1<<20; i++ {
+	for i := uintptr(0); i < 8<<20; i++ {
 		b := *(*byte)(unsafe.Pointer(ptr + i))
 		if b == 0 {
 			break
@@ -171,7 +172,7 @@ func MenuBarSetController(enabled, collapsed bool, style, trigger string) {
 
 func MenuBarListItemsJSON() string {
 	if err := ensureLoaded(); err != nil {
-		return "[]"
+		return `{"screen_capture_access":false,"accessibility_trusted":false,"items":[]}`
 	}
 	return cstrToGoAndFree(fnMenuBarListJSON())
 }
@@ -181,6 +182,17 @@ func MenuBarTriggerSeq() uint64 {
 		return 0
 	}
 	return fnMenuBarTrigSeq()
+}
+
+func MenuBarCmdDrag(fromX, toX int) error {
+	if err := ensureLoaded(); err != nil {
+		return err
+	}
+	rc := fnMenuBarCmdDrag(int32(fromX), int32(toX))
+	if rc != 0 {
+		return fmt.Errorf("cmd-drag returned %d", rc)
+	}
+	return nil
 }
 
 func CapturePreflightAccess() bool {

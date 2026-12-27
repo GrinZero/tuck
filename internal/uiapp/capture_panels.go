@@ -414,19 +414,22 @@ func CaptureOverlayView(cx *core.Scope, ctrl *Controller) core.Node {
 		}
 	}
 
-	handleDot := func(leftPct, topPct core.Length) core.Node {
+	// P1 fix: render handles as siblings ABOVE capture-selection-box inside a +12pt padded wrapper
+	// so all 8 full 10pt circular handles sit cleanly on top of the dark outer scrim with zero half-clipping.
+	handleDotAt := func(xFn, yFn func() core.Points) core.Node {
 		return core.View{
-			Style: core.Style{
-				Position:     core.Absolute,
-				Left:         leftPct,
-				Top:          topPct,
-				Width:        core.Pt(10),
-				Height:       core.Pt(10),
-				CornerRadius: 5,
-				Background:   core.RGB(0xFFFFFF),
-				BorderWidth:  2,
-				BorderColor:  core.RGB(0x4CC9FF),
-				Margin:       core.Edges{Left: -5, Top: -5},
+			StyleFunc: func() core.Style {
+				return core.Style{
+					Position:     core.Absolute,
+					Left:         core.Pt(xFn() - 5),
+					Top:          core.Pt(yFn() - 5),
+					Width:        core.Pt(10),
+					Height:       core.Pt(10),
+					CornerRadius: 5,
+					Background:   core.RGB(0xFFFFFF),
+					BorderWidth:  2,
+					BorderColor:  core.RGB(0x4CC9FF),
+				}
 			},
 		}
 	}
@@ -481,79 +484,91 @@ func CaptureOverlayView(cx *core.Scope, ctrl *Controller) core.Node {
 					},
 				),
 
-				// 2pt cyan selection frame + live annotated image + mouse drag annotation input
+				// 2pt cyan selection frame + live annotated image + top-z-order 8 handles (P1 fix)
 				core.View{
-					TestID: "capture-selection-box",
 					StyleFunc: func() core.Style {
 						return core.Style{
-							Width:       core.Pt(core.Points(sess.SelW.Get())),
-							Height:      core.Pt(core.Points(sess.SelH.Get())),
-							BorderWidth: 2,
-							BorderColor: core.RGB(0x4CC9FF),
-							Position:    core.Relative,
-							Background:  paletteFor(ctrl.IsDark.Get()).WindowBg,
+							Width:    core.Pt(core.Points(sess.SelW.Get()) + 12),
+							Height:   core.Pt(core.Points(sess.SelH.Get()) + 12),
+							Padding:  core.All(6),
+							Position: core.Relative,
 						}
-					},
-					OnMouseDown: func(ev core.MouseButtonEvent) {
-						sess.draggingDraw = true
-						sess.dragStart = capture.Point2D{X: float64(ev.Position.X), Y: float64(ev.Position.Y)}
-						sess.penPoints = []capture.Point2D{sess.dragStart}
-						if sess.Tool.Get() == capture.ToolNumber {
-							sess.Stack.Add(capture.Annotation{
-								Tool:     capture.ToolNumber,
-								ColorHex: sess.ColorHex.Get(),
-								Start:    sess.dragStart,
-							})
-							sess.renderPreview()
-							sess.draggingDraw = false
-						}
-					},
-					OnMouseMove: func(ev core.MouseEvent) {
-						if !sess.draggingDraw {
-							return
-						}
-						if sess.Tool.Get() == capture.ToolPen {
-							sess.penPoints = append(sess.penPoints, capture.Point2D{X: float64(ev.Position.X), Y: float64(ev.Position.Y)})
-						}
-					},
-					OnMouseUp: func(ev core.MouseButtonEvent) {
-						if !sess.draggingDraw {
-							return
-						}
-						sess.draggingDraw = false
-						endPt := capture.Point2D{X: float64(ev.Position.X), Y: float64(ev.Position.Y)}
-						sw := capture.StrokeWidths[min(2, max(0, sess.StrokeIndex.Get()))]
-						sess.Stack.Add(capture.Annotation{
-							Tool:        sess.Tool.Get(),
-							ColorHex:    sess.ColorHex.Get(),
-							StrokeWidth: sw,
-							Start:       sess.dragStart,
-							End:         endPt,
-							Points:      sess.penPoints,
-							Text:        "标注说明",
-						})
-						sess.renderPreview()
 					},
 					Children: []core.Node{
-						core.Show{
-							When: func() bool { return sess.DrawVersion.Get() >= 0 && len(sess.PreviewPNG.Get()) > 0 },
-							Then: func(*core.Scope) core.Node {
-								return core.Image{
-									Source:     core.ImageSource{Data: sess.PreviewPNG.Get()},
-									ResizeMode: core.Cover,
-									Style:      core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+						core.View{
+							TestID: "capture-selection-box",
+							StyleFunc: func() core.Style {
+								return core.Style{
+									Width:       core.Pt(core.Points(sess.SelW.Get())),
+									Height:      core.Pt(core.Points(sess.SelH.Get())),
+									BorderWidth: 2,
+									BorderColor: core.RGB(0x4CC9FF),
+									Position:    core.Relative,
+									Background:  paletteFor(ctrl.IsDark.Get()).WindowBg,
 								}
 							},
+							OnMouseDown: func(ev core.MouseButtonEvent) {
+								sess.draggingDraw = true
+								sess.dragStart = capture.Point2D{X: float64(ev.Position.X), Y: float64(ev.Position.Y)}
+								sess.penPoints = []capture.Point2D{sess.dragStart}
+								if sess.Tool.Get() == capture.ToolNumber {
+									sess.Stack.Add(capture.Annotation{
+										Tool:     capture.ToolNumber,
+										ColorHex: sess.ColorHex.Get(),
+										Start:    sess.dragStart,
+									})
+									sess.renderPreview()
+									sess.draggingDraw = false
+								}
+							},
+							OnMouseMove: func(ev core.MouseEvent) {
+								if !sess.draggingDraw {
+									return
+								}
+								if sess.Tool.Get() == capture.ToolPen {
+									sess.penPoints = append(sess.penPoints, capture.Point2D{X: float64(ev.Position.X), Y: float64(ev.Position.Y)})
+								}
+							},
+							OnMouseUp: func(ev core.MouseButtonEvent) {
+								if !sess.draggingDraw {
+									return
+								}
+								sess.draggingDraw = false
+								endPt := capture.Point2D{X: float64(ev.Position.X), Y: float64(ev.Position.Y)}
+								sw := capture.StrokeWidths[min(2, max(0, sess.StrokeIndex.Get()))]
+								sess.Stack.Add(capture.Annotation{
+									Tool:        sess.Tool.Get(),
+									ColorHex:    sess.ColorHex.Get(),
+									StrokeWidth: sw,
+									Start:       sess.dragStart,
+									End:         endPt,
+									Points:      sess.penPoints,
+									Text:        "标注说明",
+								})
+								sess.renderPreview()
+							},
+							Children: []core.Node{
+								core.Show{
+									When: func() bool { return sess.DrawVersion.Get() >= 0 && len(sess.PreviewPNG.Get()) > 0 },
+									Then: func(*core.Scope) core.Node {
+										return core.Image{
+											Source:     core.ImageSource{Data: sess.PreviewPNG.Get()},
+											ResizeMode: core.Cover,
+											Style:      core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+										}
+									},
+								},
+							},
 						},
-						// 8 corner & edge control handles
-						handleDot(core.Pct(0), core.Pct(0)),
-						handleDot(core.Pct(50), core.Pct(0)),
-						handleDot(core.Pct(100), core.Pct(0)),
-						handleDot(core.Pct(0), core.Pct(50)),
-						handleDot(core.Pct(100), core.Pct(50)),
-						handleDot(core.Pct(0), core.Pct(100)),
-						handleDot(core.Pct(50), core.Pct(100)),
-						handleDot(core.Pct(100), core.Pct(100)),
+						// 8 corner & edge control handles rendered cleanly on top with zero outer clipping
+						handleDotAt(func() core.Points { return 6 }, func() core.Points { return 6 }),
+						handleDotAt(func() core.Points { return 6 + core.Points(sess.SelW.Get())*0.5 }, func() core.Points { return 6 }),
+						handleDotAt(func() core.Points { return 6 + core.Points(sess.SelW.Get()) }, func() core.Points { return 6 }),
+						handleDotAt(func() core.Points { return 6 }, func() core.Points { return 6 + core.Points(sess.SelH.Get())*0.5 }),
+						handleDotAt(func() core.Points { return 6 + core.Points(sess.SelW.Get()) }, func() core.Points { return 6 + core.Points(sess.SelH.Get())*0.5 }),
+						handleDotAt(func() core.Points { return 6 }, func() core.Points { return 6 + core.Points(sess.SelH.Get()) }),
+						handleDotAt(func() core.Points { return 6 + core.Points(sess.SelW.Get())*0.5 }, func() core.Points { return 6 + core.Points(sess.SelH.Get()) }),
+						handleDotAt(func() core.Points { return 6 + core.Points(sess.SelW.Get()) }, func() core.Points { return 6 + core.Points(sess.SelH.Get()) }),
 					},
 				},
 

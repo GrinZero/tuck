@@ -14,6 +14,7 @@ import (
 	"github.com/GrinZero/tuck/internal/plugin"
 	"github.com/GrinZero/tuck/internal/plugins/capture"
 	"github.com/GrinZero/tuck/internal/plugins/keepawake"
+	"github.com/GrinZero/tuck/internal/plugins/menubar"
 )
 
 // =========================================================================
@@ -334,9 +335,9 @@ func renderOverviewWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 						return "已停用"
 					}
 					if mc.Collapsed {
-						return fmt.Sprintf("收纳中 · 隐 %d 显 %d", len(mc.HiddenItems), len(mc.AlwaysVisible))
+						return fmt.Sprintf("收纳中 · 隐 %d 显 %d", ctrl.MenuBarHiddenCount(), ctrl.MenuBarVisibleCount())
 					}
-					return fmt.Sprintf("全部展开 · 共 %d 项", len(mc.HiddenItems)+len(mc.AlwaysVisible))
+					return fmt.Sprintf("全部展开 · 共 %d 项", ctrl.MenuBarHiddenCount()+ctrl.MenuBarVisibleCount())
 				},
 				func() bool { return ctrl.IsPluginRunning(PageMenuBar) },
 				ctrl.ToggleMenuBarEnabled,
@@ -616,47 +617,97 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 		}
 	}
 
-	chipNode := func(name string, inHidden bool) core.Node {
+	// Ice-style authentic macOS menu-bar horizontal glass blue capsule item renderer.
+	// Renders the real 2x Retina captured PNG pixels (or SF Symbol / running app icon)
+	// in exact macOS menu bar order, with hover highlight & click-to-move across zones.
+	liveIconNode := func(item menubar.LiveMenuItem, inHidden bool) core.Node {
+		itemW := max(26, item.Width)
+		tipText := item.Owner
+		if item.Badge != "" && item.Badge != item.Owner {
+			tipText = fmt.Sprintf("%s (%s)", item.Owner, item.Badge)
+		}
+		if item.Immovable && !inHidden {
+			tipText += " · 系统固定项"
+		} else if inHidden {
+			tipText += " · 点击移至常显区"
+		} else {
+			tipText += " · 点击移至隐藏区"
+		}
+
 		return core.View{
-			TestID: "menubar-chip-" + name,
-			StyleFunc: func() core.Style {
-				p := paletteFor(ctrl.IsDark.Get())
-				bg := p.FieldBg
-				border := p.Edge
-				if inHidden {
-					bg = p.WellBg
-					border = p.Line
-				}
-				return core.Style{
-					Direction:    core.Row,
-					Height:       core.Pt(32),
-					Padding:      core.Symmetric(0, 11),
-					CornerRadius: 9,
-					Background:   bg,
-					BorderWidth:  1,
-					BorderColor:  border,
-					Gap:          7,
-					AlignItems:   core.AlignCenter,
-				}
+			TestID: fmt.Sprintf("menubar-live-item-%d", item.WindowID),
+			Label:  tipText,
+			Tooltip: core.View{
+				StyleFunc: func() core.Style {
+					p := paletteFor(ctrl.IsDark.Get())
+					return core.Style{
+						Padding:      core.Symmetric(4, 9),
+						CornerRadius: 7,
+						Background:   p.BarBg,
+						BorderWidth:  1,
+						BorderColor:  p.Edge,
+					}
+				},
+				Children: []core.Node{
+					core.Text{
+						Content: tipText,
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 11, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+						},
+					},
+				},
+			},
+			Style: core.Style{
+				Width:          core.Pt(core.Points(itemW)),
+				Height:         core.Pt(34),
+				CornerRadius:   7,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifyCenter,
+				FlexShrink:     core.Shrink(0),
 			},
 			OnPress: func(core.PressEvent) {
-				ctrl.MoveMenuBarItem(name, !inHidden)
+				ctrl.MoveLiveMenuBarItem(item.ID, !inHidden)
 			},
 			Children: []core.Node{
-				lucideIcon(lucide.GripVertical(), 12, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Hint }),
-				core.Text{
-					Content: name,
-					StyleFunc: func() core.Style {
-						p := paletteFor(ctrl.IsDark.Get())
-						col := p.Text
-						if inHidden {
-							col = p.Mid
+				core.Show{
+					When: func() bool { return len(item.PNGData) > 0 },
+					Then: func(*core.Scope) core.Node {
+						return core.Image{
+							Source:     core.ImageSource{Data: item.PNGData},
+							ResizeMode: core.Contain,
+							Style: core.Style{
+								Width:  core.Pt(core.Points(itemW)),
+								Height: core.Pt(32),
+							},
 						}
-						return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: col}
+					},
+					Else: func(*core.Scope) core.Node {
+						return core.Text{
+							Content: item.Owner,
+							Style: core.Style{
+								FontSize:   11,
+								FontWeight: core.FontWeightMedium,
+								Color:      core.RGB(0xFFFFFF),
+							},
+						}
 					},
 				},
 			},
 		}
+	}
+
+	// Translucent macOS menu-bar blue capsule palette matching the Ice reference layout in both Dark & Light.
+	barCapsuleBg := func() core.Color {
+		if ctrl.IsDark.Get() {
+			return core.RGB(0x2876B0)
+		}
+		return core.RGB(0x2E84C2)
+	}
+	barCapsuleBorder := func() core.Color {
+		if ctrl.IsDark.Get() {
+			return core.RGB(0x63BDFB).Faded(0.42)
+		}
+		return core.RGB(0x1E6CA6).Faded(0.45)
 	}
 
 	triggerBtn := func(val, label string) core.Node {
@@ -740,7 +791,7 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 
 	return vstack(
 		core.Style{Width: core.Pct(100), Gap: 14},
-		// Header
+		// Header + Collapsed/Expanded switch + Refresh button
 		vstack(
 			core.Style{Gap: 8},
 			hstack(
@@ -752,186 +803,312 @@ func renderMenuBarWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 						return core.Style{FontSize: 23, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 					},
 				},
-				hstackDyn(
-					func() core.Style {
-						p := paletteFor(ctrl.IsDark.Get())
-						return core.Style{Padding: core.All(3), CornerRadius: 10, Background: p.WellBg, BorderWidth: 1, BorderColor: p.Line, Gap: 2}
+				hstack(
+					core.Style{Gap: 8, AlignItems: core.AlignCenter},
+					core.View{
+						TestID: "btn-menubar-refresh",
+						Label:  "刷新本机顶栏图标",
+						StyleFunc: func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{
+								Width:          core.Pt(32),
+								Height:         core.Pt(32),
+								CornerRadius:   9,
+								Background:     p.WellBg,
+								BorderWidth:    1,
+								BorderColor:    p.Line,
+								AlignItems:     core.AlignCenter,
+								JustifyContent: core.JustifyCenter,
+							}
+						},
+						OnPress: func(core.PressEvent) { ctrl.RefreshLiveMenuBar() },
+						Children: []core.Node{
+							lucideIcon(lucide.RefreshCw(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+						},
 					},
-					modePill(true, "收纳中", lucide.EyeOff()),
-					modePill(false, "全部展开", lucide.Eye()),
+					hstackDyn(
+						func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{Padding: core.All(3), CornerRadius: 10, Background: p.WellBg, BorderWidth: 1, BorderColor: p.Line, Gap: 2}
+						},
+						modePill(true, "收纳中", lucide.EyeOff()),
+						modePill(false, "全部展开", lucide.Eye()),
+					),
 				),
 			),
 			core.Text{
-				Content: "点击下方芯片即可在「常显区」与「隐藏区」间切换，让 Mac 顶部状态栏保持清爽。",
+				Content: "实时读取本机真实顶部状态栏图标，点击任意图标可在「常显区」与「隐藏区」间切换。",
 				StyleFunc: func() core.Style {
 					return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Hint}
 				},
 			},
 		),
 
-		// Live macOS top bar preview strip
-		hstackDyn(
-			func() core.Style {
-				p := paletteFor(ctrl.IsDark.Get())
-				return core.Style{
-					Height:         core.Pt(42),
-					Padding:        core.Symmetric(0, 14),
-					CornerRadius:   12,
-					Background:     p.WellBg,
-					BorderWidth:    1,
-					BorderColor:    p.Line,
-					AlignItems:     core.AlignCenter,
-					JustifyContent: core.JustifySpaceBetween,
-				}
+		// Inline permission guidance if Screen Recording or Accessibility is missing
+		core.Show{
+			When: func() bool {
+				st := ctrl.MenuBarStatus.Get()
+				return !st.ScreenCaptureAccess || !st.AccessibilityTrusted
 			},
-			core.Text{
-				Content: "实时顶栏预览 · 点击分隔符展开隐藏区",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint}
-				},
-			},
-			hstack(
-				core.Style{Gap: 10, AlignItems: core.AlignCenter},
-				core.View{
-					TestID: "menubar-preview-sep",
-					StyleFunc: func() core.Style {
+			Then: func(*core.Scope) core.Node {
+				return hstackDyn(
+					func() core.Style {
 						p := paletteFor(ctrl.IsDark.Get())
 						return core.Style{
-							Height:         core.Pt(24),
-							Padding:        core.Symmetric(0, 9),
-							CornerRadius:   7,
-							Background:     p.SoftFill(p.AccentMint),
+							Padding:        core.Symmetric(9, 13),
+							CornerRadius:   11,
+							Background:     p.SoftFill(p.AccentAmber),
 							BorderWidth:    1,
-							BorderColor:    p.SoftBorder(p.AccentMint),
+							BorderColor:    p.SoftBorder(p.AccentAmber),
 							AlignItems:     core.AlignCenter,
-							JustifyContent: core.JustifyCenter,
+							JustifyContent: core.JustifySpaceBetween,
+							Gap:            10,
 						}
 					},
-					OnPress: func(core.PressEvent) { ctrl.ToggleMenuBarCollapsed() },
-					Children: []core.Node{
-						core.Text{
-							ContentFunc: func() string {
-								mc := ctrl.MenuBarConfig.Get()
-								sym := "<"
-								if mc.SeparatorStyle == "dots" {
-									sym = "•••"
-								} else if mc.SeparatorStyle == "whale" {
-									sym = "⋖"
-								}
-								return fmt.Sprintf("%s %d", sym, len(mc.HiddenItems))
-							},
-							StyleFunc: func() core.Style {
-								return core.Style{FontSize: 12, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).AccentMint}
-							},
+					core.Text{
+						ContentFunc: func() string {
+							st := ctrl.MenuBarStatus.Get()
+							if !st.ScreenCaptureAccess && !st.AccessibilityTrusted {
+								return "需要「录屏」与「辅助功能」权限以截取真实顶栏图标像素并同步移动位置。"
+							}
+							if !st.ScreenCaptureAccess {
+								return "授权「屏幕录制」权限后即可实时显示系统顶栏每个图标的真实像素画面。"
+							}
+							return "授权「辅助功能」权限后即可识别全部隐藏应用并同步移动系统顶栏图标。"
+						},
+						StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1} },
+					},
+					core.View{
+						OnPress: func(core.PressEvent) { ctrl.StartAccessibilityGuide() },
+						Children: []core.Node{
+							core.Text{Content: "前往授权", StyleFunc: func() core.Style { return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).AccentAmber} }},
 						},
 					},
-				},
-				lucideIcon(lucide.Wifi(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
-				lucideIcon(lucide.Battery(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
-				lucideIcon(lucide.SlidersHorizontal(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
-				core.Text{
-					Content: "10:00",
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, FontWeight: core.FontWeightBold, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Text}
-					},
-				},
-			),
-		),
-
-		// Always Visible Zone
-		vstackDyn(
-			func() core.Style {
-				p := paletteFor(ctrl.IsDark.Get())
-				return core.Style{
-					Padding:      core.All(14),
-					CornerRadius: 14,
-					Background:   p.CardBg,
-					BorderWidth:  1,
-					BorderColor:  p.Line,
-					Gap:          10,
-				}
+				)
 			},
+		},
+
+		// =====================================================================
+		// Bar 1: Visible (常显区) — Ice-style macOS Menu Bar Horizontal Glass Capsule
+		// =====================================================================
+		vstack(
+			core.Style{Width: core.Pct(100), Gap: 8},
 			hstack(
 				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
 				hstack(
 					core.Style{Gap: 7, AlignItems: core.AlignCenter},
-					core.View{StyleFunc: func() core.Style {
-						return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: paletteFor(ctrl.IsDark.Get()).AccentMint}
-					}},
 					core.Text{
 						Content: "常显区",
 						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							return core.Style{FontSize: 14, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+						},
+					},
+					core.Text{
+						Content: "Visible",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Hint}
 						},
 					},
 				),
 				core.Text{
 					TestID: "menubar-visible-count",
 					ContentFunc: func() string {
-						return fmt.Sprintf("%d 个 · 始终可见", len(ctrl.MenuBarConfig.Get().AlwaysVisible))
+						return fmt.Sprintf("%d 个真实图标 · 始终可见", ctrl.MenuBarVisibleCount())
 					},
 					StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 				},
 			),
 			core.View{
-				Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+				TestID: "menubar-capsule-visible",
+				StyleFunc: func() core.Style {
+					return core.Style{
+						Width:          core.Pct(100),
+						Height:         core.Pt(56),
+						CornerRadius:   15,
+						Background:     barCapsuleBg(),
+						BorderWidth:    1.2,
+						BorderColor:    barCapsuleBorder(),
+						Padding:        core.Symmetric(0, 10),
+						Direction:      core.Row,
+						AlignItems:     core.AlignCenter,
+						JustifyContent: core.JustifyEnd,
+						Overflow:       core.Hidden,
+					}
+				},
 				Children: []core.Node{
-					core.Each(
-						func() []string { return ctrl.MenuBarConfig.Get().AlwaysVisible },
-						func(s string) string { return "vis-" + s },
-						func(_ *core.Scope, item func() string, _ func() int) core.Node {
-							return chipNode(item(), false)
+					ui.ScrollView{
+						Horizontal: true,
+						EdgeColor:  barCapsuleBg,
+						Style:      core.Style{FlexGrow: 1, Height: core.Pt(44)},
+						ContentStyle: core.Style{
+							Direction:      core.Row,
+							MinWidth:       core.Pct(100),
+							Height:         core.Pt(44),
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyEnd,
+							Padding:        core.Symmetric(0, 6),
+							Gap:            2,
 						},
-					),
+						Children: []core.Node{
+							// Leading Ice-style crisp white dot separator (•)
+							core.View{
+								Style: core.Style{
+									Width:          core.Pt(26),
+									Height:         core.Pt(34),
+									AlignItems:     core.AlignCenter,
+									JustifyContent: core.JustifyCenter,
+									FlexShrink:     core.Shrink(0),
+								},
+								Children: []core.Node{
+									core.View{
+										Style: core.Style{
+											Width:        core.Pt(7),
+											Height:       core.Pt(7),
+											CornerRadius: 4,
+											Background:   core.RGB(0xFFFFFF).Faded(0.95),
+										},
+									},
+								},
+							},
+							core.Each(
+								func() []menubar.LiveMenuItem { return ctrl.MenuBarStatus.Get().VisibleLiveItems() },
+								func(it menubar.LiveMenuItem) string { return "vis-" + it.ID },
+								func(_ *core.Scope, itemFn func() menubar.LiveMenuItem, _ func() int) core.Node {
+									return liveIconNode(itemFn(), false)
+								},
+							),
+						},
+					},
 				},
 			},
 		),
 
-		// Hidden Zone
-		vstackDyn(
-			func() core.Style {
-				p := paletteFor(ctrl.IsDark.Get())
-				return core.Style{
-					Padding:      core.All(14),
-					CornerRadius: 14,
-					Background:   p.CardBg,
-					BorderWidth:  1,
-					BorderColor:  p.Line,
-					Gap:          10,
-				}
-			},
+		// =====================================================================
+		// Bar 2: Hidden (隐藏区) — Ice-style macOS Menu Bar Horizontal Glass Capsule + Thin Scrollbar
+		// =====================================================================
+		vstack(
+			core.Style{Width: core.Pct(100), Gap: 8},
 			hstack(
 				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
 				hstack(
 					core.Style{Gap: 7, AlignItems: core.AlignCenter},
-					core.View{StyleFunc: func() core.Style {
-						return core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: paletteFor(ctrl.IsDark.Get()).Hint}
-					}},
 					core.Text{
 						Content: "隐藏区",
 						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							return core.Style{FontSize: 14, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+						},
+					},
+					core.Text{
+						Content: "Hidden",
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Hint}
 						},
 					},
 				),
 				core.Text{
 					TestID: "menubar-hidden-count",
 					ContentFunc: func() string {
-						return fmt.Sprintf("%d 个 · 自动收纳", len(ctrl.MenuBarConfig.Get().HiddenItems))
+						if note := ctrl.MenuBarStatus.Get().LastActionNote; note != "" {
+							return note
+						}
+						return fmt.Sprintf("%d 个真实图标 · 自动收纳", ctrl.MenuBarHiddenCount())
 					},
 					StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
 				},
 			),
 			core.View{
-				Style: core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+				TestID: "menubar-capsule-hidden",
+				StyleFunc: func() core.Style {
+					return core.Style{
+						Width:          core.Pct(100),
+						Height:         core.Pt(62),
+						CornerRadius:   15,
+						Background:     barCapsuleBg(),
+						BorderWidth:    1.2,
+						BorderColor:    barCapsuleBorder(),
+						Padding:        core.Edges{Left: 10, Right: 10, Top: 4, Bottom: 5},
+						Direction:      core.Column,
+						JustifyContent: core.JustifySpaceBetween,
+						Overflow:       core.Hidden,
+					}
+				},
 				Children: []core.Node{
-					core.Each(
-						func() []string { return ctrl.MenuBarConfig.Get().HiddenItems },
-						func(s string) string { return "hid-" + s },
-						func(_ *core.Scope, item func() string, _ func() int) core.Node {
-							return chipNode(item(), true)
+					ui.ScrollView{
+						Horizontal: true,
+						EdgeColor:  barCapsuleBg,
+						Style:      core.Style{Width: core.Pct(100), Height: core.Pt(42)},
+						ContentStyle: core.Style{
+							Direction:      core.Row,
+							MinWidth:       core.Pct(100),
+							Height:         core.Pt(42),
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyEnd,
+							Padding:        core.Symmetric(0, 6),
+							Gap:            2,
 						},
-					),
+						Children: []core.Node{
+							// Leading separator chevron (< / ••• / ⋖) matching Ice Hidden bar
+							core.View{
+								TestID: "menubar-hidden-sep",
+								Style: core.Style{
+									Width:          core.Pt(26),
+									Height:         core.Pt(34),
+									AlignItems:     core.AlignCenter,
+									JustifyContent: core.JustifyCenter,
+									FlexShrink:     core.Shrink(0),
+								},
+								OnPress: func(core.PressEvent) { ctrl.ToggleMenuBarCollapsed() },
+								Children: []core.Node{
+									core.Show{
+										When: func() bool { return ctrl.MenuBarConfig.Get().SeparatorStyle == "chevron" },
+										Then: func(*core.Scope) core.Node {
+											return lucideIcon(lucide.ChevronLeft(), 13, func() core.Color { return core.RGB(0xFFFFFF).Faded(0.92) })
+										},
+										Else: func(*core.Scope) core.Node {
+											return core.Text{
+												ContentFunc: func() string {
+													if ctrl.MenuBarConfig.Get().SeparatorStyle == "dots" {
+														return "•••"
+													}
+													return "⋖"
+												},
+												Style: core.Style{FontSize: 12, FontWeight: core.FontWeightBold, Color: core.RGB(0xFFFFFF).Faded(0.92)},
+											}
+										},
+									},
+								},
+							},
+							core.Each(
+								func() []menubar.LiveMenuItem { return ctrl.MenuBarStatus.Get().HiddenLiveItems() },
+								func(it menubar.LiveMenuItem) string { return "hid-" + it.ID },
+								func(_ *core.Scope, itemFn func() menubar.LiveMenuItem, _ func() int) core.Node {
+									return liveIconNode(itemFn(), true)
+								},
+							),
+						},
+					},
+					// Subtle bottom horizontal scrollbar track & right-aligned thumb matching Ice reference
+					core.View{
+						Style: core.Style{
+							Width:          core.Pct(100),
+							Height:         core.Pt(6),
+							CornerRadius:   3,
+							Background:     core.RGB(0xFFFFFF).Faded(0.10),
+							Direction:      core.Row,
+							JustifyContent: core.JustifyEnd,
+							AlignItems:     core.AlignCenter,
+						},
+						Children: []core.Node{
+							core.View{
+								Style: core.Style{
+									Width:        core.Pt(82),
+									Height:       core.Pt(6),
+									CornerRadius: 3,
+									Background:   core.RGB(0xFFFFFF).Faded(0.62),
+								},
+							},
+						},
+					},
 				},
 			},
 		),
@@ -1703,15 +1880,53 @@ func renderKeepAwakeWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 							core.Text{Content: "+ 15 分钟", StyleFunc: func() core.Style { return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text} }},
 						},
 					},
+					// P2 fix: visually disabled and non-interactive when KeepAwake is standby (00:00:00).
 					core.View{
 						TestID: "btn-keepawake-stop",
 						StyleFunc: func() core.Style {
 							p := paletteFor(ctrl.IsDark.Get())
-							return core.Style{Height: core.Pt(28), Padding: core.Symmetric(0, 12), CornerRadius: 8, Background: p.SoftFill(p.AccentCoral), BorderWidth: 1, BorderColor: p.SoftBorder(p.AccentCoral), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
+							active := ctrl.KeepAwakeStatus.Get().Active
+							if !active {
+								return core.Style{
+									Height:         core.Pt(28),
+									Padding:        core.Symmetric(0, 12),
+									CornerRadius:   8,
+									Background:     p.WellBg,
+									BorderWidth:    1,
+									BorderColor:    p.Line,
+									Opacity:        core.Alpha(0.42),
+									AlignItems:     core.AlignCenter,
+									JustifyContent: core.JustifyCenter,
+								}
+							}
+							return core.Style{
+								Height:         core.Pt(28),
+								Padding:        core.Symmetric(0, 12),
+								CornerRadius:   8,
+								Background:     p.SoftFill(p.AccentCoral),
+								BorderWidth:    1,
+								BorderColor:    p.SoftBorder(p.AccentCoral),
+								AlignItems:     core.AlignCenter,
+								JustifyContent: core.JustifyCenter,
+							}
 						},
-						OnPress: func(core.PressEvent) { ctrl.StopKeepAwake() },
+						OnPress: func(core.PressEvent) {
+							if ctrl.KeepAwakeStatus.Get().Active {
+								ctrl.StopKeepAwake()
+							}
+						},
 						Children: []core.Node{
-							core.Text{Content: "立即停止", StyleFunc: func() core.Style { return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).AccentCoral} }},
+							core.Text{
+								Content: "立即停止",
+								StyleFunc: func() core.Style {
+									p := paletteFor(ctrl.IsDark.Get())
+									col := p.Hint
+									if ctrl.KeepAwakeStatus.Get().Active {
+										col = p.AccentCoral
+									}
+									return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: col}
+								},
+							},
 						},
 					},
 				),
@@ -2125,7 +2340,7 @@ func TrayPanelView(_ *core.Scope, ctrl *Controller, openMain func(), quitApp fun
 						ContentFunc: func() string {
 							mc := ctrl.MenuBarConfig.Get()
 							if mc.Collapsed {
-								return fmt.Sprintf("已隐藏 %d 个图标", len(mc.HiddenItems))
+								return fmt.Sprintf("已隐藏 %d 个图标", ctrl.MenuBarHiddenCount())
 							}
 							return "全部图标已展开"
 						},

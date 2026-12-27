@@ -48,6 +48,7 @@ func TestProceduralScenePropsAndQAInvariants(t *testing.T) {
 	parts := whale3d.BuildSceneProps()
 	counts := map[whale3d.SceneMode]int{}
 	hasLightMenuBarHidden := false
+	hasLightMenuBarVis := false
 	steamCount := 0
 	for _, p := range parts {
 		counts[p.Scene]++
@@ -56,6 +57,9 @@ func TestProceduralScenePropsAndQAInvariants(t *testing.T) {
 		}
 		if p.Tag == "menubar_hidden_dot" && p.LightMat != nil {
 			hasLightMenuBarHidden = true
+		}
+		if p.Tag == "menubar_vis_dot" && p.LightMat != nil {
+			hasLightMenuBarVis = true
 		}
 		if p.Tag == "coffee_steam" {
 			steamCount++
@@ -70,8 +74,8 @@ func TestProceduralScenePropsAndQAInvariants(t *testing.T) {
 			t.Fatalf("missing procedural 3D props for scene %s", mode)
 		}
 	}
-	if !hasLightMenuBarHidden {
-		t.Fatalf("expected Light-mode contrast override for MenuBar 3D hidden dots (QA Fix #4)")
+	if !hasLightMenuBarHidden || !hasLightMenuBarVis {
+		t.Fatalf("expected Light-mode contrast overrides for both hidden and visible MenuBar 3D beads")
 	}
 	if steamCount != 3 {
 		t.Fatalf("expected 3 steam pearls on KeepAwake coffee cup, got %d", steamCount)
