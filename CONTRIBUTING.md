@@ -23,7 +23,7 @@ go test -v -count=1 ./...
 # 3. Run directly from source with the main window visible
 go run . --show-window
 
-# 4. Package a standalone ad-hoc signed Tuck.app bundle
+# 4. Package a standalone Tuck.app bundle (auto-signs with local Developer ID / Apple Development cert, or falls back to ad-hoc)
 ./scripts/build-app.sh
 open dist/Tuck-*-macos_arm64/Tuck.app
 ```
@@ -48,13 +48,17 @@ These flags and environment variables are useful for isolated development, UI in
 | `--demo-dpi-state <tcc-denied\|connected-restore>` | *(empty)* | Render a deterministic Mouse DPI showcase state without touching hardware |
 | `--window-width` / `--window-height` | `1040` / `660` | Override initial window dimensions in points |
 | `TUCK_CONFLICT_LOCKS` | *(empty)* | Comma-separated read-only lock paths for external input daemons; keeps Tuck in safe preview mode when active |
-| `TUCK_CODESIGN_IDENTITY` | `-` (ad-hoc) | Optional signing certificate identity for `./scripts/build-app.sh` so macOS TCC grants survive rebuilds |
+| `TUCK_CODESIGN_IDENTITY` / `CODESIGN_IDENTITY` | Auto (`Developer ID Application` → `Apple Development` → `-`) | Explicit signing identity override for `./scripts/build-app.sh` (`TUCK_CODESIGN_IDENTITY` takes precedence over `CODESIGN_IDENTITY`; set `-` to force ad-hoc) |
 
 ## Bundle Identity & macOS TCC Notes
 
 - **Bundle ID (`v0.3.1+`)**: `dev.pocketlake.tuck` (older `v0.3.0` builds used `dev.grinzero.tuck`).
 - **Input Monitoring (`ListenEvent`)**: Logitech HID++ 2.0 DPI control calls `IOHIDManagerOpen` / `IOHIDDeviceOpen`, which macOS gates under **Privacy & Security → Input Monitoring**.
-- **Local rebuilds & ad-hoc signing**: `./scripts/build-app.sh` verifies `CFBundleIdentifier == dev.pocketlake.tuck` and defaults to ad-hoc signing (`--sign -`). Because ad-hoc builds change CDHash on every rebuild (and `v0.3.1` changed Bundle ID from `dev.grinzero.tuck`), remove stale entries in Input Monitoring and re-add the rebuilt `Tuck.app`—or export `TUCK_CODESIGN_IDENTITY="<Your Certificate>"` to keep TCC grants stable across rebuilds.
+- **Automatic local fixed-certificate signing & ad-hoc fallback**: `./scripts/build-app.sh` verifies `CFBundleIdentifier == dev.pocketlake.tuck` and resolves the signing identity dynamically at build time (no personal certificate serials are stored in the repository):
+  1. Explicit override via `TUCK_CODESIGN_IDENTITY` (highest priority) or `CODESIGN_IDENTITY` (set `-` to force ad-hoc).
+  2. Auto-discovery from the local login keychain (`security find-identity -v -p codesigning`), preferring a valid `Developer ID Application` identity, then a valid `Apple Development` identity (selected by SHA-1 hash to avoid duplicate-name ambiguity).
+  3. Smooth fallback to ad-hoc (`-`) when no valid signing certificate exists (such as external CI).
+- **Inside-out signing & TCC stability**: The build signs every embedded `.dylib`, refreshes the bundled `nsgo-extension.yaml` SHA-256 digests to match the signed `.dylib` files, signs the main executable under `Contents/MacOS`, signs the outer `.app` bundle, and runs `codesign --verify --deep --strict`. Signing with a stable local `Apple Development` (free Apple ID in Xcode) or `Developer ID Application` certificate keeps macOS TCC anchored to `Bundle ID + Certificate` across local rebuilds instead of single-build ad-hoc CDHashes.
 
 ## Safety Invariants to Preserve
 

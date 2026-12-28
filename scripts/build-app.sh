@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# shellcheck source=scripts/codesign-lib.sh
+source "$ROOT_DIR/scripts/codesign-lib.sh"
+
 echo "==> Step 1: Building nativeext & purego system libraries (.dylib)"
 ./scripts/build-plugins.sh
 
@@ -35,24 +38,24 @@ rm -rf "$DEST_SYS"
 mkdir -p "$DEST_SYS/lib/macos-arm64"
 cp "$ROOT_DIR/plugins/tuck-sys/lib/macos-arm64/libtuck_sys.dylib" "$DEST_SYS/lib/macos-arm64/libtuck_sys.dylib"
 
-SIGN_IDENTITY="${TUCK_CODESIGN_IDENTITY:--}"
-echo "==> Step 4: Signing $APP_BUNDLE (identity: ${SIGN_IDENTITY})"
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+resolve_codesign_identity
+SIGN_IDENTITY="$RESOLVED_CODESIGN_IDENTITY"
+echo "==> Step 4: Signing $APP_BUNDLE inside-out (identity: ${RESOLVED_CODESIGN_LABEL}, source: ${RESOLVED_CODESIGN_SOURCE})"
+sign_app_bundle "$APP_BUNDLE" "$SIGN_IDENTITY"
 
-echo "==> Step 5: Verifying Bundle ID & codesign identity"
+echo "==> Step 5: Verifying Bundle ID, embedded .dylibs, manifests & codesign identity"
 EXPECTED_BUNDLE_ID="dev.pocketlake.tuck"
+verify_app_bundle "$APP_BUNDLE" "$EXPECTED_BUNDLE_ID"
 ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true)"
-if [[ "$ACTUAL_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]]; then
-  echo "ERROR: CFBundleIdentifier mismatch: got '${ACTUAL_BUNDLE_ID}', expected '${EXPECTED_BUNDLE_ID}'" >&2
-  exit 1
-fi
-codesign --verify --deep --strict "$APP_BUNDLE"
+SIG_SUMMARY="$(describe_app_signature "$APP_BUNDLE")"
 echo "    Bundle ID : $ACTUAL_BUNDLE_ID (v0.3.1+; legacy v0.3.0 used dev.grinzero.tuck)"
+echo "    Source    : $RESOLVED_CODESIGN_SOURCE"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
-  echo "    Signature : ad-hoc (-) — macOS TCC (Input Monitoring / Accessibility) may require re-toggling after rebuild."
-  echo "                Tip: set TUCK_CODESIGN_IDENTITY='<Your Dev Cert>' to preserve TCC grants across rebuilds."
+  echo "    Signature : $SIG_SUMMARY — ad-hoc fallback; macOS TCC (Accessibility / Screen Recording / Input Monitoring) may require re-toggling after rebuild."
+  echo "                Tip: sign in with a free Apple ID in Xcode to create a local 'Apple Development' cert, or set TUCK_CODESIGN_IDENTITY / CODESIGN_IDENTITY."
 else
-  echo "    Signature : $SIGN_IDENTITY"
+  echo "    Signature : $SIG_SUMMARY"
+  echo "                Fixed certificate active — macOS TCC grants remain anchored to Bundle ID + certificate across local rebuilds."
 fi
 
 echo "==> Build complete: $APP_BUNDLE"

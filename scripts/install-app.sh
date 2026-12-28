@@ -7,6 +7,8 @@ set -euo pipefail
 #   ./scripts/install-app.sh [--source /path/to/Tuck.app] [--target /Applications/Tuck.app] [--dry-run]
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/codesign-lib.sh
+source "$ROOT_DIR/scripts/codesign-lib.sh"
 SOURCE_APP=""
 TARGET_APP="/Applications/Tuck.app"
 DRY_RUN=0
@@ -50,11 +52,14 @@ if [[ ! -f "$SOURCE_APP/Contents/Info.plist" || ! -x "$SOURCE_APP/Contents/MacOS
   exit 1
 fi
 
+SIG_SUMMARY="$(describe_app_signature "$SOURCE_APP")"
 echo "==> Source bundle: $SOURCE_APP"
+echo "==> Signature    : $SIG_SUMMARY"
 echo "==> Target bundle: $TARGET_APP"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] Verified source bundle and target path. No files were modified."
+  verify_app_bundle "$SOURCE_APP" "dev.pocketlake.tuck"
+  echo "[dry-run] Verified source bundle, embedded .dylibs, manifests, and signature. No files were modified."
   exit 0
 fi
 
@@ -63,7 +68,7 @@ STAGING_APP="${TARGET_APP}.staging.$$"
 
 rm -rf "$STAGING_APP"
 ditto "$SOURCE_APP" "$STAGING_APP"
-codesign --verify --deep --strict "$STAGING_APP"
+verify_app_bundle "$STAGING_APP" "dev.pocketlake.tuck"
 
 if [[ -d "$TARGET_APP" ]]; then
   rm -rf "$TARGET_APP"
