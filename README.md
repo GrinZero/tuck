@@ -58,9 +58,17 @@ Make a standard two-side-button mouse (such as a Logitech ERGO M575) feel like a
 
 ## Getting Started
 
-Tuck currently distributes as source that you build locally into a native macOS `.app` bundle.
+Install Tuck in one line with the official Homebrew Tap (recommended), or build locally from source on Apple Silicon Macs.
 
-### Requirements
+### Install with Homebrew (Recommended)
+
+```sh
+brew install --cask pocketlake/tap/tuck
+```
+
+The official cask automatically clears the macOS quarantine attribute during install, so no extra `--no-quarantine` flag is needed. Launch **Tuck** from `/Applications` (or Spotlight); it lives quietly in the top-right **menu bar** (look for the whale icon).
+
+### Requirements (Build from Source)
 
 - **macOS on Apple Silicon** (`arm64`)
 - **Xcode Command Line Tools** (`xcode-select --install`)

@@ -58,9 +58,17 @@ Tuck 启动后静默驻留在顶部菜单栏（不占程序坞 Dock 图标），
 
 ## 安装与上手
 
-Tuck 目前提供源码本地构建，几步即可打包成独立的 macOS 原生 `Tuck.app`。
+推荐通过官方 Homebrew Tap 一行安装，也可以在 Apple Silicon Mac 上从源码本地构建。
 
-### 运行环境
+### 通过 Homebrew 安装（推荐）
+
+```sh
+brew install --cask pocketlake/tap/tuck
+```
+
+官方 cask 内置自动清理 macOS 隔离属性，无需额外添加 `--no-quarantine` 参数。安装后从「应用程序」或聚焦搜索打开 **Tuck**，小鲸鱼图标会静默驻留在屏幕右上角 **顶部菜单栏**。
+
+### 运行环境（源码构建）
 
 - **Apple Silicon 芯片的 Mac**（`arm64`）
 - **Xcode Command Line Tools**（未安装可执行 `xcode-select --install`）
