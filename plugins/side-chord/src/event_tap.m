@@ -438,23 +438,24 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
 
 NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active) {
     if (!eng) {
-        return @{@"active": @(plugin_active)};
+        return @{@"active": [NSNumber numberWithBool:plugin_active ? YES : NO]};
     }
     pthread_mutex_lock(&eng->lock);
-    BOOL liveRequested = eng->live_requested;
-    BOOL liveActive = eng->running && (eng->tap != NULL);
+    BOOL liveRequested = eng->live_requested ? YES : NO;
+    BOOL liveActive = (eng->running && (eng->tap != NULL)) ? YES : NO;
     NSString *lastAction = [NSString stringWithUTF8String:eng->last_action];
     NSString *lastError = [NSString stringWithUTF8String:eng->last_error];
     int upBtn = eng->cfg.up_button;
     int downBtn = eng->cfg.down_button;
     pthread_mutex_unlock(&eng->lock);
 
+    BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
     return @{
-        @"active": @(plugin_active),
-        @"live_capture_requested": @(liveRequested),
-        @"live_tap_active": @(liveActive),
-        @"accessibility_trusted": @(AXIsProcessTrusted()),
-        @"middle_button_passthrough": @YES,
+        @"active": [NSNumber numberWithBool:plugin_active ? YES : NO],
+        @"live_capture_requested": [NSNumber numberWithBool:liveRequested],
+        @"live_tap_active": [NSNumber numberWithBool:liveActive],
+        @"accessibility_trusted": [NSNumber numberWithBool:axTrusted],
+        @"middle_button_passthrough": [NSNumber numberWithBool:YES],
         @"middle_passthrough_count": @((unsigned long long)atomic_load(&eng->middle_passthrough_count)),
         @"intercepted_count": @((unsigned long long)atomic_load(&eng->intercepted_count)),
         @"action_count": @((unsigned long long)atomic_load(&eng->action_count)),

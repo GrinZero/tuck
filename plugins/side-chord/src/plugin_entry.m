@@ -136,7 +136,7 @@ static void sim_action_cb(const sc_action_event_t *ev, void *user_data) {
         @"expr": [NSString stringWithUTF8String:ev->binding.expr] ?: @"",
         @"key": [NSString stringWithUTF8String:ev->binding.key_name] ?: @"",
         @"kind": [NSString stringWithUTF8String:kind],
-        @"autorepeat": @(ev->is_autorepeat),
+        @"autorepeat": [NSNumber numberWithBool:ev->is_autorepeat ? YES : NO],
         @"at_ms": @((unsigned long long)ev->at_ms)
     }];
 }
@@ -216,8 +216,8 @@ static NSData *handle_simulate_event(NSDictionary *req) {
     }
 
     NSDictionary *resp = @{
-        @"dry_run": @YES,
-        @"middle_button_passthrough": @(middlePassthrough),
+        @"dry_run": [NSNumber numberWithBool:YES],
+        @"middle_button_passthrough": [NSNumber numberWithBool:middlePassthrough ? YES : NO],
         @"actions": ctx.actions
     };
     return [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil]
@@ -316,7 +316,7 @@ static nsgo_nativeext_status_t side_chord_invoke(
             bool ok = sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg,
                                                  g_plugin.active && g_plugin.live_requested);
             NSMutableDictionary *st = [sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active) mutableCopy];
-            st[@"applied"] = @(ok);
+            st[@"applied"] = [NSNumber numberWithBool:ok ? YES : NO];
             NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
             return write_nsdata_out(resp, output);
         }

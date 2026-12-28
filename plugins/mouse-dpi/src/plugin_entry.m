@@ -95,14 +95,14 @@ static NSData *run_codec_self_test(void) {
     bool match_ok = norm_ok && hidpp20_match_response(norm20, 0xFF, 0x09, 0x03, 0x0A, &is_err, &err_code);
 
     NSDictionary *res = @{
-        @"m575_ok": @((BOOL)(m575_ok && m575_caps.is_range && m575_caps.min_dpi == 100 && m575_caps.max_dpi == 2000 && m575_caps.step == 50)),
+        @"m575_ok": [NSNumber numberWithBool:(m575_ok && m575_caps.is_range && m575_caps.min_dpi == 100 && m575_caps.max_dpi == 2000 && m575_caps.step == 50) ? YES : NO],
         @"m575_snap_1120": @(hidpp20_snap_dpi(&m575_caps, 1120)),
         @"m575_snap_1130": @(hidpp20_snap_dpi(&m575_caps, 1130)),
         @"m575_snap_low": @(hidpp20_snap_dpi(&m575_caps, 50)),
         @"m575_snap_high": @(hidpp20_snap_dpi(&m575_caps, 4000)),
-        @"discrete_ok": @((BOOL)(disc_ok && !disc_caps.is_range && disc_caps.discrete_count == 4 && disc_caps.min_dpi == 400 && disc_caps.max_dpi == 1600)),
+        @"discrete_ok": [NSNumber numberWithBool:(disc_ok && !disc_caps.is_range && disc_caps.discrete_count == 4 && disc_caps.min_dpi == 400 && disc_caps.max_dpi == 1600) ? YES : NO],
         @"discrete_snap_1100": @(hidpp20_snap_dpi(&disc_caps, 1100)),
-        @"error_match_ok": @((BOOL)(match_ok && is_err && err_code == 0x03))
+        @"error_match_ok": [NSNumber numberWithBool:(match_ok && is_err && err_code == 0x03) ? YES : NO]
     };
     return [NSJSONSerialization dataWithJSONObject:res options:0 error:nil]
                ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
@@ -134,7 +134,7 @@ static nsgo_nativeext_status_t mouse_dpi_activate(nsgo_nativeext_handle_t instan
         "{"
         "\"id\":\"dev.pocketlake.tuck.mouse-dpi\","
         "\"name\":\"鼠标 DPI（HID++ 2.0）\","
-        "\"version\":\"0.3.2\","
+        "\"version\":\"0.3.3\","
         "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，支持蓝牙重连与唤醒自动恢复\","
         "\"settings_kind\":\"mouse-dpi\","
         "\"capabilities\":[\"hidpp20-dpi\",\"iokit-non-exclusive\",\"reconnect-monitor\"]"
@@ -200,9 +200,9 @@ static nsgo_nativeext_status_t mouse_dpi_invoke(
                 }
             }
             NSDictionary *resp = @{
-                @"active": @((BOOL)g_dpi_plugin.active),
-                @"auto_apply_on_launch": @((BOOL)g_dpi_plugin.auto_apply_on_launch),
-                @"auto_restore_on_reconnect": @((BOOL)g_dpi_plugin.auto_restore_on_reconnect),
+                @"active": [NSNumber numberWithBool:g_dpi_plugin.active ? YES : NO],
+                @"auto_apply_on_launch": [NSNumber numberWithBool:g_dpi_plugin.auto_apply_on_launch ? YES : NO],
+                @"auto_restore_on_reconnect": [NSNumber numberWithBool:g_dpi_plugin.auto_restore_on_reconnect ? YES : NO],
                 @"applied": @YES
             };
             NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
@@ -212,9 +212,9 @@ static nsgo_nativeext_status_t mouse_dpi_invoke(
         if ([m isEqualToString:@"get_status"]) {
             NSDictionary *perm = md_check_input_monitoring_status();
             NSDictionary *resp = @{
-                @"active": @((BOOL)g_dpi_plugin.active),
-                @"auto_apply_on_launch": @((BOOL)g_dpi_plugin.auto_apply_on_launch),
-                @"auto_restore_on_reconnect": @((BOOL)g_dpi_plugin.auto_restore_on_reconnect),
+                @"active": [NSNumber numberWithBool:g_dpi_plugin.active ? YES : NO],
+                @"auto_apply_on_launch": [NSNumber numberWithBool:g_dpi_plugin.auto_apply_on_launch ? YES : NO],
+                @"auto_restore_on_reconnect": [NSNumber numberWithBool:g_dpi_plugin.auto_restore_on_reconnect ? YES : NO],
                 @"input_monitoring_access": perm[@"input_monitoring_access"] ?: @"unknown",
                 @"app_identity": perm[@"app_identity"] ?: @{}
             };
@@ -281,7 +281,7 @@ NSGO_NATIVEEXT_EXPORT nsgo_nativeext_status_t nsgo_nativeext_entry_v1(
     out->optional_capabilities = NSGO_NATIVEEXT_CAP_LOG | NSGO_NATIVEEXT_CAP_ENGINE_POST | NSGO_NATIVEEXT_CAP_RESOURCES;
     out->id = str_bytes("dev.pocketlake.tuck.mouse-dpi");
     out->name = str_bytes("鼠标 DPI（HID++ 2.0）");
-    out->version = str_bytes("0.3.2");
+    out->version = str_bytes("0.3.3");
     out->initialize = mouse_dpi_init;
     out->activate = mouse_dpi_activate;
     out->deactivate = mouse_dpi_deactivate;

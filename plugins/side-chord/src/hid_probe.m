@@ -98,8 +98,8 @@ NSData *sc_probe_hid_devices_json(void) {
                 @"vendor_id_hex": [NSString stringWithFormat:@"%04llX", (unsigned long long)vendorID],
                 @"product_id_hex": [NSString stringWithFormat:@"%04llX", (unsigned long long)productID],
                 @"transport": transport,
-                @"is_m575": @(isM575),
-                @"read_only_probe": @YES
+                @"is_m575": [NSNumber numberWithBool:isM575 ? YES : NO],
+                @"read_only_probe": [NSNumber numberWithBool:YES]
             }];
             if (hasBattery && battery >= 0) {
                 item[@"battery_percent"] = @(battery);

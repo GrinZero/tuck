@@ -1,0 +1,112 @@
+//go:build darwin
+
+package menubar_test
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/pocketlake/tuck/internal/plugins/menubar"
+	"github.com/pocketlake/tuck/internal/sysbridge"
+)
+
+func assertJSONKeysAreBooleans(t *testing.T, context string, raw map[string]any, keys []string) {
+	t.Helper()
+	for _, k := range keys {
+		val, exists := raw[k]
+		if !exists {
+			continue
+		}
+		if _, ok := val.(bool); !ok {
+			t.Errorf("%s: key %q serialized as %T (%v), want JSON bool", context, k, val, val)
+		}
+	}
+}
+
+// TestLiveDylibMenuBarJSONContractUnmarshal executes the real compiled libtuck_sys.dylib
+// read-only JSON probes and verifies every boolean field serializes as a real JSON bool
+// (never 0/1 int) and unmarshals cleanly into Tuck's Go structs.
+func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
+	// 1. Live geometry snapshot (catches Objective-C @(a || b) -> int 0/1 regression on conflict_detected).
+	rawGeom, err := sysbridge.MenuBarProbeGeometryJSON()
+	if err != nil {
+		t.Fatalf("MenuBarProbeGeometryJSON failed: %v", err)
+	}
+	var genericGeom map[string]any
+	if err := json.Unmarshal([]byte(rawGeom), &genericGeom); err != nil {
+		t.Fatalf("geometry JSON invalid: %v\nraw=%s", err, rawGeom)
+	}
+	assertJSONKeysAreBooleans(t, "probe_geometry", genericGeom, []string{
+		"screen_capture_access",
+		"accessibility_trusted",
+		"menu_bar_auto_hide",
+		"conflict_detected",
+		"separator_found",
+		"separator_on_screen",
+		"spacer_found",
+		"spacer_order_valid",
+		"always_hidden_sep_found",
+		"always_hidden_spacer_found",
+		"alt_drag_available",
+		"alt_spacer_found",
+	})
+	if itemsAny, ok := genericGeom["items"].([]any); ok {
+		for idx, it := range itemsAny {
+			if m, ok := it.(map[string]any); ok {
+				assertJSONKeysAreBooleans(t, "probe_geometry.items", m, []string{
+					"on_screen",
+					"immovable",
+					"has_real_pixels",
+					"alt_on_screen",
+				})
+			} else {
+				t.Fatalf("probe_geometry.items[%d] is %T, want object", idx, it)
+			}
+		}
+	}
+
+	var snap menubar.LiveSnapshot
+	if err := json.Unmarshal([]byte(rawGeom), &snap); err != nil {
+		t.Fatalf("json.Unmarshal into LiveSnapshot failed: %v\nraw=%s", err, rawGeom)
+	}
+
+	// 2. Live read-only AX identity resolver JSON contract.
+	rawAX, err := sysbridge.MenuBarResolveAXJSON(200)
+	if err != nil {
+		t.Fatalf("MenuBarResolveAXJSON failed: %v", err)
+	}
+	var genericAX map[string]any
+	if err := json.Unmarshal([]byte(rawAX), &genericAX); err != nil {
+		t.Fatalf("resolve_ax JSON invalid: %v\nraw=%s", err, rawAX)
+	}
+	assertJSONKeysAreBooleans(t, "resolve_ax", genericAX, []string{"trusted"})
+	var axResp struct {
+		Trusted    bool                          `json:"trusted"`
+		Identities map[string]menubar.AXIdentity `json:"identities"`
+	}
+	if err := json.Unmarshal([]byte(rawAX), &axResp); err != nil {
+		t.Fatalf("json.Unmarshal resolve_ax failed: %v\nraw=%s", err, rawAX)
+	}
+
+	// 3. Live icon capture contract (empty list = zero pixel capture, verifies envelope bools).
+	rawCap, err := sysbridge.MenuBarCaptureIconsJSON("")
+	if err != nil {
+		t.Fatalf("MenuBarCaptureIconsJSON failed: %v", err)
+	}
+	var genericCap map[string]any
+	if err := json.Unmarshal([]byte(rawCap), &genericCap); err != nil {
+		t.Fatalf("capture_icons JSON invalid: %v\nraw=%s", err, rawCap)
+	}
+	assertJSONKeysAreBooleans(t, "capture_icons", genericCap, []string{"screen_capture_access"})
+	var capResp struct {
+		ScreenCaptureAccess bool `json:"screen_capture_access"`
+		Icons               map[string]struct {
+			PNGB64        string `json:"png_b64"`
+			HasRealPixels bool   `json:"has_real_pixels"`
+			Source        string `json:"source"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal([]byte(rawCap), &capResp); err != nil {
+		t.Fatalf("json.Unmarshal capture_icons failed: %v\nraw=%s", err, rawCap)
+	}
+}

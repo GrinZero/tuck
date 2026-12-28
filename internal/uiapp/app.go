@@ -866,14 +866,37 @@ func (c *Controller) setupTray(app *core.Scope) {
 		},
 	})
 	// Subscribe to real macOS tray visibility (behind notch / pushed off / fullscreen / auto-hide).
+	// nsgo initializes Tray.Visible() to false until macOS delivers the first tray layout report,
+	// so wait past a brief startup grace window (or until tray was previously visible) before alerting,
+	// and automatically clear any stale off-screen banner once the tray becomes visible.
+	trayGracePassed := core.NewSignal(app, false)
+	var traySeenVisible atomic.Bool
+	time.AfterFunc(1500*time.Millisecond, func() {
+		if c.closed.Load() {
+			return
+		}
+		app.Post(func() {
+			if !c.closed.Load() {
+				trayGracePassed.Set(true)
+			}
+		})
+	})
 	app.Effect(func() {
 		vis := c.tray != nil && c.tray.Visible()
+		graceDone := trayGracePassed.Get()
 		fs := c.Frontmost.Get().FullScreen
-		c.TrayVisible.Set(vis)
-		if c.menuBarPlugin != nil {
-			c.menuBarPlugin.SetTrayVisibility(vis, fs)
+		if vis {
+			traySeenVisible.Store(true)
+			if strings.HasPrefix(c.BannerNotice.Get(), "顶栏图标当前未在屏") {
+				c.BannerNotice.Set("")
+			}
 		}
-		if !vis && !fs && !c.opts.ShowWindow && !c.firstHiddenAlerted.Swap(true) {
+		effectiveVis := vis || (!graceDone && !traySeenVisible.Load())
+		c.TrayVisible.Set(effectiveVis)
+		if c.menuBarPlugin != nil {
+			c.menuBarPlugin.SetTrayVisibility(effectiveVis, fs)
+		}
+		if !effectiveVis && !fs && !c.opts.ShowWindow && !c.MenuBarStatus.Get().SeparatorOnScreen && !c.firstHiddenAlerted.Swap(true) {
 			c.BannerNotice.Set(fmt.Sprintf("顶栏图标当前未在屏（可能被刘海或外部管理器遮挡），可随时按 %s 打开 Tuck 主窗口。", formatHotkeyDisplay(c.RescueHotkey.Get())))
 		}
 	})

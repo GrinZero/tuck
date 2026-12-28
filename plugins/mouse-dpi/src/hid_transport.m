@@ -49,6 +49,10 @@ typedef struct {
 
 static hidpp_session_t g_session;
 
+static inline NSNumber *md_json_bool(BOOL v) {
+    return [NSNumber numberWithBool:v ? YES : NO];
+}
+
 static BOOL md_is_tcc_denied(IOReturn kr) {
     return (kr == kIOReturnNotPermitted || kr == kIOReturnNotPrivileged);
 }
@@ -108,7 +112,7 @@ NSDictionary *md_app_identity_dict(void) {
             @"bundle_name": displayName,
             @"bundle_path": bundlePath,
             @"executable_path": execPath,
-            @"is_bundled_app": @(isBundledApp),
+            @"is_bundled_app": md_json_bool(isBundledApp),
             @"signing_mode": signingMode,
             @"signing_identifier": signingID
         };
@@ -120,8 +124,8 @@ NSDictionary *md_check_input_monitoring_status(void) {
         IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
         return @{
             @"input_monitoring_access": md_input_monitoring_access_string(access),
-            @"granted": @((BOOL)(access == kIOHIDAccessTypeGranted)),
-            @"denied": @((BOOL)(access == kIOHIDAccessTypeDenied)),
+            @"granted": md_json_bool(access == kIOHIDAccessTypeGranted),
+            @"denied": md_json_bool(access == kIOHIDAccessTypeDenied),
             @"app_identity": md_app_identity_dict()
         };
     }
@@ -132,8 +136,8 @@ NSDictionary *md_request_input_monitoring_access(void) {
         bool ok = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
         IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
         return @{
-            @"requested": @YES,
-            @"granted": @((BOOL)(ok || access == kIOHIDAccessTypeGranted)),
+            @"requested": md_json_bool(YES),
+            @"granted": md_json_bool(ok || access == kIOHIDAccessTypeGranted),
             @"input_monitoring_access": md_input_monitoring_access_string(access),
             @"app_identity": md_app_identity_dict()
         };
@@ -530,20 +534,20 @@ static NSMutableDictionary *build_device_dict_fields(
         @"vendor_id_hex": [NSString stringWithFormat:@"%04llX", (unsigned long long)vid],
         @"product_id_hex": [NSString stringWithFormat:@"%04llX", (unsigned long long)pid],
         @"transport": transport,
-        @"is_m575": @((BOOL)isM575),
+        @"is_m575": md_json_bool(isM575),
         @"device_index": @(dev_idx),
-        @"hidpp_supported": @((BOOL)supported),
+        @"hidpp_supported": md_json_bool(supported),
         @"feature_index": @(feat_idx),
         @"dpi_feature_version": @(feat_ver),
-        @"onboard_profiles_supported": @((BOOL)onboard_profiles),
+        @"onboard_profiles_supported": md_json_bool(onboard_profiles),
         @"current_dpi": @(supported ? current_dpi : 0),
         @"default_dpi": @(supported ? default_dpi : 0),
-        @"is_range": @((BOOL)(supported && caps && caps->is_range)),
+        @"is_range": md_json_bool(supported && caps && caps->is_range),
         @"min_dpi": @(supported && caps ? caps->min_dpi : 0),
         @"max_dpi": @(supported && caps ? caps->max_dpi : 0),
         @"step": @(supported && caps ? caps->step : 0),
         @"discrete_dpis": discreteArr,
-        @"permission_denied": @((BOOL)perm_denied)
+        @"permission_denied": md_json_bool(perm_denied)
     }];
     if (hasBattery && battery >= 0) {
         d[@"battery_percent"] = @(battery);
@@ -644,7 +648,7 @@ static NSMutableArray<NSDictionary *> *probe_logitech_hidpp_readonly(BOOL permDe
             HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0,
             permDenied, ioRet, errMsg
         );
-        d[@"read_only_fallback"] = @YES;
+        d[@"read_only_fallback"] = md_json_bool(YES);
         [out addObject:d];
     }
     IOObjectRelease(iter);
@@ -702,7 +706,7 @@ NSDictionary *md_list_hidpp_devices_result(void) {
 
             NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"devices": roDevs,
-                @"permission_denied": @(permDenied),
+                @"permission_denied": md_json_bool(permDenied),
                 @"input_monitoring_access": accessStr,
                 @"io_return": @(kr),
                 @"io_return_hex": md_io_return_hex(kr),
@@ -811,7 +815,7 @@ NSDictionary *md_list_hidpp_devices_result(void) {
 
         NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithDictionary:@{
             @"devices": results,
-            @"permission_denied": @(anyPermDenied),
+            @"permission_denied": md_json_bool(anyPermDenied),
             @"input_monitoring_access": accessStr,
             @"app_identity": appIdentity
         }];
@@ -861,7 +865,7 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"ok": @NO,
                 @"readback_verified": @NO,
-                @"permission_denied": @(permDenied),
+                @"permission_denied": md_json_bool(permDenied),
                 @"input_monitoring_access": accessStr,
                 @"io_return": @(kr),
                 @"io_return_hex": md_io_return_hex(kr),
@@ -940,7 +944,7 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"ok": @NO,
                 @"readback_verified": @NO,
-                @"permission_denied": @(permDenied),
+                @"permission_denied": md_json_bool(permDenied),
                 @"input_monitoring_access": accessStr,
                 @"error": permDenied
                     ? @"IOHIDDeviceOpen blocked by macOS Input Monitoring TCC"
@@ -967,7 +971,7 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
                 @"ok": @NO,
                 @"readback_verified": @NO,
-                @"permission_denied": @(permDenied),
+                @"permission_denied": md_json_bool(permDenied),
                 @"input_monitoring_access": accessStr,
                 @"io_return": @(openRes),
                 @"io_return_hex": md_io_return_hex(openRes),

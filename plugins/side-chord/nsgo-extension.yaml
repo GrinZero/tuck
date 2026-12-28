@@ -1,7 +1,7 @@
 schema_version: 1
 id: dev.pocketlake.tuck.side-chord
 name: 双侧键 3×2 和弦引擎
-version: 0.3.2
+version: 0.3.3
 abi:
   major: 1
   minor: 0
@@ -17,4 +17,4 @@ targets:
   macos_arm64:
     path: lib/macos-arm64/libside_chord.dylib
     format: dylib
-    sha256: "d4eab75cd97526893921e69501483f2babef873d76d126769d708e3e017b1ec9"
+    sha256: "323bcd28386e9a9a450005e0d9c56136f06273caa97eb8e915f319b0ab20ae45"

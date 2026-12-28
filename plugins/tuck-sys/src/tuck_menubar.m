@@ -102,6 +102,10 @@ static id gTuckObsTerminate = nil;
 static id gTuckObsSpace = nil;
 static id gTuckObsScreen = nil;
 
+static inline NSNumber *tuckJSONBool(BOOL v) {
+    return [NSNumber numberWithBool:v ? YES : NO];
+}
+
 static void tuckEnsureMenuBarState(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -686,7 +690,7 @@ void tuck_menubar_set_controller_v2(
             tuckPushMenuBarEvent(@{
                 @"type": @"applied",
                 @"generation": @(generation),
-                @"enabled": @(NO),
+                @"enabled": tuckJSONBool(NO),
             });
             return;
         }
@@ -764,7 +768,7 @@ void tuck_menubar_set_controller_v2(
         tuckPushMenuBarEvent(@{
             @"type": @"applied",
             @"generation": @(generation),
-            @"enabled": @(YES),
+            @"enabled": tuckJSONBool(YES),
         });
     };
 
@@ -825,7 +829,7 @@ static void tuckSaveMemCachedIcon(NSString *cacheKey, NSString *b64, BOOL hasRea
     }
     gTuckIconPixelCache[cacheKey] = @{
         @"png_b64": b64,
-        @"has_real_pixels": @(hasRealPixels),
+        @"has_real_pixels": tuckJSONBool(hasRealPixels),
         @"source": source ?: @"live",
         @"ts": @(CFAbsoluteTimeGetCurrent()),
     };
@@ -1039,9 +1043,10 @@ static NSDictionary *tuckDetectExternalManagers(NSArray<NSDictionary *> *allStat
         level = @"suspected";
     }
 
+    BOOL conflictDetected = ([level isEqualToString:@"confirmed"] || [level isEqualToString:@"suspected"]) ? YES : NO;
     return @{
         @"conflict_level": level,
-        @"conflict_detected": @([level isEqualToString:@"confirmed"] || [level isEqualToString:@"suspected"]),
+        @"conflict_detected": tuckJSONBool(conflictDetected),
         @"conflict_managers": [managers array],
         @"external_spacer_count": @(externalSpacerCount),
     };
@@ -1120,11 +1125,11 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
     if (!list) {
         return @{
-            @"screen_capture_access": @(hasScreenCap),
-            @"accessibility_trusted": @(axTrusted),
-            @"menu_bar_auto_hide": @(menuAutoHide),
+            @"screen_capture_access": tuckJSONBool(hasScreenCap),
+            @"accessibility_trusted": tuckJSONBool(axTrusted),
+            @"menu_bar_auto_hide": tuckJSONBool(menuAutoHide),
             @"conflict_level": @"none",
-            @"conflict_detected": @(NO),
+            @"conflict_detected": tuckJSONBool(NO),
             @"conflict_managers": @[],
             @"external_spacer_count": @(0),
             @"items": @[],
@@ -1166,7 +1171,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             @"pid": @(ownerPID),
             @"owner": ownerName,
             @"title": title,
-            @"on_screen": @(winOnScreen),
+            @"on_screen": tuckJSONBool(winOnScreen),
             @"x": @((int)llround(rect.origin.x)),
             @"y": @((int)llround(rect.origin.y)),
             @"w": @((int)llround(rect.size.width)),
@@ -1443,50 +1448,50 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             @"y": @(y),
             @"width": @(width),
             @"height": @(height),
-            @"on_screen": @(onScreen),
-            @"immovable": @(immovable),
-            @"has_real_pixels": @(NO),
-            @"alt_on_screen": @(altOnScreen),
+            @"on_screen": tuckJSONBool(onScreen),
+            @"immovable": tuckJSONBool(immovable),
+            @"has_real_pixels": tuckJSONBool(NO),
+            @"alt_on_screen": tuckJSONBool(altOnScreen),
             @"alt_x": @(altX),
             @"alt_y": @(altY),
         }];
     }
 
     return @{
-        @"screen_capture_access": @(hasScreenCap),
-        @"accessibility_trusted": @(axTrusted),
-        @"menu_bar_auto_hide": @(menuAutoHide),
+        @"screen_capture_access": tuckJSONBool(hasScreenCap),
+        @"accessibility_trusted": tuckJSONBool(axTrusted),
+        @"menu_bar_auto_hide": tuckJSONBool(menuAutoHide),
         @"display_id": @((uint32_t)scanDispID),
         @"conflict_level": conflictInfo[@"conflict_level"],
         @"conflict_detected": conflictInfo[@"conflict_detected"],
         @"conflict_managers": conflictInfo[@"conflict_managers"],
         @"external_spacer_count": conflictInfo[@"external_spacer_count"],
-        @"separator_found": @(sepFound),
+        @"separator_found": tuckJSONBool(sepFound),
         @"separator_x": @(sepX),
         @"separator_y": @(sepY),
         @"separator_width": @(sepW),
         @"separator_height": @(sepH),
-        @"separator_on_screen": @(sepOnScreen),
-        @"spacer_found": @(spacerFound),
+        @"separator_on_screen": tuckJSONBool(sepOnScreen),
+        @"spacer_found": tuckJSONBool(spacerFound),
         @"spacer_x": @(spacerX),
         @"spacer_width": @(spacerW),
-        @"spacer_order_valid": @(spacerOrderValid),
-        @"always_hidden_sep_found": @(ahSepFound),
+        @"spacer_order_valid": tuckJSONBool(spacerOrderValid),
+        @"always_hidden_sep_found": tuckJSONBool(ahSepFound),
         @"always_hidden_sep_x": @(ahSepX),
         @"always_hidden_sep_width": @(ahSepW),
-        @"always_hidden_spacer_found": @(ahSpacerFound),
+        @"always_hidden_spacer_found": tuckJSONBool(ahSpacerFound),
         @"always_hidden_spacer_x": @(ahSpacerX),
         @"always_hidden_spacer_width": @(ahSpacerW),
         @"screen_origin_x": @(screenOriginX),
         @"screen_width": @(screenW),
         @"notch_left_x": @(notchLeftX),
         @"notch_right_x": @(notchRightX),
-        @"alt_drag_available": @(altDragAvailable),
+        @"alt_drag_available": tuckJSONBool(altDragAvailable),
         @"alt_sep_x": @(altSepX),
         @"alt_sep_y": @(altSepY),
         @"alt_sep_width": @(altSepW),
         @"alt_sep_height": @(altSepH),
-        @"alt_spacer_found": @(altSpacerFound),
+        @"alt_spacer_found": tuckJSONBool(altSpacerFound),
         @"alt_spacer_x": @(altSpacerX),
         @"alt_spacer_width": @(altSpacerW),
         @"alt_screen_origin_x": @(altScreenOriginX),
@@ -1628,7 +1633,7 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
         }
 
         NSDictionary *resp = @{
-            @"trusted": @(YES),
+            @"trusted": tuckJSONBool(YES),
             @"elapsed_ms": @((int)llround((CFAbsoluteTimeGetCurrent() - start) * 1000.0)),
             @"identities": outMap,
         };
@@ -1768,13 +1773,13 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
 
             iconsOut[[NSString stringWithFormat:@"%u", wid]] = @{
                 @"png_b64": pngB64 ?: @"",
-                @"has_real_pixels": @(hasReal),
+                @"has_real_pixels": tuckJSONBool(hasReal),
                 @"source": src,
             };
         }
 
         NSDictionary *resp = @{
-            @"screen_capture_access": @(hasScreenCap),
+            @"screen_capture_access": tuckJSONBool(hasScreenCap),
             @"icons": iconsOut,
         };
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];

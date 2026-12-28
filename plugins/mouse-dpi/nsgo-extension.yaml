@@ -1,7 +1,7 @@
 schema_version: 1
 id: dev.pocketlake.tuck.mouse-dpi
 name: 鼠标 DPI（HID++ 2.0）
-version: 0.3.2
+version: 0.3.3
 abi:
   major: 1
   minor: 0
@@ -17,4 +17,4 @@ targets:
   macos_arm64:
     path: lib/macos-arm64/libmouse_dpi.dylib
     format: dylib
-    sha256: "f04c0176ec266f9925a5d3edba6251cbd5e1e9034a87e926b9767ffb547ec3c6"
+    sha256: "6156b1f8e6e167e65c411e92e90cfdf3f7eb1c1dda6327947956325ed2af2cd5"
