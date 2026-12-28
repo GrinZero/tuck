@@ -98,6 +98,7 @@ clang -shared -fPIC -O2 -fobjc-arc \
   -framework Foundation \
   -framework CoreFoundation \
   -framework IOKit \
+  -framework Security \
   -install_name "@rpath/libmouse_dpi.dylib" \
   -o "$DPI_OUT" \
   "$DPI_DIR/src/hidpp20.c" \

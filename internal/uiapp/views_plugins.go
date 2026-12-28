@@ -2289,15 +2289,35 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 							Children: []core.Node{core.Text{Content: "辅助功能引导", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
 						},
 						core.View{
-							TestID: "btn-adv-reveal-config",
+							TestID: "btn-adv-input-monitoring",
 							StyleFunc: func() core.Style {
 								p := paletteFor(ctrl.IsDark.Get())
 								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
 							},
-							OnPress: func(core.PressEvent) { ctrl.RevealConfigInFinder() },
-							Children: []core.Node{core.Text{Content: "定位配置文件", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
+							OnPress: func(core.PressEvent) { ctrl.OpenInputMonitoringSettings() },
+							Children: []core.Node{core.Text{Content: "输入监控设置", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
 						},
 					),
+					core.View{
+						TestID: "btn-adv-reveal-config",
+						StyleFunc: func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{Width: core.Pct(100), Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
+						},
+						OnPress: func(core.PressEvent) { ctrl.RevealConfigInFinder() },
+						Children: []core.Node{core.Text{Content: "定位配置文件", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
+					},
+					core.Text{
+						ContentFunc: func() string {
+							id := ctrl.EffectiveAppIdentity()
+							bid := id.BundleID
+							if bid == "" {
+								bid = brand.BundleID + "（开发进程）"
+							}
+							return fmt.Sprintf("应用身份：%s v%s · %s", id.BundleName, brand.Version, bid)
+						},
+						StyleFunc: func() core.Style { return core.Style{FontSize: 11, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Mid} },
+					},
 					core.Text{
 						ContentFunc: ctrl.ConfigReloadNote.Get,
 						StyleFunc:   func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },

@@ -35,8 +35,25 @@ rm -rf "$DEST_SYS"
 mkdir -p "$DEST_SYS/lib/macos-arm64"
 cp "$ROOT_DIR/plugins/tuck-sys/lib/macos-arm64/libtuck_sys.dylib" "$DEST_SYS/lib/macos-arm64/libtuck_sys.dylib"
 
-echo "==> Step 4: Re-applying ad-hoc codesign after embedding native libraries"
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${TUCK_CODESIGN_IDENTITY:--}"
+echo "==> Step 4: Signing $APP_BUNDLE (identity: ${SIGN_IDENTITY})"
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+
+echo "==> Step 5: Verifying Bundle ID & codesign identity"
+EXPECTED_BUNDLE_ID="dev.pocketlake.tuck"
+ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "$ACTUAL_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]]; then
+  echo "ERROR: CFBundleIdentifier mismatch: got '${ACTUAL_BUNDLE_ID}', expected '${EXPECTED_BUNDLE_ID}'" >&2
+  exit 1
+fi
+codesign --verify --deep --strict "$APP_BUNDLE"
+echo "    Bundle ID : $ACTUAL_BUNDLE_ID (v0.3.1+; legacy v0.3.0 used dev.grinzero.tuck)"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "    Signature : ad-hoc (-) — macOS TCC (Input Monitoring / Accessibility) may require re-toggling after rebuild."
+  echo "                Tip: set TUCK_CODESIGN_IDENTITY='<Your Dev Cert>' to preserve TCC grants across rebuilds."
+else
+  echo "    Signature : $SIGN_IDENTITY"
+fi
 
 echo "==> Build complete: $APP_BUNDLE"
 ls -la "$APP_BUNDLE/Contents/MacOS" "$DEST_SIDE" "$DEST_DPI" "$DEST_SYS/lib/macos-arm64"

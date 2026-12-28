@@ -908,6 +908,12 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 		case PageSideChord, PageMouseDPI:
 			if ctrl.ActivePage.Get() == PageMouseDPI {
 				prod, transport, liveDPI, ok := ctrl.StageDeviceDisplay()
+				if ctrl.DPIPermissionDenied.Get() {
+					if ok && prod != "" {
+						return prod, "缺少输入监控权限", p.AccentAmber
+					}
+					return "鼠标 DPI", "缺少输入监控权限", p.AccentAmber
+				}
 				if ok && liveDPI > 0 {
 					return prod, fmt.Sprintf("%s · %d DPI", transport, liveDPI), p.AccentMint
 				}

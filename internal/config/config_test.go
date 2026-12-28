@@ -106,17 +106,25 @@ func TestMouseDPIConfigDefaultsNormalizeAndPersist(t *testing.T) {
 	if !md.Enabled {
 		t.Fatalf("MouseDPI should be enabled by default")
 	}
-	if md.AutoApplyOnLaunch {
-		t.Fatalf("AutoApplyOnLaunch must default to false for safe isolation")
+	if !md.AutoApplyOnLaunch {
+		t.Fatalf("AutoApplyOnLaunch should default to true (safe because PreferredDPI starts empty)")
+	}
+	if !md.AutoRestoreOnReconnect {
+		t.Fatalf("AutoRestoreOnReconnect should default to true (safe because PreferredDPI starts empty)")
+	}
+	if len(md.PreferredDPI) != 0 {
+		t.Fatalf("PreferredDPI must start empty so fresh runs never mutate hardware DPI: %+v", md.PreferredDPI)
 	}
 
-	md.AutoApplyOnLaunch = true
+	md.AutoApplyOnLaunch = false
+	md.AutoRestoreOnReconnect = false
 	md.PreferredDPI = map[string]int{
 		" 046D:B027 ": 1100,
 		"invalid-low": 10,
 		"invalid-hi":  99999,
 		"":            800,
 	}
+	md.SetPreferredDPI("046D:B027:SERIAL1", "046D:B027", 1150)
 	cfg.SetMouseDPI(md)
 
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
@@ -128,11 +136,32 @@ func TestMouseDPIConfigDefaultsNormalizeAndPersist(t *testing.T) {
 		t.Fatalf("EnsureAndLoad failed: %v", err)
 	}
 	got := reloaded.MouseDPI()
-	if !got.AutoApplyOnLaunch {
-		t.Fatalf("expected AutoApplyOnLaunch=true after reload")
+	if got.AutoApplyOnLaunch || got.AutoRestoreOnReconnect {
+		t.Fatalf("expected explicit false toggles preserved after reload: %+v", got)
 	}
-	if len(got.PreferredDPI) != 1 || got.PreferredDPI["046D:B027"] != 1100 {
-		t.Fatalf("unexpected normalized PreferredDPI: %+v", got.PreferredDPI)
+	if v, ok := got.PreferredDPIFor("046D:B027:SERIAL1", "046D:B027"); !ok || v != 1150 {
+		t.Fatalf("PreferredDPIFor exact match = (%d, %v), want (1150, true)", v, ok)
+	}
+	if v, ok := got.PreferredDPIFor("046D:B027:NEWLOC", "046D:B027"); !ok || v != 1150 {
+		t.Fatalf("PreferredDPIFor model fallback = (%d, %v), want (1150, true)", v, ok)
+	}
+
+	// Legacy config JSON lacking auto_restore_on_reconnect inherits true while keeping explicit auto_apply_on_launch=false.
+	legacyPath := filepath.Join(t.TempDir(), "legacy-dpi.json")
+	rawLegacy := `{"schema_version":3,"launch_hidden":true,"show_tray_title":true,"plugins":{"dev.pocketlake.tuck.mouse-dpi":{"enabled":true,"config":{"enabled":true,"auto_apply_on_launch":false,"preferred_dpi":{"046D:B027":1100}}}}}`
+	if err := os.WriteFile(legacyPath, []byte(rawLegacy), 0o600); err != nil {
+		t.Fatalf("write legacy dpi config: %v", err)
+	}
+	upgraded, err := EnsureAndLoad(legacyPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad legacy dpi config: %v", err)
+	}
+	umd := upgraded.MouseDPI()
+	if umd.AutoApplyOnLaunch {
+		t.Fatalf("expected explicit legacy auto_apply_on_launch=false to be preserved")
+	}
+	if !umd.AutoRestoreOnReconnect {
+		t.Fatalf("expected missing auto_restore_on_reconnect to default to true")
 	}
 }
 

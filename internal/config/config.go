@@ -388,19 +388,58 @@ func (c *KeepAwakeConfig) Normalize() {
 
 // MouseDPIConfig configures the HID++ 2.0 hardware DPI controller plugin.
 type MouseDPIConfig struct {
-	Enabled           bool           `json:"enabled"`
-	AutoApplyOnLaunch bool           `json:"auto_apply_on_launch"`
-	PreferredDPI      map[string]int `json:"preferred_dpi,omitempty"`
+	Enabled                bool           `json:"enabled"`
+	AutoApplyOnLaunch      bool           `json:"auto_apply_on_launch"`
+	AutoRestoreOnReconnect bool           `json:"auto_restore_on_reconnect"`
+	PreferredDPI           map[string]int `json:"preferred_dpi,omitempty"`
 }
 
 // DefaultMouseDPIConfig returns the safe default DPI plugin configuration:
-// enabled for live hardware read/write, with auto-apply on startup OFF by default
-// so isolated runs never unexpectedly mutate hardware DPI.
+// enabled for live hardware read/write, with auto-apply on launch and
+// auto-restore on Bluetooth/HID reconnect enabled by default.
+// Because PreferredDPI starts empty, fresh or isolated runs never write to
+// hardware DPI until the user explicitly sets and confirms a target DPI.
 func DefaultMouseDPIConfig() MouseDPIConfig {
 	return MouseDPIConfig{
-		Enabled:           true,
-		AutoApplyOnLaunch: false,
-		PreferredDPI:      map[string]int{},
+		Enabled:                true,
+		AutoApplyOnLaunch:      true,
+		AutoRestoreOnReconnect: true,
+		PreferredDPI:           map[string]int{},
+	}
+}
+
+// PreferredDPIFor returns the saved target DPI for a device, preferring exact
+// deviceKey match and falling back to modelKey (VID:PID).
+func (c MouseDPIConfig) PreferredDPIFor(deviceKey, modelKey string) (int, bool) {
+	if len(c.PreferredDPI) == 0 {
+		return 0, false
+	}
+	if dk := strings.TrimSpace(deviceKey); dk != "" {
+		if v := c.PreferredDPI[dk]; v >= 50 && v <= 32000 {
+			return v, true
+		}
+	}
+	if mk := strings.TrimSpace(modelKey); mk != "" {
+		if v := c.PreferredDPI[mk]; v >= 50 && v <= 32000 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// SetPreferredDPI records a verified target DPI for deviceKey (and modelKey fallback).
+func (c *MouseDPIConfig) SetPreferredDPI(deviceKey, modelKey string, dpi int) {
+	if dpi < 50 || dpi > 32000 {
+		return
+	}
+	if c.PreferredDPI == nil {
+		c.PreferredDPI = map[string]int{}
+	}
+	if dk := strings.TrimSpace(deviceKey); dk != "" {
+		c.PreferredDPI[dk] = dpi
+	}
+	if mk := strings.TrimSpace(modelKey); mk != "" {
+		c.PreferredDPI[mk] = dpi
 	}
 }
 
@@ -408,18 +447,30 @@ func DefaultMouseDPIConfig() MouseDPIConfig {
 func (c *MouseDPIConfig) Normalize() {
 	if c.PreferredDPI == nil {
 		c.PreferredDPI = map[string]int{}
+		return
 	}
+	cleaned := make(map[string]int, len(c.PreferredDPI))
+	// Pass 1: preserve already-canonical keys first.
 	for k, v := range c.PreferredDPI {
 		tk := strings.TrimSpace(k)
 		if tk == "" || v < 50 || v > 32000 {
-			delete(c.PreferredDPI, k)
 			continue
 		}
-		if tk != k {
-			delete(c.PreferredDPI, k)
-			c.PreferredDPI[tk] = v
+		if tk == k {
+			cleaned[tk] = v
 		}
 	}
+	// Pass 2: trim padded keys without clobbering canonical keys.
+	for k, v := range c.PreferredDPI {
+		tk := strings.TrimSpace(k)
+		if tk == "" || v < 50 || v > 32000 || tk == k {
+			continue
+		}
+		if _, exists := cleaned[tk]; !exists {
+			cleaned[tk] = v
+		}
+	}
+	c.PreferredDPI = cleaned
 }
 
 // PluginRecord stores generic per-plugin enablement and raw JSON config.

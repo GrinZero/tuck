@@ -37,6 +37,8 @@ func main() {
 		demoCaptureHUD = flag.Bool("demo-capture-hud", false, "open the capture selection & annotation HUD showcase window on launch")
 		demoPin        = flag.Bool("demo-pin", false, "open a floating desktop Pin showcase window on launch")
 		demoTuckBar    = flag.Bool("demo-tuck-bar", false, "open the floating Tuck Bar showcase panel on launch")
+		demoDPIState   = flag.String("demo-dpi-state", "", "optional deterministic mouse DPI showcase state: tcc-denied or connected-restore")
+		skipTray       = flag.Bool("skip-tray", false, "skip menu bar tray item and global hotkeys (isolated preview mode)")
 		windowWidth    = flag.Float64("window-width", 1040, "initial main window width in points")
 		windowHeight   = flag.Float64("window-height", 660, "initial main window height in points")
 	)
@@ -132,7 +134,7 @@ func main() {
 	if showWindowExplicit {
 		effectiveShowWindow = *showWindow
 	}
-	if *demoCaptureHUD || *demoPin || *demoTuckBar {
+	if *demoCaptureHUD || *demoPin || *demoTuckBar || strings.TrimSpace(*demoDPIState) != "" {
 		effectiveShowWindow = true
 	}
 
@@ -189,12 +191,14 @@ func main() {
 		ShowWindowForced:  showWindowExplicit && *showWindow,
 		ShowTrayPanel:     *showTrayPanel,
 		EnableLiveHook:    *enableLiveHook,
+		SkipTray:          *skipTray || strings.TrimSpace(*demoDPIState) != "",
 		InitialAppearance: initAppearance,
 		InitialPage:       initPage,
 		InitialExpand:     initExpand,
 		DemoCaptureHUD:    *demoCaptureHUD,
 		DemoPin:           *demoPin,
 		DemoTuckBar:       *demoTuckBar,
+		DemoDPIState:      *demoDPIState,
 		InitialTab:        initTab,
 		ConflictStatus:    conflictStatus,
 		OnOpenMainReady: func(fn func()) {

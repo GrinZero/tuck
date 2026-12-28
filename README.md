@@ -97,6 +97,7 @@ Tuck only asks for the permissions required by the specific tools you use. If yo
 | --- | --- | --- |
 | **Screen Recording** | Capturing screenshots, desktop Pins, and live menu bar icon previews | Privacy & Security → Screen & System Audio Recording |
 | **Accessibility** | Live mouse side-button remapping and physically moving menu bar icons | Privacy & Security → Accessibility |
+| **Input Monitoring** | Reading & writing Logitech HID++ 2.0 mouse hardware DPI (`IOHIDDeviceOpen`) | Privacy & Security → Input Monitoring |
 
 ### Safe Defaults
 
@@ -104,7 +105,7 @@ Tuck is designed not to fight your existing setup:
 
 - **Safe preview mode by default**: Mouse Side-Button starts in **Preview Only** (`live_capture: false`) and does not intercept physical mouse clicks until you switch to live takeover in the app (or pass `--enable-live-hook`). If another mouse helper daemon is detected, Tuck automatically stays in preview mode.
 - **Middle wheel click never intercepted**: middle-click passes straight through to macOS and apps like Unity or Blender.
-- **No accidental hardware DPI writes**: startup auto-apply is off by default (`auto_apply_on_launch: false`).
+- **No accidental hardware DPI writes**: `preferred_dpi` starts empty, so Tuck never writes to mouse hardware until you set and confirm a DPI; once saved, Tuck can automatically restore your target DPI after Bluetooth/HID reconnect, system wake, or app launch.
 - **Keep Awake starts in standby**: never holds a wake lock until you turn it on, and always releases it on quit.
 
 ## Shortcuts & Controls
