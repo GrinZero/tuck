@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/desktop"
 
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/safety"
@@ -69,9 +70,13 @@ type LaunchOptions struct {
 	ConflictStatus     safety.ConflictDaemonStatus
 	MenuBarBackend     menubar.NativeBackend                                  // Optional injectable backend for isolated tests
 	HotkeyObserver     func(action, slot, key string)                         // Optional test hook observing global hotkey register/unregister
-	PermissionProbe    func(core.Permission) (core.PermissionStatus, bool)    // Optional test hook overriding TCC Accessibility/InputMonitoring probes
-	ScreenCaptureProbe func() bool                                            // Optional test hook overriding TCC Screen Recording preflight probe
-	OnOpenMainReady    func(func())                                           // Registers the unified openMain callback with main.go IPC
+	PermissionProbe     func(core.Permission) (core.PermissionStatus, bool)                                                // Optional test hook overriding TCC Accessibility/InputMonitoring probes
+	ScreenCaptureProbe  func() bool                                                                                        // Optional test hook overriding TCC Screen Recording preflight probe
+	PermissionRequester func(core.Permission) (granted bool, handled bool)                                                 // Optional test hook overriding native macOS TCC Request calls
+	PermissionGuider    func(core.Permission, desktop.GuideOptions, func(core.PermissionStatus)) (stop func(), handled bool) // Optional test hook overriding desktop.GuidePermission
+	AppBundlePath       string                                                                                             // Optional override for draggable .app bundle path in tests/previews
+	AppRevealer         func(path string)                                                                                  // Optional test hook overriding Reveal-in-Finder click fallback
+	OnOpenMainReady     func(func())                                                                                       // Registers the unified openMain callback with main.go IPC
 }
 
 // DPIRestoreTiming configures settle & retry/backoff delays for DPI reconnect auto-restore.

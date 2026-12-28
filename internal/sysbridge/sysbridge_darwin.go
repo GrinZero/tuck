@@ -57,6 +57,15 @@ var (
 	fnPinClose            func(pinID string)
 	fnPinCloseAll         func()
 	fnPinPollEvent        func() uintptr
+
+	fnPermAXTrusted      func() int32
+	fnPermAXRequest      func() int32
+	fnPermIMStatus       func() int32
+	fnPermIMRequest      func() int32
+	fnAppBundlePath        func() uintptr
+	fnProbeFileURLPBJSON   func(path string) uintptr
+	fnInstallAppDragSource func() int32
+	fnVerifyLiveCapsuleDrg func(testID string, dx, dy float64) uintptr
 )
 
 func candidatePaths() []string {
@@ -152,6 +161,14 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnPinClose, lib, "tuck_pin_close")
 		purego.RegisterLibFunc(&fnPinCloseAll, lib, "tuck_pin_close_all")
 		purego.RegisterLibFunc(&fnPinPollEvent, lib, "tuck_pin_poll_event_json")
+		purego.RegisterLibFunc(&fnPermAXTrusted, lib, "tuck_permission_accessibility_trusted")
+		purego.RegisterLibFunc(&fnPermAXRequest, lib, "tuck_permission_request_accessibility")
+		purego.RegisterLibFunc(&fnPermIMStatus, lib, "tuck_permission_input_monitoring_status")
+		purego.RegisterLibFunc(&fnPermIMRequest, lib, "tuck_permission_request_input_monitoring")
+		purego.RegisterLibFunc(&fnAppBundlePath, lib, "tuck_app_bundle_path_cstring")
+		purego.RegisterLibFunc(&fnProbeFileURLPBJSON, lib, "tuck_probe_file_url_pasteboard_json")
+		purego.RegisterLibFunc(&fnInstallAppDragSource, lib, "tuck_drag_install_app_source_support")
+		purego.RegisterLibFunc(&fnVerifyLiveCapsuleDrg, lib, "tuck_verify_live_capsule_drag_json")
 	})
 	return loadErr
 }
@@ -550,4 +567,81 @@ func PinPollEventJSON() string {
 		return ""
 	}
 	return cstrToGoAndFree(fnPinPollEvent())
+}
+
+// AccessibilityTrusted returns true if macOS Accessibility (AXIsProcessTrusted) is granted.
+func AccessibilityTrusted() bool {
+	if err := ensureLoaded(); err != nil || fnPermAXTrusted == nil {
+		return false
+	}
+	return fnPermAXTrusted() != 0
+}
+
+// RequestAccessibilityAccess calls AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: YES})
+// so macOS registers and prefills Tuck.app into System Settings -> Accessibility.
+func RequestAccessibilityAccess() bool {
+	if err := ensureLoaded(); err != nil || fnPermAXRequest == nil {
+		return false
+	}
+	return fnPermAXRequest() != 0
+}
+
+// InputMonitoringStatus returns 1 (granted), 0 (denied), or 2 (unknown) via IOHIDCheckAccess.
+func InputMonitoringStatus() int {
+	if err := ensureLoaded(); err != nil || fnPermIMStatus == nil {
+		return 2
+	}
+	return int(fnPermIMStatus())
+}
+
+// RequestInputMonitoringAccess calls IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+// so macOS registers and prefills Tuck.app into System Settings -> Input Monitoring.
+func RequestInputMonitoringAccess() bool {
+	if err := ensureLoaded(); err != nil || fnPermIMRequest == nil {
+		return false
+	}
+	return fnPermIMRequest() != 0
+}
+
+// AppBundlePath returns the active NSBundle.mainBundle.bundlePath when running inside a .app bundle.
+func AppBundlePath() string {
+	if err := ensureLoaded(); err != nil || fnAppBundlePath == nil {
+		return ""
+	}
+	return cstrToGoAndFree(fnAppBundlePath())
+}
+
+// ProbeFileURLPasteboardJSON verifies AppKit NSURL file-URL pasteboard serialization on an
+// isolated private NSPasteboard without touching generalPasteboard or TCC.
+func ProbeFileURLPasteboardJSON(path string) (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	if fnProbeFileURLPBJSON == nil {
+		return "", fmt.Errorf("tuck_probe_file_url_pasteboard_json symbol unavailable")
+	}
+	return cstrToGoAndFree(fnProbeFileURLPBJSON(path)), nil
+}
+
+// InstallAppDragSourceSupport ensures NsgoView conforms to NSDraggingSource and advertises
+// Copy | Link | Generic (never Move) + ignoreModifierKeysForDraggingSession for .app bundle drags.
+func InstallAppDragSourceSupport() bool {
+	if err := ensureLoaded(); err != nil || fnInstallAppDragSource == nil {
+		return false
+	}
+	return fnInstallAppDragSource() != 0
+}
+
+// VerifyLiveCapsuleDragJSON dispatches synthetic LeftMouseDown + LeftMouseDragged directly to the
+// live NSWindow hosting testID (without moving the physical cursor) and returns JSON proof of
+// synchronous NSDraggingSession startup, pasteboard file URLs, source operation mask, and
+// System-Settings-identical NSDraggingDestination acceptance.
+func VerifyLiveCapsuleDragJSON(testID string, dragDx, dragDy float64) (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	if fnVerifyLiveCapsuleDrg == nil {
+		return "", fmt.Errorf("tuck_verify_live_capsule_drag_json symbol unavailable")
+	}
+	return cstrToGoAndFree(fnVerifyLiveCapsuleDrg(testID, dragDx, dragDy)), nil
 }

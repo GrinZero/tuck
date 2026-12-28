@@ -299,7 +299,7 @@ func TestRenderAcceptanceScreenshots(t *testing.T) {
 		})
 	}
 
-	// 7 & 8: Global Settings Sheet with SMAppService Login-at-Startup & P0 Controls (Dark & Light)
+	// 7 & 8: Global Settings Sheet with SMAppService Login-at-Startup & Permission Drag Capsule (Dark & Light)
 	for _, tc := range []struct {
 		name string
 		app  core.Appearance
@@ -318,8 +318,95 @@ func TestRenderAcceptanceScreenshots(t *testing.T) {
 					InitialAppearance: tc.app,
 					InitialPage:       uiapp.PageMenuBar,
 					MenuBarBackend:    fb,
+					AppBundlePath:     "/Applications/Tuck.app",
+					PermissionProbe: func(p core.Permission) (core.PermissionStatus, bool) {
+						if p == core.PermissionAccessibility {
+							return core.PermissionGranted, true
+						}
+						if p == core.PermissionInputMonitoring {
+							return core.PermissionDenied, true
+						}
+						return core.PermissionUnknown, false
+					},
+					ScreenCaptureProbe: func() bool { return true },
 				})
 				ctrl.ShowSettings.Set(true)
+				return uiapp.SettingsRootView(cx, ctrl)
+			}, nsgotest.Size(1040, 660))
+			app.Settle()
+			app.Screenshot(tc.name)
+		})
+	}
+
+	// 9 & 10: Unified TCC Permission Guidance Banner + Draggable Tuck.app Capsule (Dark & Light)
+	for _, tc := range []struct {
+		name string
+		app  core.Appearance
+		dark bool
+	}{
+		{"permission-banner-dark", core.AppearanceDark, true},
+		{"permission-banner-light", core.AppearanceLight, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := makeAcceptanceThreeZoneSnapshot(tc.dark)
+			snap.AccessibilityTrusted = false
+			snap.ScreenCaptureAccess = false
+			fb := &uiFakeMenuBarBackend{snap: snap}
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				ctrl := uiapp.NewController(cx, uiapp.LaunchOptions{
+					ConfigPath:        filepath.Join(t.TempDir(), "cfg.json"),
+					PluginDirs:        []string{pluginsDir},
+					SkipTray:          true,
+					InitialAppearance: tc.app,
+					InitialPage:       uiapp.PageOverview,
+					MenuBarBackend:    fb,
+					AppBundlePath:     "/Applications/Tuck.app",
+					PermissionProbe: func(p core.Permission) (core.PermissionStatus, bool) {
+						if p == core.PermissionAccessibility || p == core.PermissionInputMonitoring {
+							return core.PermissionDenied, true
+						}
+						return core.PermissionUnknown, false
+					},
+					ScreenCaptureProbe: func() bool { return false },
+				})
+				return uiapp.SettingsRootView(cx, ctrl)
+			}, nsgotest.Size(1040, 660))
+			app.Settle()
+			app.Screenshot(tc.name)
+		})
+	}
+
+	// 11 & 12: Mouse DPI Input Monitoring Permission Card + Draggable Tuck.app Capsule (Dark & Light)
+	for _, tc := range []struct {
+		name string
+		app  core.Appearance
+		dark bool
+	}{
+		{"dpi-permission-dark", core.AppearanceDark, true},
+		{"dpi-permission-light", core.AppearanceLight, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				ctrl := uiapp.NewController(cx, uiapp.LaunchOptions{
+					ConfigPath:        filepath.Join(t.TempDir(), "cfg.json"),
+					PluginDirs:        []string{pluginsDir},
+					SkipTray:          true,
+					InitialAppearance: tc.app,
+					InitialPage:       uiapp.PageMouseDPI,
+					InitialTab:        uiapp.TabMouseDPI,
+					DemoDPIState:      "tcc-denied",
+					AppBundlePath:     "/Applications/Tuck.app",
+					PermissionProbe: func(p core.Permission) (core.PermissionStatus, bool) {
+						if p == core.PermissionAccessibility {
+							return core.PermissionGranted, true
+						}
+						if p == core.PermissionInputMonitoring {
+							return core.PermissionDenied, true
+						}
+						return core.PermissionUnknown, false
+					},
+					ScreenCaptureProbe: func() bool { return true },
+				})
 				return uiapp.SettingsRootView(cx, ctrl)
 			}, nsgotest.Size(1040, 660))
 			app.Settle()

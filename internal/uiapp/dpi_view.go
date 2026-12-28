@@ -101,7 +101,7 @@ func renderDPIWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 			core.Dynamic(func(dcx *core.Scope) core.Node {
 				dev, ok := ctrl.SelectedDPIDevice()
 				if ctrl.DPIPermissionDenied.Get() && (!ok || !dev.HIDPPSupported) {
-					return renderDPIPermissionDeniedCard(ctrl, ok, dev)
+					return renderDPIPermissionDeniedCard(dcx, ctrl, ok, dev)
 				}
 				if !ok || !dev.HIDPPSupported {
 					return renderDPIEmptyState(ctrl, ok, dev)
@@ -219,34 +219,29 @@ func renderDPIDeviceStrip(_ *core.Scope, ctrl *Controller) core.Node {
 	})
 }
 
-func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevice) core.Node {
+func renderDPIPermissionDeniedCard(cx *core.Scope, ctrl *Controller, hasDevice bool, dev DPIDevice) core.Node {
 	id := ctrl.EffectiveAppIdentity()
 	ioRet := ctrl.DPIPermissionIOReturn.Get()
-	codeTag := "ListenEvent 未授权"
+	codeTag := "未授权"
 	if ioRet != "" {
-		codeTag = fmt.Sprintf("TCC 拒绝 · %s", ioRet)
+		codeTag = fmt.Sprintf("TCC · %s", ioRet)
 	}
 
-	desc := "macOS 拒绝了 Tuck 打开罗技 HID++ 2.0 硬件通道（IOHIDDeviceOpen 被系统输入监控拦截）。请在「系统设置 → 隐私与安全性 → 输入监控」中允许当前 Tuck，完成后点击「重新检测」。"
+	desc := "点击自动预填系统列表，或拖入下方 Tuck.app。"
 	if hasDevice && dev.Product != "" {
-		desc = fmt.Sprintf("已检测到 %s（%s），但 macOS 拒绝了 Tuck 打开 HID++ 2.0 硬件通道。请在「系统设置 → 隐私与安全性 → 输入监控」中允许当前 Tuck，完成后点击「重新检测」。",
-			dev.Product, FriendlyTransport(dev.Transport))
+		desc = fmt.Sprintf("已检测到 %s · 点击自动预填，或拖入下方 Tuck.app。", dev.Product)
 	}
 
 	bundleLabel := id.BundleID
 	if bundleLabel == "" {
-		bundleLabel = fmt.Sprintf("未打包开发进程（预期 %s）", brand.BundleID)
+		bundleLabel = brand.BundleID
 	}
 	signBadge := "已签名"
 	switch id.SigningMode {
 	case "adhoc":
-		signBadge = "Ad-hoc 签名"
+		signBadge = "Ad-hoc"
 	case "unsigned":
 		signBadge = "未签名"
-	}
-	appPath := id.BundlePath
-	if !id.IsBundledApp && id.ExecutablePath != "" {
-		appPath = id.ExecutablePath
 	}
 
 	return vstackDyn(
@@ -254,12 +249,12 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 			p := paletteFor(ctrl.IsDark.Get())
 			return core.Style{
 				Width:        core.Pct(100),
-				Padding:      core.All(22),
+				Padding:      core.All(20),
 				CornerRadius: 14,
 				Background:   p.CardBg,
 				BorderWidth:  1,
 				BorderColor:  p.SoftBorder(p.AccentAmber),
-				Gap:          15,
+				Gap:          14,
 			}
 		},
 		// 1. Icon + Title + TCC code tag
@@ -269,8 +264,8 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 				StyleFunc: func() core.Style {
 					p := paletteFor(ctrl.IsDark.Get())
 					return core.Style{
-						Width:          core.Pt(38),
-						Height:         core.Pt(38),
+						Width:          core.Pt(36),
+						Height:         core.Pt(36),
 						CornerRadius:   10,
 						Background:     p.SoftFill(p.AccentAmber),
 						BorderWidth:    1,
@@ -280,18 +275,18 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 					}
 				},
 				Children: []core.Node{
-					lucideIcon(lucide.ShieldAlert(), 19, func() core.Color { return paletteFor(ctrl.IsDark.Get()).AccentAmber }),
+					lucideIcon(lucide.ShieldAlert(), 18, func() core.Color { return paletteFor(ctrl.IsDark.Get()).AccentAmber }),
 				},
 			},
 			vstack(
-				core.Style{Gap: 4, FlexGrow: 1},
+				core.Style{Gap: 3, FlexGrow: 1},
 				hstack(
 					core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 8},
 					core.Text{
 						TestID:  "dpi-permission-title",
 						Content: "需要「输入监控」权限",
 						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 16, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							return core.Style{FontSize: 15.5, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 						},
 					},
 					core.View{
@@ -322,60 +317,45 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 					},
 				),
 				core.Text{
-					Content: "隐私与安全性 → 输入监控（Input Monitoring）",
+					TestID:  "dpi-permission-desc",
+					Content: desc,
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+						return core.Style{FontSize: 12.5, Color: paletteFor(ctrl.IsDark.Get()).Mid}
 					},
 				},
 			),
 		),
 
-		// 2. Concise explanation
-		core.Text{
-			TestID:  "dpi-permission-desc",
-			Content: desc,
-			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 13, Color: paletteFor(ctrl.IsDark.Get()).Mid}
-			},
-		},
-
-		// 3. Running App Identity Card (Bundle ID + Path + Signing)
-		vstackDyn(
+		// 2. Tactile Draggable Tuck.app Capsule + Compact Bundle Identity Well
+		hstackDyn(
 			func() core.Style {
 				p := paletteFor(ctrl.IsDark.Get())
 				return core.Style{
-					Padding:      core.Symmetric(11, 14),
-					CornerRadius: 10,
-					Background:   p.WellBg,
-					BorderWidth:  1,
-					BorderColor:  p.Line,
-					Gap:          6,
+					Width:          core.Pct(100),
+					Padding:        core.Symmetric(10, 12),
+					CornerRadius:   11,
+					Background:     p.WellBg,
+					BorderWidth:    1,
+					BorderColor:    p.Line,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Gap:            10,
 				}
 			},
+			renderDraggableAppCapsule(cx, ctrl, draggableCapsuleConfig{
+				TestID:  "dpi-drag-app-capsule",
+				Hint:    "拖入输入监控列表",
+				Compact: false,
+			}),
 			hstack(
-				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 8},
-				hstack(
-					core.Style{Gap: 7, AlignItems: core.AlignCenter},
-					lucideIcon(lucide.AppWindowMac(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Blue }),
-					core.Text{
-						Content: fmt.Sprintf("%s v%s", id.BundleName, brand.Version),
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
-						},
+				core.Style{Gap: 7, AlignItems: core.AlignCenter, FlexShrink: core.Shrink(0)},
+				core.Text{
+					TestID:  "dpi-app-bundle-id",
+					Content: bundleLabel,
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: 11, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Hint}
 					},
-					core.Text{
-						TestID:  "dpi-app-bundle-id",
-						Content: bundleLabel,
-						StyleFunc: func() core.Style {
-							p := paletteFor(ctrl.IsDark.Get())
-							col := p.Blue
-							if id.BundleID == "" {
-								col = p.Warn
-							}
-							return core.Style{FontSize: 11, FontFamily: "SF Mono, Menlo, monospace", Color: col}
-						},
-					},
-				),
+				},
 				core.View{
 					StyleFunc: func() core.Style {
 						p := paletteFor(ctrl.IsDark.Get())
@@ -397,27 +377,9 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 					},
 				},
 			),
-			core.Show{
-				When: func() bool { return appPath != "" },
-				Then: func(*core.Scope) core.Node {
-					return core.Text{
-						TestID:  "dpi-app-path",
-						Content: appPath,
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 11, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Hint}
-						},
-					}
-				},
-			},
-			core.Text{
-				Content: "说明：v0.3.1 起包标识为 dev.pocketlake.tuck（0.3.0 旧版为 dev.grinzero.tuck）。若升级或本地重打包后仍被拦截，请移除旧条目再重新勾选。",
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint}
-				},
-			},
 		),
 
-		// 4. Primary & Secondary Actions
+		// 3. Primary & Secondary Actions
 		hstack(
 			core.Style{Gap: 10, AlignItems: core.AlignCenter},
 			core.View{
@@ -426,8 +388,8 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 					p := paletteFor(ctrl.IsDark.Get())
 					return core.Style{
 						Direction:      core.Row,
-						Height:         core.Pt(36),
-						Padding:        core.Symmetric(0, 16),
+						Height:         core.Pt(35),
+						Padding:        core.Symmetric(0, 15),
 						CornerRadius:   9,
 						Background:     p.SaveBg,
 						Gap:            7,
@@ -441,7 +403,7 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 				Children: []core.Node{
 					lucideIcon(lucide.ExternalLink(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).SaveText }),
 					core.Text{
-						Content: "打开输入监控设置",
+						Content: "授权并打开输入监控",
 						StyleFunc: func() core.Style {
 							return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).SaveText}
 						},
@@ -454,7 +416,7 @@ func renderDPIPermissionDeniedCard(ctrl *Controller, hasDevice bool, dev DPIDevi
 					p := paletteFor(ctrl.IsDark.Get())
 					s := core.Style{
 						Direction:      core.Row,
-						Height:         core.Pt(36),
+						Height:         core.Pt(35),
 						Padding:        core.Symmetric(0, 14),
 						CornerRadius:   9,
 						Background:     p.WellBg,

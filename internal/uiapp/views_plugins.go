@@ -2163,7 +2163,49 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 
 	return core.Show{
 		When: ctrl.ShowSettings.Get,
-		Then: func(*core.Scope) core.Node {
+		Then: func(scx *core.Scope) core.Node {
+			permStatusBtn := func(testID, label string, grantedFn func() bool, deniedFn func() bool, onPress func()) core.Node {
+				return core.View{
+					TestID: testID,
+					StyleFunc: func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						return core.Style{
+							Direction:      core.Row,
+							FlexGrow:       1,
+							Height:         core.Pt(30),
+							CornerRadius:   8,
+							Background:     p.FieldBg,
+							BorderWidth:    1,
+							BorderColor:    p.Edge,
+							Gap:            6,
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifyCenter,
+						}
+					},
+					OnPress: func(core.PressEvent) { onPress() },
+					Children: []core.Node{
+						core.View{
+							StyleFunc: func() core.Style {
+								p := paletteFor(ctrl.IsDark.Get())
+								col := p.Hint
+								if grantedFn() {
+									col = p.AccentMint
+								} else if deniedFn() {
+									col = p.AccentAmber
+								}
+								return core.Style{Width: core.Pt(6), Height: core.Pt(6), CornerRadius: 3, Background: col}
+							},
+						},
+						core.Text{
+							Content: label,
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							},
+						},
+					},
+				}
+			}
+
 			return core.View{
 				TestID: "advanced-settings-sheet",
 				StyleFunc: func() core.Style {
@@ -2277,35 +2319,52 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 							},
 						),
 					),
-					hstack(
-						core.Style{Gap: 6},
-						core.View{
-							TestID: "btn-adv-accessibility",
-							StyleFunc: func() core.Style {
-								p := paletteFor(ctrl.IsDark.Get())
-								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
-							},
-							OnPress: func(core.PressEvent) { ctrl.StartAccessibilityGuide() },
-							Children: []core.Node{core.Text{Content: "辅助功能", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
+					// System permissions well: 3 live-status request/guide buttons + draggable Tuck.app capsule
+					vstackDyn(
+						func() core.Style {
+							p := paletteFor(ctrl.IsDark.Get())
+							return core.Style{
+								Padding:      core.Symmetric(10, 12),
+								CornerRadius: 10,
+								Background:   p.WellBg,
+								BorderWidth:  1,
+								BorderColor:  p.Line,
+								Gap:          8,
+							}
 						},
-						core.View{
-							TestID: "btn-adv-screen-capture",
-							StyleFunc: func() core.Style {
-								p := paletteFor(ctrl.IsDark.Get())
-								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
-							},
-							OnPress: func(core.PressEvent) { ctrl.RequestScreenCapturePermission() },
-							Children: []core.Node{core.Text{Content: "屏幕录制", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
-						},
-						core.View{
-							TestID: "btn-adv-input-monitoring",
-							StyleFunc: func() core.Style {
-								p := paletteFor(ctrl.IsDark.Get())
-								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
-							},
-							OnPress: func(core.PressEvent) { ctrl.OpenInputMonitoringSettings() },
-							Children: []core.Node{core.Text{Content: "输入监控", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
-						},
+						hstack(
+							core.Style{Gap: 6},
+							permStatusBtn(
+								"btn-adv-accessibility",
+								"辅助功能",
+								func() bool { return ctrl.Accessibility.Get().Allowed() },
+								func() bool {
+									return ctrl.Accessibility.Get() == core.PermissionDenied ||
+										ctrl.MenuBarStatus.Get().Health == menubar.HealthNoPermission
+								},
+								ctrl.StartAccessibilityGuide,
+							),
+							permStatusBtn(
+								"btn-adv-screen-capture",
+								"屏幕录制",
+								ctrl.ScreenCapture.Get,
+								func() bool { return !ctrl.ScreenCapture.Get() },
+								ctrl.RequestScreenCapturePermission,
+							),
+							permStatusBtn(
+								"btn-adv-input-monitoring",
+								"输入监控",
+								func() bool { return ctrl.InputMonitoring.Get().Allowed() && !ctrl.DPIPermissionDenied.Get() },
+								func() bool { return ctrl.InputMonitoring.Get() == core.PermissionDenied || ctrl.DPIPermissionDenied.Get() },
+								ctrl.OpenInputMonitoringSettings,
+							),
+						),
+						renderDraggableAppCapsule(scx, ctrl, draggableCapsuleConfig{
+							TestID:    "settings-drag-app-capsule",
+							Hint:      "拖入系统设置",
+							FullWidth: true,
+							Compact:   true,
+						}),
 					),
 					core.View{
 						TestID: "btn-adv-reveal-config",

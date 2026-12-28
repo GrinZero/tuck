@@ -3,6 +3,7 @@ package uiapp
 import (
 	"fmt"
 	"runtime"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
@@ -1161,13 +1162,20 @@ func renderTCCPermissionBanner(ctrl *Controller) core.Node {
 	needSC := func() bool {
 		return !ctrl.ScreenCapture.Get()
 	}
+	needIM := func() bool {
+		if ctrl.ActivePage.Get() == PageMouseDPI {
+			return false
+		}
+		return ctrl.InputMonitoring.Get() == core.PermissionDenied || ctrl.DPIPermissionDenied.Get()
+	}
 
-	actionBtn := func(testID, label string, primary bool, onPress func()) core.Node {
+	actionBtn := func(testID, label string, primaryFn func() bool, onPress func()) core.Node {
 		return core.View{
 			TestID: testID,
 			StyleFunc: func() core.Style {
 				p := paletteFor(ctrl.IsDark.Get())
-				bg := p.FieldBg
+				primary := primaryFn()
+				bg := p.CardBg
 				border := p.Edge
 				if primary {
 					bg = p.AccentAmber
@@ -1175,9 +1183,9 @@ func renderTCCPermissionBanner(ctrl *Controller) core.Node {
 				}
 				return core.Style{
 					Direction:      core.Row,
-					Height:         core.Pt(28),
+					Height:         core.Pt(32),
 					Padding:        core.Symmetric(0, 11),
-					CornerRadius:   8,
+					CornerRadius:   9,
 					Background:     bg,
 					BorderWidth:    1,
 					BorderColor:    border,
@@ -1190,19 +1198,19 @@ func renderTCCPermissionBanner(ctrl *Controller) core.Node {
 			OnPress: func(core.PressEvent) { onPress() },
 			Children: []core.Node{
 				lucideIcon(lucide.ExternalLink(), 12, func() core.Color {
-					if primary {
+					if primaryFn() {
 						return core.RGB(0x0B101B)
 					}
-					return paletteFor(ctrl.IsDark.Get()).Text
+					return paletteFor(ctrl.IsDark.Get()).Mid
 				}),
 				core.Text{
 					Content: label,
 					StyleFunc: func() core.Style {
 						col := paletteFor(ctrl.IsDark.Get()).Text
-						if primary {
+						if primaryFn() {
 							col = core.RGB(0x0B101B)
 						}
-						return core.Style{FontSize: 11.5, FontWeight: core.FontWeightSemibold, Color: col}
+						return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: col}
 					},
 				},
 			},
@@ -1210,75 +1218,86 @@ func renderTCCPermissionBanner(ctrl *Controller) core.Node {
 	}
 
 	return core.Show{
-		When: func() bool { return needAX() || needSC() },
-		Then: func(*core.Scope) core.Node {
+		When: func() bool { return needAX() || needSC() || needIM() },
+		Then: func(scx *core.Scope) core.Node {
 			return vstackDyn(
 				func() core.Style {
 					p := paletteFor(ctrl.IsDark.Get())
 					return core.Style{
 						Width:        core.Pct(100),
-						Padding:      core.Symmetric(11, 14),
-						CornerRadius: 12,
+						Padding:      core.Symmetric(12, 14),
+						CornerRadius: 13,
 						Background:   p.SoftFill(p.AccentAmber),
 						BorderWidth:  1,
 						BorderColor:  p.SoftBorder(p.AccentAmber),
 						Margin:       core.Edges{Bottom: 14},
-						Gap:          9,
+						Gap:          10,
 					}
 				},
+				// Row 1: Crisp status header + single-line missing summary
 				hstack(
-					core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 10},
-					hstack(
-						core.Style{Gap: 9, AlignItems: core.AlignCenter, FlexGrow: 1, MinWidth: core.Pt(0)},
-						lucideIcon(lucide.ShieldAlert(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).AccentAmber }),
-						vstack(
-							core.Style{Gap: 2, FlexGrow: 1, MinWidth: core.Pt(0)},
-							core.Text{
-								TestID:  "tcc-permission-banner",
-								Content: "部分系统权限未开启 · 勾选后将自动恢复，无需重启",
-								StyleFunc: func() core.Style {
-									return core.Style{FontSize: 12.5, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
-								},
+					core.Style{Gap: 9, AlignItems: core.AlignCenter},
+					lucideIcon(lucide.ShieldAlert(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).AccentAmber }),
+					vstack(
+						core.Style{Gap: 2, FlexGrow: 1, MinWidth: core.Pt(0)},
+						core.Text{
+							TestID:  "tcc-permission-banner",
+							Content: "授权系统权限 · 点击自动预填，或将 Tuck.app 直接拖入列表",
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 12.5, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 							},
-							core.Text{
-								TestID: "tcc-permission-banner-detail",
-								ContentFunc: func() string {
-									ax := needAX()
-									sc := needSC()
-									pending := ctrl.MenuBarStatus.Get().PendingReconcileCount
-									switch {
-									case ax && sc:
-										if pending > 0 {
-											return fmt.Sprintf("缺少「辅助功能」与「屏幕录制」：有 %d 个已配置隐藏项等待自动收纳，且 2x 顶栏图标与截图暂用回退显示。", pending)
-										}
-										return "缺少「辅助功能」与「屏幕录制」：顶栏排序收纳、鼠标侧键与 2x 图标/截图需要授权。"
-									case ax:
-										if pending > 0 {
-											return fmt.Sprintf("缺少「辅助功能」权限：有 %d 个已配置隐藏项等待授权后自动移入隐藏区。", pending)
-										}
-										return "缺少「辅助功能」权限：顶栏自动收纳排序与鼠标侧键接管需要此权限。"
-									default:
-										return "缺少「屏幕录制」权限：悬浮栏图标与区域截图暂使用回退显示，开启后立即恢复 2x 真实像素。"
-									}
-								},
-								StyleFunc: func() core.Style {
-									return core.Style{FontSize: 11.5, Color: paletteFor(ctrl.IsDark.Get()).Mid}
-								},
+						},
+						core.Text{
+							TestID: "tcc-permission-banner-detail",
+							ContentFunc: func() string {
+								var missing []string
+								if needAX() {
+									missing = append(missing, "「辅助功能」")
+								}
+								if needSC() {
+									missing = append(missing, "「屏幕录制」")
+								}
+								if needIM() {
+									missing = append(missing, "「输入监控」")
+								}
+								base := "待开启：" + strings.Join(missing, "、")
+								if pending := ctrl.MenuBarStatus.Get().PendingReconcileCount; needAX() && pending > 0 {
+									return fmt.Sprintf("%s · %d 个已配置隐藏项等待自动收纳", base, pending)
+								}
+								return base + " · 授权后自动恢复，无需重启"
 							},
-						),
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: 11.5, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+							},
+						},
 					),
+				),
+				// Row 2: Draggable Tuck.app capsule (left) + direct request/open CTAs (right)
+				hstack(
+					core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 8},
+					renderDraggableAppCapsule(scx, ctrl, draggableCapsuleConfig{
+						TestID:  "tcc-drag-app-capsule",
+						Hint:    "拖入列表",
+						Compact: true,
+					}),
 					hstack(
 						core.Style{Gap: 6, AlignItems: core.AlignCenter, FlexShrink: core.Shrink(0)},
 						core.Show{
 							When: needAX,
 							Then: func(*core.Scope) core.Node {
-								return actionBtn("btn-banner-open-accessibility", "辅助功能设置", true, ctrl.StartAccessibilityGuide)
+								return actionBtn("btn-banner-open-accessibility", "辅助功能", func() bool { return true }, ctrl.StartAccessibilityGuide)
 							},
 						},
 						core.Show{
 							When: needSC,
 							Then: func(*core.Scope) core.Node {
-								return actionBtn("btn-banner-open-screen-capture", "屏幕录制设置", !needAX(), ctrl.RequestScreenCapturePermission)
+								return actionBtn("btn-banner-open-screen-capture", "屏幕录制", func() bool { return !needAX() }, ctrl.RequestScreenCapturePermission)
+							},
+						},
+						core.Show{
+							When: needIM,
+							Then: func(*core.Scope) core.Node {
+								return actionBtn("btn-banner-open-input-monitoring", "输入监控", func() bool { return !needAX() && !needSC() }, ctrl.OpenInputMonitoringSettings)
 							},
 						},
 					),

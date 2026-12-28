@@ -559,6 +559,7 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 		nsgo.SetMainView(app, func(cx *core.Scope) core.Node {
 			return SettingsRootView(cx, ctrl)
 		})
+		sysbridge.InstallAppDragSourceSupport()
 		ctrl.bindMainWindowClosing(app, app.MainWindow())
 
 		if opts.OnOpenMainReady != nil {
@@ -2325,16 +2326,7 @@ func (c *Controller) RefreshPermissions() {
 }
 
 func (c *Controller) StartAccessibilityGuide() {
-	if c.stopGuide != nil {
-		c.stopGuide()
-		c.stopGuide = nil
-	}
-	c.appendLog("已打开辅助功能权限引导")
-	c.stopGuide = desktop.GuidePermission(c.scope, core.PermissionAccessibility, desktop.GuideOptions{}, func(st core.PermissionStatus) {
-		c.Accessibility.Set(st)
-		c.RefreshSideChordStatus()
-		c.appendLog(fmt.Sprintf("辅助功能权限状态更新：%v", st))
-	})
+	c.RequestAndGuidePermission(core.PermissionAccessibility)
 }
 
 func (c *Controller) RefreshFrontmostApp() {

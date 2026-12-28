@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -60,18 +59,10 @@ func (c *Controller) EffectiveAppIdentity() AppIdentity {
 	return id
 }
 
-// OpenInputMonitoringSettings requests Input Monitoring registration and opens
-// macOS System Settings -> Privacy & Security -> Input Monitoring.
+// OpenInputMonitoringSettings triggers macOS Input Monitoring native registration
+// (IOHIDRequestAccess) and opens System Settings with the floating drag-guide panel.
 func (c *Controller) OpenInputMonitoringSettings() {
-	c.appendLog("正在打开「系统设置 → 隐私与安全性 → 输入监控」")
-	go func() {
-		_, _ = c.invokeMouseDPI("request_input_monitoring", nil)
-	}()
-	c.scope.OpenPermissionSettings(core.PermissionInputMonitoring, func(opened bool) {
-		if !opened {
-			_ = exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent").Start()
-		}
-	})
+	c.RequestAndGuidePermission(core.PermissionInputMonitoring)
 }
 
 // HandleMouseDPIPluginEvent handles asynchronous IOKit reconnect/disconnect/wake events

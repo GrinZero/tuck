@@ -185,17 +185,10 @@ func (c *Controller) StartRegionCapture(directPin bool) {
 	c.openOverlayPanel(false)
 }
 
-// RequestScreenCapturePermission prompts macOS Screen Recording access or opens System Settings.
+// RequestScreenCapturePermission triggers macOS Screen Recording native registration and
+// opens System Settings with the floating drag-guide panel when not yet granted.
 func (c *Controller) RequestScreenCapturePermission() {
-	granted := capture.RequestScreenCapturePermission()
-	if !granted {
-		_ = capture.OpenScreenCaptureSettings()
-		c.BannerNotice.Set("请在「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 Tuck，完成后即可实时冻结屏幕。")
-		c.appendLog("已打开屏幕录制权限设置")
-	} else {
-		c.BannerNotice.Set("")
-		c.appendLog("屏幕录制权限已就绪")
-	}
+	c.RequestAndGuidePermission(core.PermissionScreenRecording)
 	if c.capturePlugin != nil {
 		c.CaptureStatus.Set(c.capturePlugin.Status())
 	}

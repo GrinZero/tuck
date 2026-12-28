@@ -2,9 +2,12 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -173,4 +176,562 @@ void tuck_free_cstring(char *ptr) {
     if (ptr) {
         free(ptr);
     }
+}
+
+// =========================================================================
+// 3. macOS TCC Permission Requests & App Bundle File-URL Drag Verification
+// =========================================================================
+
+int32_t tuck_permission_accessibility_trusted(void) {
+    return AXIsProcessTrusted() ? 1 : 0;
+}
+
+int32_t tuck_permission_request_accessibility(void) {
+    @autoreleasepool {
+        NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+        Boolean trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+        return trusted ? 1 : 0;
+    }
+}
+
+// Returns 1 = granted, 0 = denied, 2 = unknown.
+int32_t tuck_permission_input_monitoring_status(void) {
+    if (@available(macOS 10.15, *)) {
+        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        if (access == kIOHIDAccessTypeGranted) {
+            return 1;
+        }
+        if (access == kIOHIDAccessTypeDenied) {
+            return 0;
+        }
+        return 2;
+    }
+    return 1;
+}
+
+int32_t tuck_permission_request_input_monitoring(void) {
+    if (@available(macOS 10.15, *)) {
+        bool ok = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+        if (ok) {
+            return 1;
+        }
+        return IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted ? 1 : 0;
+    }
+    return 1;
+}
+
+char *tuck_app_bundle_path_cstring(void) {
+    @autoreleasepool {
+        NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+        if (bundlePath && [bundlePath hasSuffix:@".app"]) {
+            return strdup(bundlePath.UTF8String);
+        }
+        return strdup("");
+    }
+}
+
+// Verifies AppKit file-URL drag pasteboard payload on an isolated private NSPasteboard
+// (never touches generalPasteboard or TCC). Mirrors NSDraggingItem(pasteboardWriter: NSURL).
+char *tuck_probe_file_url_pasteboard_json(const char *path_utf8) {
+    @autoreleasepool {
+        if (!path_utf8 || path_utf8[0] == '\0') {
+            return strdup("{\"ok\":false,\"error\":\"empty path\"}");
+        }
+        NSString *path = [NSString stringWithUTF8String:path_utf8];
+        if (!path || path.length == 0) {
+            return strdup("{\"ok\":false,\"error\":\"invalid utf8 path\"}");
+        }
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (!url) {
+            return strdup("{\"ok\":false,\"error\":\"failed to build NSURL\"}");
+        }
+
+        NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+        if (!pb) {
+            return strdup("{\"ok\":false,\"error\":\"pasteboardWithUniqueName returned nil\"}");
+        }
+        [pb clearContents];
+        BOOL wrote = [pb writeObjects:@[url]];
+
+        NSMutableArray<NSString *> *typesOut = [NSMutableArray array];
+        for (NSPasteboardType t in (pb.types ?: @[])) {
+            [typesOut addObject:(NSString *)t];
+        }
+        NSString *fileURLString = [pb stringForType:NSPasteboardTypeFileURL] ?: @"";
+        NSArray<NSURL *> *readURLs = [pb readObjectsForClasses:@[[NSURL class]]
+                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        NSString *resolvedPath = (readURLs.count > 0 && readURLs.firstObject.path) ? readURLs.firstObject.path : @"";
+        BOOL hasFileURL = fileURLString.length > 0 && [fileURLString hasPrefix:@"file://"];
+        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+        NSSize iconSize = icon ? icon.size : NSZeroSize;
+
+        [pb releaseGlobally];
+
+        NSDictionary *payload = @{
+            @"ok": [NSNumber numberWithBool:(BOOL)(wrote && hasFileURL && resolvedPath.length > 0)],
+            @"wrote": [NSNumber numberWithBool:wrote],
+            @"has_file_url": [NSNumber numberWithBool:hasFileURL],
+            @"file_url": fileURLString,
+            @"resolved_path": resolvedPath,
+            @"types": typesOut,
+            @"icon_width": @((int)iconSize.width),
+            @"icon_height": @((int)iconSize.height),
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!jsonData) {
+            return strdup("{\"ok\":false,\"error\":\"json encode failed\"}");
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        return strdup(jsonStr ? jsonStr.UTF8String : "{\"ok\":false}");
+    }
+}
+
+// =========================================================================
+// 4. Native NSDraggingSource Enhancement for .app Bundle Drag Capsules
+//    + Live AppKit NSWindow Synthetic-NSEvent Drag E2E Verifier
+// =========================================================================
+
+typedef NSDragOperation (*TuckOrigDragMaskIMP)(id, SEL, NSDraggingSession *, NSDraggingContext);
+static TuckOrigDragMaskIMP gOrigNsgoDragMaskIMP = NULL;
+
+static BOOL tuckSessionCarriesAppBundle(NSDraggingSession *session) {
+    if (!session) return NO;
+    NSPasteboard *pb = session.draggingPasteboard;
+    if (!pb) return NO;
+    NSString *urlStr = [pb stringForType:NSPasteboardTypeFileURL];
+    if (urlStr && ([urlStr hasSuffix:@".app"] || [urlStr hasSuffix:@".app/"])) {
+        return YES;
+    }
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    for (NSURL *u in urls) {
+        if (u.path && [u.path hasSuffix:@".app"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSDragOperation tuckWrappedDragMask(id self, SEL _cmd, NSDraggingSession *session, NSDraggingContext context) {
+    NSDragOperation mask = NSDragOperationCopy | NSDragOperationLink;
+    if (gOrigNsgoDragMaskIMP) {
+        mask = gOrigNsgoDragMaskIMP(self, _cmd, session, context);
+    }
+    // For .app bundle drags where Move is intentionally disabled, include NSDragOperationGeneric
+    // alongside Copy | Link so macOS System Settings NSTableView drop validators accept Copy or Generic
+    // without ever offering NSDragOperationMove (which could move /Applications/Tuck.app out of /Applications).
+    if (tuckSessionCarriesAppBundle(session) && ((mask & NSDragOperationMove) == 0)) {
+        mask |= (NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric);
+    }
+    return mask;
+}
+
+static BOOL tuckIgnoreModifierKeysForDrag(id self, SEL _cmd, NSDraggingSession *session) {
+    (void)self;
+    (void)_cmd;
+    return tuckSessionCarriesAppBundle(session);
+}
+
+int32_t tuck_drag_install_app_source_support(void) {
+    __block int32_t ok = 0;
+    void (^installBlock)(void) = ^{
+        static BOOL installed = NO;
+        if (installed) {
+            ok = 1;
+            return;
+        }
+        Class cls = NSClassFromString(@"NsgoView");
+        if (!cls) {
+            return;
+        }
+        class_addProtocol(cls, @protocol(NSDraggingSource));
+
+        SEL maskSel = @selector(draggingSession:sourceOperationMaskForDraggingContext:);
+        Method m = class_getInstanceMethod(cls, maskSel);
+        if (m) {
+            gOrigNsgoDragMaskIMP = (TuckOrigDragMaskIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)tuckWrappedDragMask);
+        } else {
+            class_addMethod(cls, maskSel, (IMP)tuckWrappedDragMask, "Q@:@q");
+        }
+
+        SEL ignoreSel = @selector(ignoreModifierKeysForDraggingSession:);
+        if (!class_getInstanceMethod(cls, ignoreSel)) {
+            class_addMethod(cls, ignoreSel, (IMP)tuckIgnoreModifierKeysForDrag, "B@:@");
+        }
+        installed = YES;
+        ok = 1;
+    };
+
+    if ([NSThread isMainThread]) {
+        installBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), installBlock);
+    }
+    return ok;
+}
+
+// --- Isolated Live AppKit NSWindow Drop Target (identical to macOS System Settings Privacy list) ---
+
+@interface TuckMockDraggingInfo : NSObject <NSDraggingInfo>
+@property (nonatomic, strong) NSPasteboard *mockPasteboard;
+@property (nonatomic, assign) NSDragOperation mockSourceMask;
+@property (nonatomic, strong) NSWindow *mockDestWindow;
+@property (nonatomic, assign) NSPoint mockLocation;
+@property (nonatomic, strong) id mockSource;
+@end
+
+@implementation TuckMockDraggingInfo
+- (NSWindow *)draggingDestinationWindow { return self.mockDestWindow; }
+- (NSDragOperation)draggingSourceOperationMask { return self.mockSourceMask; }
+- (NSPoint)draggingLocation { return self.mockLocation; }
+- (NSPoint)draggedImageLocation { return self.mockLocation; }
+- (NSImage *)draggedImage { return nil; }
+- (NSPasteboard *)draggingPasteboard { return self.mockPasteboard; }
+- (id)draggingSource { return self.mockSource; }
+- (NSInteger)draggingSequenceNumber { return 1; }
+- (void)slideDraggedImageTo:(NSPoint)screenPoint { (void)screenPoint; }
+- (NSArray<NSString *> *)namesOfPromisedFilesDroppedAtDestination:(NSURL *)dropDestination {
+    (void)dropDestination;
+    return @[];
+}
+- (void)enumerateDraggingItemsWithOptions:(NSDraggingItemEnumerationOptions)enumOpts
+                                  forView:(NSView *)view
+                                  classes:(NSArray<Class> *)classArray
+                            searchOptions:(NSDictionary<NSPasteboardReadingOptionKey, id> *)searchOptions
+                               usingBlock:(void (^)(NSDraggingItem *, NSInteger, BOOL *))block {
+    (void)enumOpts; (void)view; (void)classArray; (void)searchOptions; (void)block;
+}
+- (NSDraggingFormation)draggingFormation { return NSDraggingFormationNone; }
+- (void)setDraggingFormation:(NSDraggingFormation)draggingFormation { (void)draggingFormation; }
+- (BOOL)animatesToDestination { return NO; }
+- (void)setAnimatesToDestination:(BOOL)animatesToDestination { (void)animatesToDestination; }
+- (NSInteger)numberOfValidItemsForDrop { return 1; }
+- (void)setNumberOfValidItemsForDrop:(NSInteger)numberOfValidItemsForDrop { (void)numberOfValidItemsForDrop; }
+- (NSSpringLoadingHighlight)springLoadingHighlight { return NSSpringLoadingHighlightNone; }
+- (void)resetSpringLoading {}
+@end
+
+@interface TuckSystemSettingsDropTargetView : NSView <NSDraggingDestination>
+@property (nonatomic, copy) NSString *droppedAppPath;
+@property (nonatomic, assign) NSDragOperation lastEnteredOp;
+@property (nonatomic, assign) BOOL didPerformDrop;
+@end
+
+@implementation TuckSystemSettingsDropTargetView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        // Exact drag types registered by macOS System Settings -> Privacy & Security lists.
+        [self registerForDraggedTypes:@[@"NSFilenamesPboardType", NSPasteboardTypeFileURL]];
+    }
+    return self;
+}
+
+- (NSArray<NSURL *> *)extractAppURLsFromInfo:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pb = [sender draggingPasteboard];
+    if (!pb) return @[];
+    NSMutableArray<NSURL *> *out = [NSMutableArray array];
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    for (NSURL *u in urls) {
+        if (u.path && [u.path hasSuffix:@".app"]) {
+            [out addObject:u];
+        }
+    }
+    if (out.count == 0) {
+        id plist = [pb propertyListForType:@"NSFilenamesPboardType"];
+        if ([plist isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)plist) {
+                if ([item isKindOfClass:[NSString class]] && [(NSString *)item hasSuffix:@".app"]) {
+                    [out addObject:[NSURL fileURLWithPath:(NSString *)item]];
+                }
+            }
+        }
+    }
+    return out;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSDragOperation mask = [sender draggingSourceOperationMask];
+    NSArray<NSURL *> *apps = [self extractAppURLsFromInfo:sender];
+    if (apps.count == 0) {
+        self.lastEnteredOp = NSDragOperationNone;
+        return NSDragOperationNone;
+    }
+    // System Settings accepts Copy or Generic (never requires Move).
+    if (mask & NSDragOperationCopy) {
+        self.lastEnteredOp = NSDragOperationCopy;
+        return NSDragOperationCopy;
+    }
+    if (mask & NSDragOperationGeneric) {
+        self.lastEnteredOp = NSDragOperationGeneric;
+        return NSDragOperationGeneric;
+    }
+    self.lastEnteredOp = NSDragOperationNone;
+    return NSDragOperationNone;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSArray<NSURL *> *apps = [self extractAppURLsFromInfo:sender];
+    if (apps.count == 0) {
+        return NO;
+    }
+    self.droppedAppPath = apps.firstObject.path ?: @"";
+    self.didPerformDrop = YES;
+    return YES;
+}
+@end
+
+typedef NSDraggingSession *(*TuckOrigBeginDragIMP)(id, SEL, NSArray<NSDraggingItem *> *, NSEvent *, id<NSDraggingSource>);
+static TuckOrigBeginDragIMP gProbeOrigBeginDragIMP = NULL;
+static BOOL gProbeInMouseDragged = NO;
+static NSMutableDictionary *gProbeResult = nil;
+
+static NSView *tuckFindViewByAccessibilityID(NSView *root, NSString *targetID) {
+    if (!root || !targetID) return nil;
+    if ([[root accessibilityIdentifier] isEqualToString:targetID]) {
+        return root;
+    }
+    for (NSView *sub in root.subviews) {
+        NSView *found = tuckFindViewByAccessibilityID(sub, targetID);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static NSDraggingSession *tuckProbeBeginDrag(
+    id self,
+    SEL _cmd,
+    NSArray<NSDraggingItem *> *items,
+    NSEvent *event,
+    id<NSDraggingSource> source
+) {
+    NSDraggingSession *session = nil;
+    if (gProbeOrigBeginDragIMP) {
+        session = gProbeOrigBeginDragIMP(self, _cmd, items, event, source);
+    }
+
+    if (gProbeResult) {
+        NSPasteboard *pb = session ? session.draggingPasteboard : nil;
+        NSDragOperation outsideMask = 0;
+        if (session && source && [source respondsToSelector:@selector(draggingSession:sourceOperationMaskForDraggingContext:)]) {
+            outsideMask = [source draggingSession:session sourceOperationMaskForDraggingContext:NSDraggingContextOutsideApplication];
+        }
+        NSMutableArray<NSString *> *pbTypes = [NSMutableArray array];
+        for (NSPasteboardType t in (pb.types ?: @[])) {
+            [pbTypes addObject:(NSString *)t];
+        }
+        NSString *fileURLStr = pb ? ([pb stringForType:NSPasteboardTypeFileURL] ?: @"") : @"";
+        id filenamesObj = pb ? [pb propertyListForType:@"NSFilenamesPboardType"] : nil;
+        NSArray<NSString *> *filenames = [filenamesObj isKindOfClass:[NSArray class]] ? (NSArray<NSString *> *)filenamesObj : @[];
+        NSArray<NSURL *> *readURLs = pb ? [pb readObjectsForClasses:@[[NSURL class]]
+                                                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}] : @[];
+        NSString *resolvedPath = (readURLs.count > 0 && readURLs.firstObject.path) ? readURLs.firstObject.path : @"";
+
+        // Feed the EXACT live NSDraggingSession pasteboard + mask into a real AppKit
+        // System-Settings-identical NSDraggingDestination view registered for NSFilenamesPboardType + public.file-url.
+        NSWindow *dropWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(-2000, -2000, 320, 200)
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+        [dropWin setReleasedWhenClosed:NO];
+        TuckSystemSettingsDropTargetView *dropView = [[TuckSystemSettingsDropTargetView alloc] initWithFrame:NSMakeRect(0, 0, 320, 200)];
+        [dropWin setContentView:dropView];
+
+        TuckMockDraggingInfo *info = [[TuckMockDraggingInfo alloc] init];
+        info.mockPasteboard = pb;
+        info.mockSourceMask = outsideMask;
+        info.mockDestWindow = dropWin;
+        info.mockLocation = NSMakePoint(160, 100);
+        info.mockSource = source;
+
+        NSDragOperation enteredOp = [dropView draggingEntered:info];
+        BOOL dropOK = (enteredOp != NSDragOperationNone) && [dropView performDragOperation:info];
+        NSString *droppedPath = dropView.droppedAppPath ?: @"";
+        [dropWin close];
+
+        gProbeResult[@"begin_drag_called"] = [NSNumber numberWithBool:YES];
+        gProbeResult[@"called_synchronously_in_mouse_dragged"] = [NSNumber numberWithBool:(BOOL)(gProbeInMouseDragged && event.type == NSEventTypeLeftMouseDragged)];
+        gProbeResult[@"event_type"] = @((int)event.type);
+        gProbeResult[@"session_created"] = [NSNumber numberWithBool:(session != nil)];
+        gProbeResult[@"item_count"] = @((int)items.count);
+        gProbeResult[@"source_conforms_nsdraggingsource"] = [NSNumber numberWithBool:[source conformsToProtocol:@protocol(NSDraggingSource)]];
+        gProbeResult[@"source_mask_outside_app"] = @((unsigned long long)outsideMask);
+        gProbeResult[@"has_copy"] = [NSNumber numberWithBool:((outsideMask & NSDragOperationCopy) != 0)];
+        gProbeResult[@"has_link"] = [NSNumber numberWithBool:((outsideMask & NSDragOperationLink) != 0)];
+        gProbeResult[@"has_generic"] = [NSNumber numberWithBool:((outsideMask & NSDragOperationGeneric) != 0)];
+        gProbeResult[@"has_move"] = [NSNumber numberWithBool:((outsideMask & NSDragOperationMove) != 0)];
+        gProbeResult[@"pasteboard_types"] = pbTypes;
+        gProbeResult[@"file_url"] = fileURLStr;
+        gProbeResult[@"filenames"] = filenames;
+        gProbeResult[@"resolved_app_path"] = resolvedPath;
+        gProbeResult[@"drop_target_entered_op"] = @((unsigned long long)enteredOp);
+        gProbeResult[@"drop_target_accepted"] = [NSNumber numberWithBool:dropOK];
+        gProbeResult[@"dropped_app_path"] = droppedPath;
+    }
+
+    return session;
+}
+
+// Dispatches real synthetic NSEvent LeftMouseDown + LeftMouseDragged directly to the live
+// NSWindow containing testID (without touching the physical cursor) and verifies the real
+// AppKit NSDraggingSession + System-Settings-identical drop target acceptance.
+char *tuck_verify_live_capsule_drag_json(const char *test_id_utf8, double drag_dx, double drag_dy) {
+    if (!test_id_utf8 || test_id_utf8[0] == '\0') {
+        return strdup("{\"ok\":false,\"error\":\"empty test_id\"}");
+    }
+    NSString *targetID = [NSString stringWithUTF8String:test_id_utf8];
+    __block char *outCStr = NULL;
+
+    void (^runBlock)(void) = ^{
+        @autoreleasepool {
+            tuck_drag_install_app_source_support();
+
+            NSWindow *targetWin = nil;
+            NSView *capsuleView = nil;
+            for (NSWindow *win in [NSApp windows]) {
+                if (!win.contentView) continue;
+                NSView *found = tuckFindViewByAccessibilityID(win.contentView, targetID);
+                if (found) {
+                    targetWin = win;
+                    capsuleView = found;
+                    break;
+                }
+            }
+            if (!targetWin || !capsuleView) {
+                outCStr = strdup("{\"ok\":false,\"error\":\"capsule NSView not found in live NSApp windows\"}");
+                return;
+            }
+
+            NSRect bounds = capsuleView.bounds;
+            NSPoint localCenter = NSMakePoint(NSMidX(bounds), NSMidY(bounds));
+            NSPoint winStart = [capsuleView convertPoint:localCenter toView:nil];
+            NSPoint winDrag = NSMakePoint(winStart.x + drag_dx, winStart.y - drag_dy);
+
+            NSView *rootView = targetWin.contentView.superview ?: targetWin.contentView;
+            NSPoint rootStart = [rootView convertPoint:winStart fromView:nil];
+            NSView *hitView = [targetWin.contentView hitTest:rootStart];
+            NSString *hitClass = hitView ? NSStringFromClass([hitView class]) : @"";
+            NSString *hitID = hitView ? ([hitView accessibilityIdentifier] ?: @"") : @"";
+            NSRect winRect = [capsuleView convertRect:bounds toView:nil];
+
+            Class nsgoViewCls = NSClassFromString(@"NsgoView");
+            if (!nsgoViewCls) {
+                outCStr = strdup("{\"ok\":false,\"error\":\"NsgoView class not found\"}");
+                return;
+            }
+
+            SEL beginSel = @selector(beginDraggingSessionWithItems:event:source:);
+            Method origMethod = class_getInstanceMethod(nsgoViewCls, beginSel);
+            if (!origMethod) {
+                outCStr = strdup("{\"ok\":false,\"error\":\"beginDraggingSessionWithItems:event:source: method not found\"}");
+                return;
+            }
+
+            BOOL addedOnSubclass = class_addMethod(
+                nsgoViewCls,
+                beginSel,
+                (IMP)tuckProbeBeginDrag,
+                method_getTypeEncoding(origMethod)
+            );
+            Method subMethod = class_getInstanceMethod(nsgoViewCls, beginSel);
+            if (addedOnSubclass) {
+                gProbeOrigBeginDragIMP = (TuckOrigBeginDragIMP)method_getImplementation(origMethod);
+            } else {
+                gProbeOrigBeginDragIMP = (TuckOrigBeginDragIMP)method_setImplementation(subMethod, (IMP)tuckProbeBeginDrag);
+            }
+
+            gProbeResult = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"ok": [NSNumber numberWithBool:NO],
+                @"test_id": targetID,
+                @"capsule_class": NSStringFromClass([capsuleView class]),
+                @"hit_class": hitClass,
+                @"hit_id": hitID,
+                @"win_rect": [NSString stringWithFormat:@"%.1f,%.1f %.1fx%.1f", winRect.origin.x, winRect.origin.y, winRect.size.width, winRect.size.height],
+                @"begin_drag_called": [NSNumber numberWithBool:NO],
+                @"called_synchronously_in_mouse_dragged": [NSNumber numberWithBool:NO],
+            }];
+
+            @try {
+                static NSInteger gProbeEventSeq = 9000;
+                NSInteger downNum = ++gProbeEventSeq;
+                NSInteger dragNum = ++gProbeEventSeq;
+                NSInteger upNum = ++gProbeEventSeq;
+
+                NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+                NSEvent *downEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                     location:winStart
+                                                modifierFlags:0
+                                                    timestamp:ts
+                                                 windowNumber:targetWin.windowNumber
+                                                      context:nil
+                                                  eventNumber:downNum
+                                                   clickCount:1
+                                                     pressure:1.0f];
+                NSEvent *dragEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                                     location:winDrag
+                                                modifierFlags:0
+                                                    timestamp:ts + 0.016
+                                                 windowNumber:targetWin.windowNumber
+                                                      context:nil
+                                                  eventNumber:dragNum
+                                                   clickCount:1
+                                                     pressure:1.0f];
+                NSView *dispatchTarget = hitView ?: capsuleView;
+                [dispatchTarget mouseDown:downEv];
+                gProbeInMouseDragged = YES;
+                [dispatchTarget mouseDragged:dragEv];
+                gProbeInMouseDragged = NO;
+
+                if (![gProbeResult[@"begin_drag_called"] boolValue]) {
+                    NSEvent *upEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                       location:winDrag
+                                                  modifierFlags:0
+                                                      timestamp:ts + 0.032
+                                                   windowNumber:targetWin.windowNumber
+                                                        context:nil
+                                                    eventNumber:upNum
+                                                     clickCount:1
+                                                       pressure:0.0f];
+                    [dispatchTarget mouseUp:upEv];
+                } else {
+                    // Let AppKit's CoreDrag session drain cleanly on the runloop before the next test runs.
+                    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+                }
+            } @finally {
+                gProbeInMouseDragged = NO;
+                if (subMethod && gProbeOrigBeginDragIMP) {
+                    method_setImplementation(subMethod, (IMP)gProbeOrigBeginDragIMP);
+                }
+                gProbeOrigBeginDragIMP = NULL;
+            }
+
+            BOOL ok = [gProbeResult[@"begin_drag_called"] boolValue] &&
+                      [gProbeResult[@"called_synchronously_in_mouse_dragged"] boolValue] &&
+                      [gProbeResult[@"session_created"] boolValue] &&
+                      [gProbeResult[@"has_copy"] boolValue] &&
+                      [gProbeResult[@"has_link"] boolValue] &&
+                      [gProbeResult[@"has_generic"] boolValue] &&
+                      ![gProbeResult[@"has_move"] boolValue] &&
+                      [gProbeResult[@"drop_target_accepted"] boolValue];
+            gProbeResult[@"ok"] = [NSNumber numberWithBool:ok];
+
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:gProbeResult options:0 error:nil];
+            gProbeResult = nil;
+            if (!jsonData) {
+                outCStr = strdup("{\"ok\":false,\"error\":\"json encode failed\"}");
+                return;
+            }
+            NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            outCStr = strdup(jsonStr ? jsonStr.UTF8String : "{\"ok\":false}");
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        runBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), runBlock);
+    }
+    return outCStr ? outCStr : strdup("{\"ok\":false,\"error\":\"null result\"}");
 }
