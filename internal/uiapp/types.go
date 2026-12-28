@@ -64,11 +64,14 @@ type LaunchOptions struct {
 	DemoPin           bool            // Open a floating desktop Pin window on launch
 	DemoTuckBar       bool            // Open a floating Tuck Bar showcase panel on launch
 	DemoDPIState      string          // Optional deterministic DPI showcase state ("tcc-denied" or "connected-restore")
-	DPIInvoker        func(method string, payload []byte) ([]byte, error) // Optional test hook replacing mouse-dpi plugin invoke
-	DPIRestoreTiming  *DPIRestoreTiming                                   // Optional test timing override for reconnect/wake retry
-	ConflictStatus    safety.ConflictDaemonStatus
-	MenuBarBackend    menubar.NativeBackend // Optional injectable backend for isolated tests
-	OnOpenMainReady   func(func())          // Registers the unified openMain callback with main.go IPC
+	DPIInvoker         func(method string, payload []byte) ([]byte, error) // Optional test hook replacing mouse-dpi plugin invoke
+	DPIRestoreTiming   *DPIRestoreTiming                                   // Optional test timing override for reconnect/wake retry
+	ConflictStatus     safety.ConflictDaemonStatus
+	MenuBarBackend     menubar.NativeBackend                                  // Optional injectable backend for isolated tests
+	HotkeyObserver     func(action, slot, key string)                         // Optional test hook observing global hotkey register/unregister
+	PermissionProbe    func(core.Permission) (core.PermissionStatus, bool)    // Optional test hook overriding TCC Accessibility/InputMonitoring probes
+	ScreenCaptureProbe func() bool                                            // Optional test hook overriding TCC Screen Recording preflight probe
+	OnOpenMainReady    func(func())                                           // Registers the unified openMain callback with main.go IPC
 }
 
 // DPIRestoreTiming configures settle & retry/backoff delays for DPI reconnect auto-restore.

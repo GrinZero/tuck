@@ -266,6 +266,8 @@ type Status struct {
 	TuckBar               TuckBarState     `json:"tuck_bar"`
 	Metrics               TelemetryMetrics `json:"metrics"`
 	Generation            uint64           `json:"generation"`
+	PendingReconcileCount int              `json:"pending_reconcile_count,omitempty"`
+	PendingReconcileItems []string         `json:"pending_reconcile_items,omitempty"`
 	LastActionNote        string           `json:"last_action_note,omitempty"`
 	LastError             string           `json:"last_error,omitempty"`
 }

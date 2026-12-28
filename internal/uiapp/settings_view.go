@@ -1153,6 +1153,141 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 	}
 }
 
+func renderTCCPermissionBanner(ctrl *Controller) core.Node {
+	needAX := func() bool {
+		return ctrl.Accessibility.Get() == core.PermissionDenied ||
+			ctrl.MenuBarStatus.Get().Health == menubar.HealthNoPermission
+	}
+	needSC := func() bool {
+		return !ctrl.ScreenCapture.Get()
+	}
+
+	actionBtn := func(testID, label string, primary bool, onPress func()) core.Node {
+		return core.View{
+			TestID: testID,
+			StyleFunc: func() core.Style {
+				p := paletteFor(ctrl.IsDark.Get())
+				bg := p.FieldBg
+				border := p.Edge
+				if primary {
+					bg = p.AccentAmber
+					border = p.AccentAmber
+				}
+				return core.Style{
+					Direction:      core.Row,
+					Height:         core.Pt(28),
+					Padding:        core.Symmetric(0, 11),
+					CornerRadius:   8,
+					Background:     bg,
+					BorderWidth:    1,
+					BorderColor:    border,
+					Gap:            5,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifyCenter,
+					FlexShrink:     core.Shrink(0),
+				}
+			},
+			OnPress: func(core.PressEvent) { onPress() },
+			Children: []core.Node{
+				lucideIcon(lucide.ExternalLink(), 12, func() core.Color {
+					if primary {
+						return core.RGB(0x0B101B)
+					}
+					return paletteFor(ctrl.IsDark.Get()).Text
+				}),
+				core.Text{
+					Content: label,
+					StyleFunc: func() core.Style {
+						col := paletteFor(ctrl.IsDark.Get()).Text
+						if primary {
+							col = core.RGB(0x0B101B)
+						}
+						return core.Style{FontSize: 11.5, FontWeight: core.FontWeightSemibold, Color: col}
+					},
+				},
+			},
+		}
+	}
+
+	return core.Show{
+		When: func() bool { return needAX() || needSC() },
+		Then: func(*core.Scope) core.Node {
+			return vstackDyn(
+				func() core.Style {
+					p := paletteFor(ctrl.IsDark.Get())
+					return core.Style{
+						Width:        core.Pct(100),
+						Padding:      core.Symmetric(11, 14),
+						CornerRadius: 12,
+						Background:   p.SoftFill(p.AccentAmber),
+						BorderWidth:  1,
+						BorderColor:  p.SoftBorder(p.AccentAmber),
+						Margin:       core.Edges{Bottom: 14},
+						Gap:          9,
+					}
+				},
+				hstack(
+					core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Gap: 10},
+					hstack(
+						core.Style{Gap: 9, AlignItems: core.AlignCenter, FlexGrow: 1, MinWidth: core.Pt(0)},
+						lucideIcon(lucide.ShieldAlert(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).AccentAmber }),
+						vstack(
+							core.Style{Gap: 2, FlexGrow: 1, MinWidth: core.Pt(0)},
+							core.Text{
+								TestID:  "tcc-permission-banner",
+								Content: "部分系统权限未开启 · 勾选后将自动恢复，无需重启",
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 12.5, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
+								},
+							},
+							core.Text{
+								TestID: "tcc-permission-banner-detail",
+								ContentFunc: func() string {
+									ax := needAX()
+									sc := needSC()
+									pending := ctrl.MenuBarStatus.Get().PendingReconcileCount
+									switch {
+									case ax && sc:
+										if pending > 0 {
+											return fmt.Sprintf("缺少「辅助功能」与「屏幕录制」：有 %d 个已配置隐藏项等待自动收纳，且 2x 顶栏图标与截图暂用回退显示。", pending)
+										}
+										return "缺少「辅助功能」与「屏幕录制」：顶栏排序收纳、鼠标侧键与 2x 图标/截图需要授权。"
+									case ax:
+										if pending > 0 {
+											return fmt.Sprintf("缺少「辅助功能」权限：有 %d 个已配置隐藏项等待授权后自动移入隐藏区。", pending)
+										}
+										return "缺少「辅助功能」权限：顶栏自动收纳排序与鼠标侧键接管需要此权限。"
+									default:
+										return "缺少「屏幕录制」权限：悬浮栏图标与区域截图暂使用回退显示，开启后立即恢复 2x 真实像素。"
+									}
+								},
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: 11.5, Color: paletteFor(ctrl.IsDark.Get()).Mid}
+								},
+							},
+						),
+					),
+					hstack(
+						core.Style{Gap: 6, AlignItems: core.AlignCenter, FlexShrink: core.Shrink(0)},
+						core.Show{
+							When: needAX,
+							Then: func(*core.Scope) core.Node {
+								return actionBtn("btn-banner-open-accessibility", "辅助功能设置", true, ctrl.StartAccessibilityGuide)
+							},
+						},
+						core.Show{
+							When: needSC,
+							Then: func(*core.Scope) core.Node {
+								return actionBtn("btn-banner-open-screen-capture", "屏幕录制设置", !needAX(), ctrl.RequestScreenCapturePermission)
+							},
+						},
+					),
+				),
+			)
+		},
+	}
+}
+
 // renderRightWorkspace routes the 628pt workspace column to the active plugin page.
 func renderRightWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 	return ui.ScrollView{
@@ -1195,6 +1330,9 @@ func renderRightWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 					)
 				},
 			},
+			// Prominent TCC permission guidance banner with one-click System Settings jump
+			// whenever Accessibility or Screen Recording is missing; auto-dismisses on grant.
+			renderTCCPermissionBanner(ctrl),
 			// Page router
 			core.Show{
 				When: func() bool { return ctrl.ActivePage.Get() == PageOverview },

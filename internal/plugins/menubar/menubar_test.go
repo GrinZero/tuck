@@ -1,6 +1,7 @@
 package menubar_test
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -619,5 +620,150 @@ func TestThreeZoneConfigMoveAndMigration(t *testing.T) {
 	cfg = menubar.MoveItemToSection(cfg, "LegacyAgent", menubar.SectionHidden, "Docker", true)
 	if len(cfg.AlwaysHiddenItems) != 0 || len(cfg.HiddenItems) != 2 || cfg.HiddenItems[0] != "LegacyAgent" || cfg.HiddenItems[1] != "Docker" {
 		t.Fatalf("expected [LegacyAgent, Docker] in HiddenItems, got hid=%v ah=%v", cfg.HiddenItems, cfg.AlwaysHiddenItems)
+	}
+}
+
+func TestSavedHiddenConfigAutoReconcileAndAccessibilityRecovery(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  false,
+		AccessibilityTrusted: false,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 501, BundleID: "com.docker.docker", Owner: "Docker Desktop", X: 1060, Y: 0, Width: 34, Height: 33, OnScreen: true},
+			{ID: "lark", IdentityKey: "com.electron.lark::Item-0::#0", WindowID: 502, BundleID: "com.electron.lark", Owner: "Lark", X: 1110, Y: 0, Width: 30, Height: 33, OnScreen: true},
+			{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 503, BundleID: "com.apple.wifi", Owner: "Wi-Fi", X: 1160, Y: 0, Width: 30, Height: 33, OnScreen: true, Immovable: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	fb.onDrag = func(_ int, call dragCall, s *menubar.LiveSnapshot) error {
+		for i := range s.Items {
+			cx := s.Items[i].X + s.Items[i].Width/2
+			if cx >= call.fromX-20 && cx <= call.fromX+20 {
+				s.Items[i].X = call.toX - s.Items[i].Width/2
+				break
+			}
+		}
+		return nil
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"Docker", "飞书"}
+	raw, _ := json.Marshal(mc)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+
+	// While Accessibility is denied, report clear pending reconciliation status and perform 0 drags.
+	st := p.Status()
+	if st.Health != menubar.HealthNoPermission {
+		t.Fatalf("expected HealthNoPermission while Accessibility denied, got %q", st.Health)
+	}
+	if st.PendingReconcileCount != 2 {
+		t.Fatalf("expected PendingReconcileCount == 2 (Docker + 飞书/Lark), got %d (%v)", st.PendingReconcileCount, st.PendingReconcileItems)
+	}
+	if !strings.Contains(st.HealthMessage, "2 个隐藏项") {
+		t.Fatalf("expected HealthMessage to mention pending hidden items, got %q", st.HealthMessage)
+	}
+	fb.mu.Lock()
+	dragsBefore := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if dragsBefore != 0 {
+		t.Fatalf("expected 0 drags before Accessibility is granted, got %d", dragsBefore)
+	}
+
+	// Grant Accessibility WITHOUT restarting process -> NotifyAccessibilityGranted reconciles both items into Hidden!
+	fb.mu.Lock()
+	fb.snap.AccessibilityTrusted = true
+	fb.mu.Unlock()
+	p.NotifyAccessibilityGranted()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur := p.Status()
+		if cur.Health == menubar.HealthRunning && len(cur.HiddenLiveItems()) == 2 && cur.PendingReconcileCount == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st = p.Status()
+	if st.Health != menubar.HealthRunning || len(st.HiddenLiveItems()) != 2 || st.PendingReconcileCount != 0 {
+		fb.mu.Lock()
+		drags := slices.Clone(fb.dragCalls)
+		fb.mu.Unlock()
+		t.Fatalf("expected both saved hidden items auto-reconciled after Accessibility grant, got health=%q hidden=%d pending=%d lastErr=%q note=%q drags=%+v items=%+v",
+			st.Health, len(st.HiddenLiveItems()), st.PendingReconcileCount, st.LastError, st.LastActionNote, drags, st.LiveItems)
+	}
+	// Opening Tuck Bar must display the reconciled hidden items immediately.
+	p.OpenTuckBar(1000, 32, 1)
+	if len(p.Status().TuckBar.Items) != 2 {
+		t.Fatalf("expected 2 reconciled items in Tuck Bar, got %d", len(p.Status().TuckBar.Items))
+	}
+}
+
+func TestTuckBarBlurHideSyncPreventsSwallowedClick(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker::Item-0::#0", WindowID: 601, Owner: "Docker", X: 860, Width: 30, Height: 30},
+		},
+	}
+	fb := newFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetTuckBarBlurGuardForTests(60 * time.Millisecond)
+	defer func() { _ = p.Close() }()
+	_ = p.Activate()
+
+	// 1. Open Tuck Bar via separator click.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click", AnchorX: 1000, AnchorY: 32})
+	if !p.Status().TuckBar.Open {
+		t.Fatalf("expected Tuck Bar open after initial click")
+	}
+
+	// 2. Blur hide (e.g. user clicked separator itself causing resignKey just before click event arrives):
+	// immediate click within guard window stays closed (no flash-reopen).
+	p.NotifyTuckBarHiddenByBlur()
+	if p.Status().TuckBar.Open {
+		t.Fatalf("expected Tuck Bar closed immediately after NotifyTuckBarHiddenByBlur")
+	}
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click", AnchorX: 1000, AnchorY: 32})
+	if p.Status().TuckBar.Open {
+		t.Fatalf("expected immediate post-blur click within guard window not to flash-reopen")
+	}
+
+	// 3. Open again, dismiss by clicking outside (blur hide), wait beyond guard, then click separator:
+	// MUST open on the very first click (never swallowed).
+	p.OpenTuckBar(1000, 32, 1)
+	p.NotifyTuckBarHiddenByBlur()
+	time.Sleep(75 * time.Millisecond)
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click", AnchorX: 1000, AnchorY: 32})
+	if !p.Status().TuckBar.Open {
+		t.Fatalf("BUG REGRESSION: separator click after HideOnBlur was swallowed")
 	}
 }

@@ -406,6 +406,125 @@ func MoveItemToSection(cfg config.MenuBarConfig, name string, section Section, a
 	return cfg
 }
 
+var configuredAppAliases = map[string][]string{
+	"飞书":        {"feishu", "lark", "com.electron.lark", "com.bytedance.feishu"},
+	"feishu":    {"飞书", "lark", "com.electron.lark", "com.bytedance.feishu"},
+	"lark":      {"飞书", "feishu", "com.electron.lark", "com.bytedance.feishu"},
+	"微信":        {"wechat", "com.tencent.xinwechat"},
+	"wechat":    {"微信", "com.tencent.xinwechat"},
+	"docker":    {"docker desktop", "com.docker.docker"},
+	"clash":     {"clashx", "clashx pro", "clash verge", "clash verge rev", "clash nyx", "mihomo"},
+	"onedrive":  {"microsoft onedrive", "com.microsoft.onedrive"},
+	"dropbox":   {"dropbox", "com.getdropbox.dropbox"},
+	"raycast":   {"raycast", "com.raycast.macos"},
+	"输入法":      {"textinputmenuagent", "input menu"},
+	"控制中心":    {"control center"},
+	"电池":       {"battery"},
+}
+
+// MatchConfiguredItem reports whether a saved preference entry (owner name, localized name,
+// bundle ID, or stable identity key) refers to a discovered LiveMenuItem.
+func MatchConfiguredItem(pref string, it LiveMenuItem) bool {
+	if it.Immovable {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(pref))
+	if want == "" {
+		return false
+	}
+	candidates := []string{
+		strings.ToLower(strings.TrimSpace(it.IdentityKey)),
+		strings.ToLower(strings.TrimSpace(it.ID)),
+		strings.ToLower(strings.TrimSpace(it.Owner)),
+		strings.ToLower(strings.TrimSpace(it.AppName)),
+		strings.ToLower(strings.TrimSpace(it.BundleID)),
+		strings.ToLower(strings.TrimSpace(it.Title)),
+	}
+	matchToken := func(tok string) bool {
+		for _, cand := range candidates {
+			if cand == "" {
+				continue
+			}
+			if cand == tok {
+				return true
+			}
+			// Allow clean word-boundary prefix matches such as "docker" -> "docker desktop"
+			// or "clash" -> "clash verge", avoiding short ambiguous substring matches.
+			if len(tok) >= 3 && (strings.HasPrefix(cand, tok+" ") || strings.HasPrefix(cand, tok+".") || strings.HasPrefix(cand, tok+"-")) {
+				return true
+			}
+		}
+		return false
+	}
+	if matchToken(want) {
+		return true
+	}
+	if aliases, ok := configuredAppAliases[want]; ok {
+		for _, alias := range aliases {
+			if matchToken(alias) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PlanConfigReconciliation computes ordered MoveIntents for live icons whose saved
+// config.MenuBarConfig preference places them in Hidden or Always-Hidden while their
+// physical position on the macOS menu bar is still in a different section.
+func PlanConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) []MoveIntent {
+	if len(snap.Items) == 0 || (len(cfg.HiddenItems) == 0 && (!cfg.AlwaysHiddenEnabled || len(cfg.AlwaysHiddenItems) == 0)) {
+		return nil
+	}
+	intents := make([]MoveIntent, 0)
+	seen := make(map[string]struct{})
+	for _, it := range snap.Items {
+		if it.Immovable {
+			continue
+		}
+		key := it.StableKey()
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		actual := Section(it.Zone)
+		if actual == "" {
+			actual = Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen))
+		}
+
+		var target Section
+		if cfg.AlwaysHiddenEnabled {
+			for _, pref := range cfg.AlwaysHiddenItems {
+				if MatchConfiguredItem(pref, it) {
+					target = SectionAlwaysHidden
+					break
+				}
+			}
+		}
+		if target == "" {
+			for _, pref := range cfg.HiddenItems {
+				if MatchConfiguredItem(pref, it) {
+					target = SectionHidden
+					break
+				}
+			}
+		}
+		if target == "" || actual == target {
+			continue
+		}
+		seen[key] = struct{}{}
+		intents = append(intents, MoveIntent{
+			ItemKey:       key,
+			WindowID:      it.WindowID,
+			TargetSection: target,
+			Source:        "reconcile",
+		})
+	}
+	return intents
+}
+
 func absInt(v int) int {
 	if v < 0 {
 		return -v

@@ -2156,9 +2156,9 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 	}
 
 	rescueOpts := []ui.Option[string]{
-		{Value: "cmd+opt+t", Label: "⌘⌥T"},
+		{Value: "cmd+alt+t", Label: "⌘⌥T"},
 		{Value: "cmd+shift+t", Label: "⌘⇧T"},
-		{Value: "ctrl+opt+t", Label: "⌃⌥T"},
+		{Value: "ctrl+alt+t", Label: "⌃⌥T"},
 	}
 
 	return core.Show{
@@ -2278,7 +2278,7 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 						),
 					),
 					hstack(
-						core.Style{Gap: 8},
+						core.Style{Gap: 6},
 						core.View{
 							TestID: "btn-adv-accessibility",
 							StyleFunc: func() core.Style {
@@ -2286,7 +2286,16 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
 							},
 							OnPress: func(core.PressEvent) { ctrl.StartAccessibilityGuide() },
-							Children: []core.Node{core.Text{Content: "辅助功能引导", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
+							Children: []core.Node{core.Text{Content: "辅助功能", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
+						},
+						core.View{
+							TestID: "btn-adv-screen-capture",
+							StyleFunc: func() core.Style {
+								p := paletteFor(ctrl.IsDark.Get())
+								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
+							},
+							OnPress: func(core.PressEvent) { ctrl.RequestScreenCapturePermission() },
+							Children: []core.Node{core.Text{Content: "屏幕录制", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
 						},
 						core.View{
 							TestID: "btn-adv-input-monitoring",
@@ -2295,7 +2304,7 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 								return core.Style{FlexGrow: 1, Height: core.Pt(30), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
 							},
 							OnPress: func(core.PressEvent) { ctrl.OpenInputMonitoringSettings() },
-							Children: []core.Node{core.Text{Content: "输入监控设置", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
+							Children: []core.Node{core.Text{Content: "输入监控", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }}},
 						},
 					),
 					core.View{

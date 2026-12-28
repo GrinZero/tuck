@@ -54,16 +54,20 @@ type Plugin struct {
 	lastError             string
 
 	// Active cancellation & lifecycle guards.
-	moveCancel       context.CancelFunc
-	eventPumpStop    chan struct{}
-	eventPumpDone    chan struct{}
-	autoCollapseStop *time.Timer
-	autoCollapseGen  uint64
+	moveCancel          context.CancelFunc
+	eventPumpStop       chan struct{}
+	eventPumpDone       chan struct{}
+	autoCollapseStop    *time.Timer
+	autoCollapseGen     uint64
+	tuckBarBlurHiddenAt time.Time
+	tuckBarBlurGuard    time.Duration
 
-	// Single-flight async coordination.
-	geomInFlight bool
-	axInFlight   bool
-	iconInFlight bool
+	// Single-flight async coordination & saved-config auto-reconciliation.
+	geomInFlight       bool
+	axInFlight         bool
+	iconInFlight       bool
+	reconcileInFlight  bool
+	reconcileAttempted map[string]Section
 
 	onStatusChange func(Status)
 	onConfigChange func(config.MenuBarConfig)
@@ -115,7 +119,16 @@ func NewWithBackend(callbacks plugin.HostCallbacks, enableNativeItems bool, back
 		iconCache:             make(map[uint32]CapturedIcon),
 		alwaysHiddenCollapsed: true,
 		trayVisible:           true,
+		tuckBarBlurGuard:      180 * time.Millisecond,
+		reconcileAttempted:    make(map[string]Section),
 	}
+}
+
+// SetTuckBarBlurGuardForTests overrides the post-blur toggle guard window in unit tests.
+func (p *Plugin) SetTuckBarBlurGuardForTests(d time.Duration) {
+	p.mu.Lock()
+	p.tuckBarBlurGuard = d
+	p.mu.Unlock()
 }
 
 // SetDeferNativeStart defers creating NSStatusItems until StartNativeController is called.
@@ -239,6 +252,8 @@ func (p *Plugin) StartNativeController() {
 			time.Sleep(p.settleInterval * 3)
 		}
 		p.RefreshGeometry(gen)
+		p.resolveAXAsync(gen)
+		p.maybeScheduleReconcile("startup")
 	}()
 }
 
@@ -288,6 +303,11 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	p.mu.Lock()
 	prev := p.cfg
 	p.cfg = next
+	if !slices.Equal(prev.HiddenItems, next.HiddenItems) ||
+		!slices.Equal(prev.AlwaysHiddenItems, next.AlwaysHiddenItems) ||
+		prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
+		p.reconcileAttempted = make(map[string]Section)
+	}
 	active := p.state == plugin.StateActive && next.Enabled
 	enableNative := p.enableNativeItems && !p.deferNativeStart
 	readOnly := p.readOnlyConflict
@@ -321,16 +341,25 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 				}(gen)
 			}
 		} else {
-			p.stopEventPump()
-			_ = p.backend.SetController(ControllerState{Enabled: false, Generation: gen})
 			p.mu.Lock()
+			wasNative := p.nativeActive
 			p.nativeActive = false
 			p.mu.Unlock()
+			if wasNative || !next.Enabled {
+				p.stopEventPump()
+				_ = p.backend.SetController(ControllerState{Enabled: false, Generation: gen})
+			}
 		}
 	}
 
 	if active && !readOnly && !next.Collapsed && next.AutoCollapse && next.ExpandMode == "inline" {
 		p.scheduleAutoCollapse(next.AutoCollapseSec)
+	}
+	if active && !readOnly && enableNative &&
+		(!slices.Equal(prev.HiddenItems, next.HiddenItems) ||
+			!slices.Equal(prev.AlwaysHiddenItems, next.AlwaysHiddenItems) ||
+			prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled) {
+		p.maybeScheduleReconcile("config_update")
 	}
 	if listener != nil {
 		listener(p.Status())
@@ -484,6 +513,19 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		p.mu.Unlock()
 	case "toggle":
 		if expandMode == "tuck_bar" {
+			p.mu.Lock()
+			guardActive := !p.tuckBar.Open &&
+				ev.Source == "click" &&
+				p.tuckBarBlurGuard > 0 &&
+				!p.tuckBarBlurHiddenAt.IsZero() &&
+				time.Since(p.tuckBarBlurHiddenAt) < p.tuckBarBlurGuard
+			if guardActive {
+				p.tuckBarBlurHiddenAt = time.Time{}
+			}
+			p.mu.Unlock()
+			if guardActive {
+				return
+			}
 			p.ToggleTuckBar(ev.AnchorX, ev.AnchorY, ev.DisplayID)
 		} else {
 			p.ToggleCollapsed()
@@ -588,10 +630,22 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 		return false
 	}
 
+	prevAXTrusted := p.hasGeometry && p.lastSnap.AccessibilityTrusted
+	prevScreenCap := p.hasGeometry && p.lastSnap.ScreenCaptureAccess
+
 	p.bridgeError = ""
 	p.hasGeometry = true
 	p.lastSnap = snap
 	p.metrics.LastLayoutStableMs = elapsedMs
+
+	axJustGranted := !prevAXTrusted && snap.AccessibilityTrusted
+	screenJustGranted := !prevScreenCap && snap.ScreenCaptureAccess
+	if axJustGranted {
+		p.reconcileAttempted = make(map[string]Section)
+		if strings.Contains(p.lastError, "辅助功能") {
+			p.lastError = ""
+		}
+	}
 
 	// If Screen Recording was revoked, drop cached real pixels immediately.
 	if !snap.ScreenCaptureAccess {
@@ -639,7 +693,23 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	}
 
 	listener := p.onStatusChange
+	shouldReconcile := axJustGranted || (snap.AccessibilityTrusted && p.hasPendingUnattemptedReconcileLocked())
+	curGen := p.generation
 	p.mu.Unlock()
+
+	if axJustGranted {
+		p.resolveAXAsync(curGen)
+	}
+	if screenJustGranted {
+		p.maybeCaptureIconsAsync(curGen)
+	}
+	if shouldReconcile {
+		reason := "snapshot"
+		if axJustGranted {
+			reason = "accessibility_granted"
+		}
+		p.maybeScheduleReconcile(reason)
+	}
 
 	if listener != nil {
 		listener(p.Status())
@@ -737,8 +807,12 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 			p.tuckBar.Items = p.collectTuckBarItemsLocked()
 		}
 		p.metrics.LastAXResolveMs = time.Since(t0).Milliseconds()
+		shouldReconcile := p.hasPendingUnattemptedReconcileLocked()
 		listener := p.onStatusChange
 		p.mu.Unlock()
+		if shouldReconcile {
+			p.maybeScheduleReconcile("ax_resolved")
+		}
 		if listener != nil {
 			listener(p.Status())
 		}
@@ -882,6 +956,7 @@ func (p *Plugin) OpenTuckBar(anchorX, anchorY int, displayID uint32) {
 		return
 	}
 	p.tuckBar.Open = true
+	p.tuckBarBlurHiddenAt = time.Time{}
 	if anchorX != 0 || anchorY != 0 {
 		p.tuckBar.AnchorX = anchorX
 		p.tuckBar.AnchorY = anchorY
@@ -905,11 +980,171 @@ func (p *Plugin) CloseTuckBar() {
 	wasOpen := p.tuckBar.Open
 	p.tuckBar.Open = false
 	p.tuckBar.ShowAlwaysHidden = false
+	p.tuckBarBlurHiddenAt = time.Time{}
 	listener := p.onStatusChange
 	p.mu.Unlock()
 	if wasOpen && listener != nil {
 		listener(p.Status())
 	}
+}
+
+// NotifyTuckBarHiddenByBlur synchronizes internal Tuck Bar open state when the native
+// HideOnBlur floating panel dismisses after clicking outside or losing focus.
+func (p *Plugin) NotifyTuckBarHiddenByBlur() {
+	p.mu.Lock()
+	wasOpen := p.tuckBar.Open
+	p.tuckBar.Open = false
+	p.tuckBar.ShowAlwaysHidden = false
+	if wasOpen {
+		p.tuckBarBlurHiddenAt = time.Now()
+	}
+	listener := p.onStatusChange
+	p.mu.Unlock()
+	if wasOpen && listener != nil {
+		listener(p.Status())
+	}
+}
+
+// NotifyAccessibilityGranted triggers an immediate geometry probe, AX identity refresh,
+// and first-pass hidden-zone reconciliation once macOS Accessibility TCC becomes active
+// (no process restart required).
+func (p *Plugin) NotifyAccessibilityGranted() {
+	p.mu.Lock()
+	if p.state != plugin.StateActive || !p.cfg.Enabled {
+		p.mu.Unlock()
+		return
+	}
+	p.reconcileAttempted = make(map[string]Section)
+	if strings.Contains(p.lastError, "辅助功能") {
+		p.lastError = ""
+	}
+	p.generation++
+	gen := p.generation
+	p.mu.Unlock()
+
+	go func() {
+		p.RefreshGeometry(gen)
+		p.resolveAXAsync(gen)
+		p.ReconcileSavedZones("accessibility_granted")
+	}()
+}
+
+// NotifyScreenCaptureGranted refreshes geometry & triggers on-demand 2x icon capture once
+// macOS Screen Recording TCC becomes active (no process restart required).
+func (p *Plugin) NotifyScreenCaptureGranted() {
+	p.mu.Lock()
+	if p.state != plugin.StateActive || !p.cfg.Enabled {
+		p.mu.Unlock()
+		return
+	}
+	p.generation++
+	gen := p.generation
+	p.mu.Unlock()
+
+	go func() {
+		p.RefreshGeometry(gen)
+		p.maybeCaptureIconsAsync(gen)
+	}()
+}
+
+func (p *Plugin) pendingReconcileIntentsLocked() []MoveIntent {
+	if !p.hasGeometry || len(p.liveItems) == 0 {
+		return nil
+	}
+	snap := p.lastSnap
+	snap.Items = p.liveItems
+	return PlanConfigReconciliation(p.cfg, snap)
+}
+
+func (p *Plugin) hasPendingUnattemptedReconcileLocked() bool {
+	if p.state != plugin.StateActive || !p.cfg.Enabled || !p.enableNativeItems || !p.nativeActive || p.readOnlyConflict || p.systemDragActive {
+		return false
+	}
+	if !p.hasGeometry || !p.lastSnap.AccessibilityTrusted || !p.lastSnap.SeparatorFound {
+		return false
+	}
+	if p.lastSnap.SpacerFound && !p.lastSnap.SpacerOrderValid {
+		return false
+	}
+	for _, intent := range p.pendingReconcileIntentsLocked() {
+		if prev, tried := p.reconcileAttempted[intent.ItemKey]; !tried || prev != intent.TargetSection {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Plugin) maybeScheduleReconcile(reason string) {
+	p.mu.Lock()
+	if p.reconcileInFlight || !p.hasPendingUnattemptedReconcileLocked() {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	go func() {
+		p.ReconcileSavedZones(reason)
+	}()
+}
+
+// ReconcileSavedZones physically moves live icons that match saved HiddenItems / AlwaysHiddenItems
+// preferences into their configured zones whenever Accessibility & native control are ready.
+// Returns the number of items successfully moved and verified.
+func (p *Plugin) ReconcileSavedZones(reason string) int {
+	p.mu.Lock()
+	if p.reconcileInFlight || !p.hasPendingUnattemptedReconcileLocked() {
+		p.mu.Unlock()
+		return 0
+	}
+	p.reconcileInFlight = true
+	intents := p.pendingReconcileIntentsLocked()
+	toRun := make([]MoveIntent, 0, len(intents))
+	for _, intent := range intents {
+		if prev, tried := p.reconcileAttempted[intent.ItemKey]; tried && prev == intent.TargetSection {
+			continue
+		}
+		p.reconcileAttempted[intent.ItemKey] = intent.TargetSection
+		toRun = append(toRun, intent)
+	}
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.reconcileInFlight = false
+		p.mu.Unlock()
+	}()
+
+	if len(toRun) == 0 {
+		return 0
+	}
+
+	moved := 0
+	for _, intent := range toRun {
+		p.mu.Lock()
+		stillReady := p.state == plugin.StateActive && p.cfg.Enabled && p.enableNativeItems && p.nativeActive && !p.readOnlyConflict && !p.systemDragActive && p.lastSnap.AccessibilityTrusted
+		p.mu.Unlock()
+		if !stillReady {
+			break
+		}
+		_, err := p.ExecuteMoveIntent(intent)
+		if err != nil {
+			if strings.Contains(err.Error(), "手动移动了鼠标") || strings.Contains(err.Error(), "辅助功能") || strings.Contains(err.Error(), "只读保护") {
+				break
+			}
+			continue
+		}
+		moved++
+	}
+
+	if moved > 0 {
+		p.mu.Lock()
+		p.lastActionNote = fmt.Sprintf("已按保存配置自动收纳 %d 个顶栏图标", moved)
+		listener := p.onStatusChange
+		p.mu.Unlock()
+		if listener != nil {
+			listener(p.Status())
+		}
+	}
+	return moved
 }
 
 // ToggleTuckBar toggles the floating Tuck Bar panel open or closed.
@@ -1460,6 +1695,10 @@ func (p *Plugin) computeHealthLocked() (HealthState, string) {
 		return HealthManagerConflict, fmt.Sprintf("检测到外部菜单栏管理器冲突（%s）· 只读保护中，Tuck 已撤回占位条以防顶栏入口离屏", mgrs)
 	}
 	if p.hasGeometry && !p.lastSnap.AccessibilityTrusted {
+		pending := len(p.pendingReconcileIntentsLocked())
+		if pending > 0 {
+			return HealthNoPermission, fmt.Sprintf("未授予「辅助功能」权限，已配置的 %d 个隐藏项暂无法自动收纳，授权后将自动对账", pending)
+		}
 		return HealthNoPermission, "未授予「辅助功能」权限，无法识别托管应用或执行物理排序"
 	}
 	if p.hasGeometry && !p.fullScreen && !p.lastSnap.MenuBarAutoHide {
@@ -1483,6 +1722,18 @@ func (p *Plugin) Status() Status {
 	health, healthMsg := p.computeHealthLocked()
 	tb := p.tuckBar
 	tb.Items = slices.Clone(p.tuckBar.Items)
+	pendingIntents := p.pendingReconcileIntentsLocked()
+	var pendingNames []string
+	if len(pendingIntents) > 0 {
+		pendingNames = make([]string, 0, len(pendingIntents))
+		for _, intent := range pendingIntents {
+			if it, ok, _ := ResolveTargetIdentity(p.liveItems, intent.ItemKey, intent.WindowID, "", "", ""); ok && it.Owner != "" {
+				pendingNames = append(pendingNames, it.Owner)
+			} else {
+				pendingNames = append(pendingNames, intent.ItemKey)
+			}
+		}
+	}
 	return Status{
 		Enabled:               p.state == plugin.StateActive && p.cfg.Enabled,
 		Collapsed:             p.cfg.Collapsed,
@@ -1523,6 +1774,8 @@ func (p *Plugin) Status() Status {
 		TuckBar:               tb,
 		Metrics:               p.metrics,
 		Generation:            p.generation,
+		PendingReconcileCount: len(pendingIntents),
+		PendingReconcileItems: pendingNames,
 		LastActionNote:        p.lastActionNote,
 		LastError:             p.lastError,
 	}

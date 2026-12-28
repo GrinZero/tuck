@@ -148,12 +148,14 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 			allowRestore = md.AutoApplyOnLaunch
 		case "reconnect", "wake":
 			allowRestore = md.AutoRestoreOnReconnect
+		case "permission_granted":
+			allowRestore = md.AutoApplyOnLaunch || md.AutoRestoreOnReconnect
 		}
 
 		// Safety invariant: never write to hardware if no preferred DPI is saved
 		// or the user disabled the corresponding auto-restore switch.
 		if !allowRestore || len(md.PreferredDPI) == 0 {
-			if reason == "reconnect" || reason == "wake" {
+			if reason == "reconnect" || reason == "wake" || reason == "permission_granted" {
 				c.dpiOpMu.Lock()
 				out, err := c.invokeMouseDPI("list_devices", nil)
 				c.dpiOpMu.Unlock()
@@ -176,6 +178,8 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 			reasonLabel = "蓝牙重连后"
 		case "wake":
 			reasonLabel = "休眠唤醒后"
+		case "permission_granted":
+			reasonLabel = "输入监控授权生效后"
 		}
 
 		maxAttempts := len(timing.RetryDelays) + 1
@@ -198,6 +202,8 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 				allowRestore = md.AutoApplyOnLaunch
 			case "reconnect", "wake":
 				allowRestore = md.AutoRestoreOnReconnect
+			case "permission_granted":
+				allowRestore = md.AutoApplyOnLaunch || md.AutoRestoreOnReconnect
 			}
 			if !allowRestore || len(md.PreferredDPI) == 0 {
 				return

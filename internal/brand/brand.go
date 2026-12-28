@@ -11,7 +11,7 @@ const (
 	Slug           = "tuck"
 	BundleID       = "dev.pocketlake.tuck"
 	InstanceKey    = "dev.pocketlake.tuck.singleton"
-	Version        = "0.3.1"
+	Version        = "0.3.2"
 	License        = "AGPL-3.0"
 	ConfigDirName  = "tuck"
 	ConfigFileName = "config.json"
@@ -23,7 +23,8 @@ const (
 	DefaultApplicationsPath = "/Applications/Tuck.app"
 
 	// DefaultRescueHotkey is the global fallback hotkey to restore/focus Tuck's main window.
-	DefaultRescueHotkey = "cmd+opt+t"
+	// Uses "alt" (not "opt") so nsgo's NormalizeKey preserves the Option modifier (⌘⌥T).
+	DefaultRescueHotkey = "cmd+alt+t"
 
 	// ConflictLocksEnv accepts a comma-separated list of external input daemon
 	// lock file paths for strictly READ-ONLY conflict detection & safe avoidance.

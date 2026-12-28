@@ -308,17 +308,45 @@ func DefaultCaptureConfig() CaptureConfig {
 	}
 }
 
+// NormalizeHotkey canonicalizes a shortcut expression for nsgo global hotkey registration.
+// Specifically, "opt" and "option" are mapped to "alt" because nsgo v0.7.0 NormalizeKey
+// drops unrecognized "opt" modifiers.
+func NormalizeHotkey(expr string) string {
+	raw := strings.TrimSpace(expr)
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, "+")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tok := strings.ToLower(strings.TrimSpace(p))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "opt", "option":
+			tok = "alt"
+		case "command":
+			tok = "cmd"
+		case "control":
+			tok = "ctrl"
+		}
+		out = append(out, tok)
+	}
+	return strings.Join(out, "+")
+}
+
 // Normalize clamps and validates CaptureConfig fields.
 func (c *CaptureConfig) Normalize() {
-	c.RegionHotkey = strings.ToLower(strings.TrimSpace(c.RegionHotkey))
+	c.RegionHotkey = NormalizeHotkey(c.RegionHotkey)
 	if c.RegionHotkey == "" {
 		c.RegionHotkey = "f1"
 	}
-	c.PinHotkey = strings.ToLower(strings.TrimSpace(c.PinHotkey))
+	c.PinHotkey = NormalizeHotkey(c.PinHotkey)
 	if c.PinHotkey == "" {
 		c.PinHotkey = "f3"
 	}
-	c.TogglePinsHotkey = strings.ToLower(strings.TrimSpace(c.TogglePinsHotkey))
+	c.TogglePinsHotkey = NormalizeHotkey(c.TogglePinsHotkey)
 	if c.TogglePinsHotkey == "" {
 		c.TogglePinsHotkey = "cmd+shift+h"
 	}
@@ -490,7 +518,7 @@ type AppConfig struct {
 
 // Normalize clamps top-level app preferences.
 func (a *AppConfig) Normalize() {
-	a.RescueHotkey = strings.ToLower(strings.TrimSpace(a.RescueHotkey))
+	a.RescueHotkey = NormalizeHotkey(a.RescueHotkey)
 	if a.RescueHotkey == "" {
 		a.RescueHotkey = brand.DefaultRescueHotkey
 	}
@@ -556,6 +584,13 @@ func (a *AppConfig) MenuBar() MenuBarConfig {
 	}
 	if len(rec.Config) > 0 {
 		_ = json.Unmarshal(rec.Config, &mc)
+		// Backward-compatibility: accept legacy "hidden_apps" alias alongside "hidden_items".
+		var legacy struct {
+			HiddenApps []string `json:"hidden_apps"`
+		}
+		if err := json.Unmarshal(rec.Config, &legacy); err == nil && len(legacy.HiddenApps) > 0 {
+			mc.HiddenItems = append(mc.HiddenItems, legacy.HiddenApps...)
+		}
 	}
 	mc.Enabled = rec.Enabled
 	mc.Normalize()

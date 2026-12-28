@@ -272,3 +272,77 @@ func TestLegacyOrgPluginKeysMigrateToPocketlakeIDs(t *testing.T) {
 		t.Fatalf("migrated side-chord UpTap = %q, want cmd+k", got.Slots.UpTap)
 	}
 }
+
+func TestHotkeyNormalizationAndLegacyMigration(t *testing.T) {
+	if brand.DefaultRescueHotkey != "cmd+alt+t" {
+		t.Fatalf("DefaultRescueHotkey = %q, want cmd+alt+t (nsgo requires alt, not opt)", brand.DefaultRescueHotkey)
+	}
+
+	cases := map[string]string{
+		"cmd+opt+t":         "cmd+alt+t",
+		"ctrl+opt+t":        "ctrl+alt+t",
+		"Command+Option+T":  "cmd+alt+t",
+		"Control + Opt + H": "ctrl+alt+h",
+		"cmd+shift+t":       "cmd+shift+t",
+		"  ":                "",
+	}
+	for in, want := range cases {
+		if got := NormalizeHotkey(in); got != want {
+			t.Errorf("NormalizeHotkey(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "legacy-opt-hidden-apps.json")
+	raw := `{
+		"schema_version": 3,
+		"launch_hidden": true,
+		"show_tray_title": true,
+		"rescue_hotkey": "cmd+opt+t",
+		"plugins": {
+			"dev.pocketlake.tuck.menubar": {
+				"enabled": true,
+				"config": {
+					"enabled": true,
+					"collapsed": true,
+					"hidden_apps": ["飞书", "Docker"],
+					"hidden_items": ["Docker", "Raycast"]
+				}
+			},
+			"dev.pocketlake.tuck.capture": {
+				"enabled": true,
+				"config": {
+					"enabled": true,
+					"region_hotkey": "cmd+opt+a",
+					"pin_hotkey": "f3",
+					"toggle_pins_hotkey": "ctrl+opt+h"
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+
+	loaded, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+	if loaded.RescueHotkey != "cmd+alt+t" {
+		t.Fatalf("loaded RescueHotkey = %q, want cmd+alt+t", loaded.RescueHotkey)
+	}
+	cc := loaded.Capture()
+	if cc.RegionHotkey != "cmd+alt+a" || cc.TogglePinsHotkey != "ctrl+alt+h" {
+		t.Fatalf("loaded Capture hotkeys not normalized: %+v", cc)
+	}
+	mc := loaded.MenuBar()
+	wantHidden := map[string]bool{"Docker": true, "Raycast": true, "飞书": true}
+	if len(mc.HiddenItems) != len(wantHidden) {
+		t.Fatalf("merged HiddenItems = %v, want 3 unique items", mc.HiddenItems)
+	}
+	for _, item := range mc.HiddenItems {
+		if !wantHidden[item] {
+			t.Fatalf("unexpected merged HiddenItem %q in %v", item, mc.HiddenItems)
+		}
+	}
+}

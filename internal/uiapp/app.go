@@ -42,6 +42,10 @@ type Controller struct {
 	tuckBarPanel   *core.Window
 	boundMainWin   *core.Window
 	rescueHK       *desktop.HotKey
+	rescueHKScope  *core.Scope
+	rescueHKBound  string
+	captureHKScope *core.Scope
+	captureHKBound [3]string
 	stopGuide      func()
 
 	menuBarPlugin   *menubar.Plugin
@@ -104,6 +108,7 @@ type Controller struct {
 	Devices          *core.Signal[[]HIDDevice]
 	Accessibility    *core.Signal[core.PermissionStatus]
 	InputMonitoring  *core.Signal[core.PermissionStatus]
+	ScreenCapture    *core.Signal[bool]
 	Frontmost        *core.Signal[plugin.FrontmostSnapshot]
 	BannerNotice     *core.Signal[string]
 	ActivityLog      *core.Signal[[]string]
@@ -231,6 +236,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		Devices:               core.NewSignalFunc(cx, []HIDDevice(nil), func(a, b []HIDDevice) bool { return false }),
 		Accessibility:         core.NewSignal(cx, core.PermissionUnknown),
 		InputMonitoring:       core.NewSignal(cx, core.PermissionUnknown),
+		ScreenCapture:         core.NewSignal(cx, true),
 		Frontmost:             core.NewSignal(cx, plugin.FrontmostSnapshot{}),
 		BannerNotice:          core.NewSignal(cx, ""),
 		ActivityLog:           core.NewSignalFunc(cx, []string(nil), slices.Equal),
@@ -437,6 +443,8 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	if !opts.SkipTray {
 		c.registerGlobalHotkeys(cx)
 		stopCapturePoll = c.startNativeCapturePoller(cx)
+	} else if opts.HotkeyObserver != nil {
+		c.registerGlobalHotkeys(cx)
 	}
 
 	c.watcher = config.NewWatcher(opts.ConfigPath, 400*time.Millisecond,
@@ -660,29 +668,112 @@ func (c *Controller) RequestExplicitQuit() {
 }
 
 func (c *Controller) registerGlobalHotkeys(cx *core.Scope) {
-	cc := c.CaptureConfig.Get()
-	desktop.RegisterHotKey(cx, cc.RegionHotkey, func() {
-		if c.CaptureConfig.Get().Enabled {
-			c.StartRegionCapture(false)
-		}
-	})
-	desktop.RegisterHotKey(cx, cc.PinHotkey, func() {
-		if c.CaptureConfig.Get().Enabled {
-			c.StartRegionCapture(true)
-		}
-	})
-	desktop.RegisterHotKey(cx, cc.TogglePinsHotkey, func() {
-		if c.CaptureConfig.Get().Enabled {
-			c.ToggleAllPins()
-		}
-	})
-	rescue := c.RescueHotkey.Get()
-	if rescue == "" {
-		rescue = brand.DefaultRescueHotkey
+	c.rebindCaptureHotkeys(c.CaptureConfig.Get())
+	c.rebindRescueHotkey(c.RescueHotkey.Get())
+}
+
+func (c *Controller) rebindCaptureHotkeys(cc config.CaptureConfig) {
+	cc.Normalize()
+	next := [3]string{cc.RegionHotkey, cc.PinHotkey, cc.TogglePinsHotkey}
+
+	c.mu.Lock()
+	prev := c.captureHKBound
+	oldScope := c.captureHKScope
+	c.captureHKScope = nil
+	c.mu.Unlock()
+
+	if oldScope != nil {
+		oldScope.Dispose()
 	}
-	c.rescueHK = desktop.RegisterHotKey(cx, rescue, func() {
-		c.OpenMainWindow()
-	})
+	if prev != [3]string{} && c.opts.HotkeyObserver != nil {
+		if prev[0] != "" {
+			c.opts.HotkeyObserver("unregister", "capture_region", prev[0])
+		}
+		if prev[1] != "" {
+			c.opts.HotkeyObserver("unregister", "capture_pin", prev[1])
+		}
+		if prev[2] != "" {
+			c.opts.HotkeyObserver("unregister", "capture_toggle_pins", prev[2])
+		}
+	}
+
+	var newScope *core.Scope
+	if !c.opts.SkipTray && c.scope != nil && !c.closed.Load() {
+		newScope = c.scope.Child()
+		desktop.RegisterHotKey(newScope, next[0], func() {
+			if c.CaptureConfig.Get().Enabled {
+				c.StartRegionCapture(false)
+			}
+		})
+		desktop.RegisterHotKey(newScope, next[1], func() {
+			if c.CaptureConfig.Get().Enabled {
+				c.StartRegionCapture(true)
+			}
+		})
+		desktop.RegisterHotKey(newScope, next[2], func() {
+			if c.CaptureConfig.Get().Enabled {
+				c.ToggleAllPins()
+			}
+		})
+	}
+
+	c.mu.Lock()
+	c.captureHKScope = newScope
+	c.captureHKBound = next
+	c.mu.Unlock()
+
+	if c.opts.HotkeyObserver != nil {
+		c.opts.HotkeyObserver("register", "capture_region", next[0])
+		c.opts.HotkeyObserver("register", "capture_pin", next[1])
+		c.opts.HotkeyObserver("register", "capture_toggle_pins", next[2])
+	}
+}
+
+func (c *Controller) rebindRescueHotkey(hotkey string) {
+	hk := config.NormalizeHotkey(hotkey)
+	if hk == "" {
+		hk = brand.DefaultRescueHotkey
+	}
+
+	c.mu.Lock()
+	prev := c.rescueHKBound
+	oldScope := c.rescueHKScope
+	c.rescueHKScope = nil
+	c.rescueHK = nil
+	c.mu.Unlock()
+
+	if oldScope != nil {
+		oldScope.Dispose()
+	}
+	if prev != "" && c.opts.HotkeyObserver != nil {
+		c.opts.HotkeyObserver("unregister", "rescue", prev)
+	}
+
+	var newScope *core.Scope
+	var newHK *desktop.HotKey
+	if !c.opts.SkipTray && c.scope != nil && !c.closed.Load() {
+		newScope = c.scope.Child()
+		newHK = desktop.RegisterHotKey(newScope, hk, func() {
+			c.OpenMainWindow()
+		})
+	}
+
+	c.mu.Lock()
+	c.rescueHKScope = newScope
+	c.rescueHK = newHK
+	c.rescueHKBound = hk
+	c.mu.Unlock()
+
+	if c.opts.HotkeyObserver != nil {
+		c.opts.HotkeyObserver("register", "rescue", hk)
+	}
+}
+
+// BoundRescueHotkey returns the normalized rescue hotkey currently bound at runtime.
+func (c *Controller) BoundRescueHotkey() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rescueHKBound
 }
 
 func (c *Controller) setupTuckBarPanel(app *core.Scope) {
@@ -695,7 +786,34 @@ func (c *Controller) setupTuckBarPanel(app *core.Scope) {
 	}, func(cx *core.Scope) core.Node {
 		return TuckBarView(cx, c)
 	})
+	c.BindTuckBarPanel(app, panel)
+}
+
+// BindTuckBarPanel attaches a floating Tuck Bar panel and keeps menuBarPlugin's internal
+// Open state strictly synchronized when HideOnBlur auto-dismisses the panel.
+func (c *Controller) BindTuckBarPanel(app *core.Scope, panel *core.Window) {
 	c.tuckBarPanel = panel
+	if app == nil || panel == nil {
+		return
+	}
+	wasVisible := panel.Visible()
+	app.Effect(func() {
+		vis := panel.Visible()
+		if wasVisible && !vis {
+			c.onTuckBarPanelHidden()
+		}
+		wasVisible = vis
+	})
+}
+
+func (c *Controller) onTuckBarPanelHidden() {
+	if c.closed.Load() || c.menuBarPlugin == nil {
+		return
+	}
+	if c.menuBarPlugin.Status().TuckBar.Open {
+		c.menuBarPlugin.NotifyTuckBarHiddenByBlur()
+		c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	}
 }
 
 func (c *Controller) syncTuckBarPanel(st menubar.Status) {
@@ -708,7 +826,9 @@ func (c *Controller) syncTuckBarPanel(st menubar.Status) {
 				Origin: core.Point{X: core.Points(st.TuckBar.AnchorX - 14), Y: core.Points(max(0, st.TuckBar.AnchorY-24))},
 				Size:   core.Size{Width: 28, Height: 24},
 			}
-			c.tuckBarPanel.ShowAt(anchor, core.PlaceBottom)
+			if err := c.tuckBarPanel.ShowAt(anchor, core.PlaceBottom); err != nil {
+				c.tuckBarPanel.Show()
+			}
 		} else {
 			c.tuckBarPanel.Show()
 		}
@@ -969,9 +1089,30 @@ func (c *Controller) ToggleTuckBar() {
 		return
 	}
 	st := c.menuBarPlugin.Status()
+	// Reconcile stale Open state if the floating HideOnBlur panel is already hidden.
+	if st.TuckBar.Open && c.tuckBarPanel != nil && !c.tuckBarPanel.Visible() {
+		c.menuBarPlugin.CloseTuckBar()
+	}
 	c.menuBarPlugin.ToggleTuckBar(st.SeparatorX, 32, 0)
 	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 	c.syncTuckBarPanel(c.MenuBarStatus.Get())
+}
+
+// HandleMenuBarNativeEvent forwards a native menu bar event to the menu bar plugin.
+func (c *Controller) HandleMenuBarNativeEvent(ev menubar.NativeEvent) {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	c.menuBarPlugin.HandleNativeEvent(ev)
+	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	c.syncTuckBarPanel(c.MenuBarStatus.Get())
+}
+
+// SetTuckBarBlurGuardForTests configures the blur-to-click debounce window in tests.
+func (c *Controller) SetTuckBarBlurGuardForTests(d time.Duration) {
+	if c.menuBarPlugin != nil {
+		c.menuBarPlugin.SetTuckBarBlurGuardForTests(d)
+	}
 }
 
 func (c *Controller) SetTuckBarShowAlwaysHidden(show bool) {
@@ -1205,7 +1346,7 @@ func (c *Controller) SetShowTrayTitle(show bool) {
 }
 
 func (c *Controller) SetRescueHotkey(hotkey string) {
-	hk := strings.ToLower(strings.TrimSpace(hotkey))
+	hk := config.NormalizeHotkey(hotkey)
 	if hk == "" {
 		hk = brand.DefaultRescueHotkey
 	}
@@ -1214,8 +1355,9 @@ func (c *Controller) SetRescueHotkey(hotkey string) {
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
 	c.RescueHotkey.Set(hk)
+	c.rebindRescueHotkey(hk)
 	c.scheduleSaveConfig(cfgCopy)
-	c.appendLog("主窗救援热键已更新为 " + formatHotkeyDisplay(hk))
+	c.appendLog("主窗救援热键已更新并生效：" + formatHotkeyDisplay(hk))
 }
 
 func (c *Controller) SetLaunchAtLogin(on bool) {
@@ -1366,12 +1508,16 @@ func (c *Controller) ToggleCaptureEnabled(enabled bool) {
 
 func (c *Controller) UpdateCaptureConfig(mutate func(*config.CaptureConfig), note string) {
 	c.mu.Lock()
-	cc := c.appCfg.Capture()
+	prevCC := c.appCfg.Capture()
+	cc := prevCC
 	mutate(&cc)
 	cc.Normalize()
 	c.appCfg.SetCapture(cc)
 	cfgCopy := c.appCfg
 	c.mu.Unlock()
+	if prevCC.RegionHotkey != cc.RegionHotkey || prevCC.PinHotkey != cc.PinHotkey || prevCC.TogglePinsHotkey != cc.TogglePinsHotkey {
+		c.rebindCaptureHotkeys(cc)
+	}
 	c.commitConfig(cfgCopy, note)
 }
 
@@ -2049,19 +2195,93 @@ func (c *Controller) appendLog(line string) {
 	})
 }
 
-func (c *Controller) RefreshPermissions() {
-	c.scope.PermissionStatus(core.PermissionAccessibility, func(st core.PermissionStatus) {
-		c.Accessibility.Set(st)
-	})
-	c.scope.PermissionStatus(core.PermissionInputMonitoring, func(st core.PermissionStatus) {
-		prev := c.InputMonitoring.Get()
-		c.InputMonitoring.Set(st)
-		if c.opts.DemoDPIState == "" && st == core.PermissionGranted && (prev != core.PermissionGranted || c.DPIPermissionDenied.Get()) {
-			if c.DPIPermissionDenied.Get() {
-				c.RefreshDPIDevices()
+func (c *Controller) probeScreenCapture() bool {
+	if c.opts.ScreenCaptureProbe != nil {
+		return c.opts.ScreenCaptureProbe()
+	}
+	if c.opts.SkipTray {
+		if c.menuBarPlugin != nil {
+			st := c.menuBarPlugin.Status()
+			if len(st.LiveItems) > 0 || st.SeparatorFound || st.ConflictDetected {
+				return st.ScreenCaptureAccess
 			}
 		}
-	})
+		return true
+	}
+	return capture.HasScreenCapturePermission()
+}
+
+func (c *Controller) handleAccessibilityStatus(st core.PermissionStatus) {
+	prev := c.Accessibility.Get()
+	c.Accessibility.Set(st)
+	mbNeedsRecovery := c.menuBarPlugin != nil && !c.menuBarPlugin.Status().AccessibilityTrusted
+	if st == core.PermissionGranted && (prev != core.PermissionGranted || mbNeedsRecovery) {
+		if prev != core.PermissionUnknown || mbNeedsRecovery {
+			c.appendLog("检测到辅助功能权限已生效，正在自动对账顶栏隐藏区与外设状态")
+		}
+		if c.menuBarPlugin != nil {
+			c.menuBarPlugin.NotifyAccessibilityGranted()
+		}
+		c.RefreshSideChordStatus()
+	}
+}
+
+func (c *Controller) handleInputMonitoringStatus(st core.PermissionStatus) {
+	prev := c.InputMonitoring.Get()
+	c.InputMonitoring.Set(st)
+	if c.opts.DemoDPIState != "" {
+		return
+	}
+	if st == core.PermissionGranted && (prev != core.PermissionGranted || c.DPIPermissionDenied.Get()) {
+		if prev != core.PermissionUnknown || c.DPIPermissionDenied.Get() {
+			c.appendLog("检测到输入监控权限已生效，正在自动重连罗技鼠标并恢复目标 DPI")
+			c.mu.Lock()
+			c.autoApplied = false
+			c.mu.Unlock()
+			c.TriggerDPIAutoRestore("permission_granted", "")
+		}
+	}
+}
+
+func (c *Controller) handleScreenCaptureStatus(granted bool) {
+	prev := c.ScreenCapture.Get()
+	c.ScreenCapture.Set(granted)
+	mbNeedsRecovery := c.menuBarPlugin != nil && !c.menuBarPlugin.Status().ScreenCaptureAccess
+	capNeedsRecovery := c.capturePlugin != nil && !c.capturePlugin.Status().ScreenCaptureAccess
+	if granted && (!prev || mbNeedsRecovery || capNeedsRecovery) {
+		if !prev {
+			c.appendLog("检测到屏幕录制权限已生效，正在自动刷新截图与 2x 顶栏图标")
+		}
+		if c.capturePlugin != nil {
+			c.CaptureStatus.Set(c.capturePlugin.Status())
+		}
+		if c.menuBarPlugin != nil {
+			c.menuBarPlugin.NotifyScreenCaptureGranted()
+		}
+	} else if !granted && prev {
+		if c.capturePlugin != nil {
+			c.CaptureStatus.Set(c.capturePlugin.Status())
+		}
+	}
+}
+
+func (c *Controller) RefreshPermissions() {
+	if c.opts.PermissionProbe != nil {
+		if st, ok := c.opts.PermissionProbe(core.PermissionAccessibility); ok {
+			c.handleAccessibilityStatus(st)
+		}
+		if st, ok := c.opts.PermissionProbe(core.PermissionInputMonitoring); ok {
+			c.handleInputMonitoringStatus(st)
+		}
+	} else if c.scope != nil {
+		c.scope.PermissionStatus(core.PermissionAccessibility, func(st core.PermissionStatus) {
+			c.handleAccessibilityStatus(st)
+		})
+		c.scope.PermissionStatus(core.PermissionInputMonitoring, func(st core.PermissionStatus) {
+			c.handleInputMonitoringStatus(st)
+		})
+	}
+	c.handleScreenCaptureStatus(c.probeScreenCapture())
 }
 
 func (c *Controller) StartAccessibilityGuide() {
@@ -2180,17 +2400,26 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 		cfg.SetSideChord(sc)
 	}
 	c.mu.Lock()
+	prevRescue := c.appCfg.RescueHotkey
+	prevCC := c.appCfg.Capture()
 	c.appCfg = cfg
 	c.mu.Unlock()
 
 	c.LaunchHidden.Set(cfg.LaunchHidden)
 	c.ShowTrayTitle.Set(cfg.ShowTrayTitle)
 	c.RescueHotkey.Set(cfg.RescueHotkey)
+	nextCC := cfg.Capture()
 	c.MenuBarConfig.Set(cfg.MenuBar())
-	c.CaptureConfig.Set(cfg.Capture())
+	c.CaptureConfig.Set(nextCC)
 	c.KeepAwakeConfig.Set(cfg.KeepAwake())
 	c.SideConfig.Set(sc)
 	c.DPIConfig.Set(md)
+	if cfg.RescueHotkey != prevRescue {
+		c.rebindRescueHotkey(cfg.RescueHotkey)
+	}
+	if prevCC.RegionHotkey != nextCC.RegionHotkey || prevCC.PinHotkey != nextCC.PinHotkey || prevCC.TogglePinsHotkey != nextCC.TogglePinsHotkey {
+		c.rebindCaptureHotkeys(nextCC)
+	}
 	if g := c.ExpandedGroup.Get(); g != GroupNone {
 		c.ExpandGroup(g)
 	}
