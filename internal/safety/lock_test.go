@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pocketlake/tuck/internal/brand"
@@ -101,5 +102,98 @@ func TestInstanceIPCSameUserWakeAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Lstat(sockPath); !os.IsNotExist(err) {
 		t.Fatalf("expected IPC socket to be cleaned up on Close, stat err=%v", err)
+	}
+}
+
+func TestInstanceSocketPathIndependentOfTMPDIR(t *testing.T) {
+	tmpA := t.TempDir()
+	tmpB := t.TempDir()
+
+	t.Setenv("TMPDIR", tmpA)
+	defaultEmpty := InstanceSocketPath("")
+	defaultExplicit := InstanceSocketPath(brand.LockFilePath)
+	if defaultEmpty != defaultExplicit {
+		t.Fatalf("expected empty lockPath and %q to match: %q vs %q", brand.LockFilePath, defaultEmpty, defaultExplicit)
+	}
+
+	expectedPrefix := fmt.Sprintf("/tmp/tuck-%d-", os.Getuid())
+	if !strings.HasPrefix(defaultExplicit, expectedPrefix) || !strings.HasSuffix(defaultExplicit, ".sock") {
+		t.Fatalf("expected fixed /tmp per-user socket path with prefix %q, got %q", expectedPrefix, defaultExplicit)
+	}
+	if len(defaultExplicit) >= 104 {
+		t.Fatalf("socket path exceeds macOS sun_path limit (104): len=%d path=%q", len(defaultExplicit), defaultExplicit)
+	}
+
+	for _, envTmp := range []string{"", "/tmp", "/var/folders/aa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/T/", tmpB} {
+		t.Setenv("TMPDIR", envTmp)
+		got := InstanceSocketPath(brand.LockFilePath)
+		if got != defaultExplicit {
+			t.Fatalf("TMPDIR=%q changed socket path: got %q, want %q", envTmp, got, defaultExplicit)
+		}
+	}
+
+	// Custom lock paths stay isolated from the default lock and from each other,
+	// remain short (< 104 bytes), and do not depend on TMPDIR.
+	customA := filepath.Join(tmpA, "nested", "very-long-subdir-name-for-isolation-check", "custom-a.lock")
+	customB := filepath.Join(tmpB, "custom-b.lock")
+	t.Setenv("TMPDIR", tmpA)
+	sockA1 := InstanceSocketPath(customA)
+	sockB := InstanceSocketPath(customB)
+	t.Setenv("TMPDIR", tmpB)
+	sockA2 := InstanceSocketPath(customA)
+
+	if sockA1 != sockA2 {
+		t.Fatalf("custom lock socket path changed across TMPDIR: %q vs %q", sockA1, sockA2)
+	}
+	if sockA1 == defaultExplicit || sockB == defaultExplicit || sockA1 == sockB {
+		t.Fatalf("expected distinct isolated sockets, got default=%q customA=%q customB=%q", defaultExplicit, sockA1, sockB)
+	}
+	if len(sockA1) >= 104 || len(sockB) >= 104 {
+		t.Fatalf("custom socket path exceeds macOS sun_path limit: lenA=%d lenB=%d", len(sockA1), len(sockB))
+	}
+}
+
+func TestInstanceIPCCrossTMPDIRWakeAndPermissions(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "tuck-cross-tmpdir.lock")
+	lock, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock: %v", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	t.Setenv("TMPDIR", t.TempDir())
+	woke := make(chan struct{}, 1)
+	ipc, err := StartInstanceIPC(lockPath, func() {
+		select {
+		case woke <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartInstanceIPC: %v", err)
+	}
+	defer func() { _ = ipc.Close() }()
+
+	sockPath := ipc.SocketPath()
+	if filepath.Dir(sockPath) != "/tmp" {
+		t.Fatalf("expected IPC socket in /tmp, got %q", sockPath)
+	}
+	fi, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("lstat socket %q: %v", sockPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected socket mode 0600, got %04o", perm)
+	}
+
+	// Simulate duplicate launch from a different environment (e.g. Finder/Spotlight vs Terminal).
+	t.Setenv("TMPDIR", t.TempDir())
+	if err := NotifyRunningInstance(lockPath, 0); err != nil {
+		t.Fatalf("NotifyRunningInstance across different TMPDIR failed: %v", err)
+	}
+	select {
+	case <-woke:
+	default:
+		t.Fatalf("expected OPEN_MAIN callback to fire across different TMPDIR")
 	}
 }

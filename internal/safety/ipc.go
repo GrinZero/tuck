@@ -20,10 +20,15 @@ import (
 const (
 	ipcCmdOpenMain = "OPEN_MAIN"
 	ipcRespOK      = "OK"
+	// fixedIPCSocketDir avoids os.TempDir() ($TMPDIR), which varies between
+	// Terminal, Finder, Spotlight, and launchd login sessions on macOS.
+	fixedIPCSocketDir = "/tmp"
 )
 
 // InstanceSocketPath returns a short, per-user Unix domain socket path deterministically
-// derived from lockPath (always well below macOS's 104-byte sun_path limit).
+// derived from lockPath in fixedIPCSocketDir ("/tmp"), independent of $TMPDIR so launches
+// from Terminal, Finder, Spotlight, and login items always resolve the same socket
+// (always well below macOS's 104-byte sun_path limit).
 func InstanceSocketPath(lockPath string) string {
 	clean := strings.TrimSpace(lockPath)
 	if clean == "" {
@@ -32,7 +37,7 @@ func InstanceSocketPath(lockPath string) string {
 	clean = filepath.Clean(clean)
 	sum := sha256.Sum256([]byte(clean))
 	name := fmt.Sprintf("tuck-%d-%s.sock", os.Getuid(), hex.EncodeToString(sum[:6]))
-	return filepath.Join(os.TempDir(), name)
+	return filepath.Join(fixedIPCSocketDir, name)
 }
 
 // InstanceIPC listens on a per-user 0600 Unix domain socket so a duplicate launch
@@ -55,8 +60,14 @@ func StartInstanceIPC(lockPath string, onOpenMain func()) (*InstanceIPC, error) 
 	}
 	// Remove stale socket belonging to the current user (we already hold the lock).
 	if st, err := os.Lstat(sockPath); err == nil {
-		if st.Mode()&os.ModeSocket != 0 {
-			_ = os.Remove(sockPath)
+		if st.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to overwrite non-socket path %s", sockPath)
+		}
+		if stat, ok := st.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Getuid() {
+			return nil, fmt.Errorf("refusing to remove socket owned by uid %d", stat.Uid)
+		}
+		if err := os.Remove(sockPath); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("remove stale ipc socket %s: %w", sockPath, err)
 		}
 	}
 
