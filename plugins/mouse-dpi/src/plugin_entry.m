@@ -134,7 +134,7 @@ static nsgo_nativeext_status_t mouse_dpi_activate(nsgo_nativeext_handle_t instan
         "{"
         "\"id\":\"dev.pocketlake.tuck.mouse-dpi\","
         "\"name\":\"鼠标 DPI（HID++ 2.0）\","
-        "\"version\":\"0.3.3\","
+        "\"version\":\"0.3.4\","
         "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，支持蓝牙重连与唤醒自动恢复\","
         "\"settings_kind\":\"mouse-dpi\","
         "\"capabilities\":[\"hidpp20-dpi\",\"iokit-non-exclusive\",\"reconnect-monitor\"]"
@@ -281,7 +281,7 @@ NSGO_NATIVEEXT_EXPORT nsgo_nativeext_status_t nsgo_nativeext_entry_v1(
     out->optional_capabilities = NSGO_NATIVEEXT_CAP_LOG | NSGO_NATIVEEXT_CAP_ENGINE_POST | NSGO_NATIVEEXT_CAP_RESOURCES;
     out->id = str_bytes("dev.pocketlake.tuck.mouse-dpi");
     out->name = str_bytes("鼠标 DPI（HID++ 2.0）");
-    out->version = str_bytes("0.3.3");
+    out->version = str_bytes("0.3.4");
     out->initialize = mouse_dpi_init;
     out->activate = mouse_dpi_activate;
     out->deactivate = mouse_dpi_deactivate;

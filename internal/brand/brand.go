@@ -11,7 +11,7 @@ const (
 	Slug           = "tuck"
 	BundleID       = "dev.pocketlake.tuck"
 	InstanceKey    = "dev.pocketlake.tuck.singleton"
-	Version        = "0.3.3"
+	Version        = "0.3.4"
 	License        = "AGPL-3.0"
 	ConfigDirName  = "tuck"
 	ConfigFileName = "config.json"
