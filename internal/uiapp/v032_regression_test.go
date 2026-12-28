@@ -482,6 +482,7 @@ func (f *reconcileFakeMenuBarBackend) CmdDrag(fromX, _, toX, _, _ int) error {
 }
 func (f *reconcileFakeMenuBarBackend) ClickAt(int, int) error { return nil }
 func (f *reconcileFakeMenuBarBackend) IsMouseInBar() bool     { return false }
+func (f *reconcileFakeMenuBarBackend) UserIdleMs() int        { return 5000 }
 func (f *reconcileFakeMenuBarBackend) WaitEvent(int) (menubar.NativeEvent, bool) {
 	time.Sleep(15 * time.Millisecond)
 	return menubar.NativeEvent{}, false

@@ -32,6 +32,7 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 	dragSourceKey := core.NewSignal(cx, "")
 	dragHover := core.NewSignal(cx, menuBarDragHover{})
 	lastDropAt := core.NewSignal(cx, time.Time{})
+	lastDragActivityAt := core.NewSignal(cx, time.Time{})
 
 	// Real bound horizontal scroll state for Hidden capsule scrollbar.
 	hidScrollOffset := core.NewSignal(cx, core.Points(0))
@@ -41,22 +42,73 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 	clearDragUI := func() {
 		dragSourceKey.Set("")
 		dragHover.Set(menuBarDragHover{})
+		ctrl.SetMenuBarUIDragActive(false)
 	}
 
-	commitDrop := func(payload menuBarDragPayload, zone menubar.Section, anchorKey string, before bool) {
-		lastDropAt.Set(time.Now())
+	isNoOpDrop := func(payload menuBarDragPayload, zone menubar.Section, anchorKey string, anchorWID uint32, before bool) bool {
+		if payload.ItemKey == "" {
+			return true
+		}
+		if (anchorKey != "" && payload.ItemKey == anchorKey) || (anchorWID != 0 && payload.WindowID == anchorWID) {
+			return true
+		}
+		if payload.SourceZone != zone {
+			return false
+		}
+		// Dropped on the same section capsule without targeting a specific neighbor -> no-op.
+		if anchorKey == "" && anchorWID == 0 {
+			return true
+		}
+		st := ctrl.MenuBarStatus.Get()
+		var list []menubar.LiveMenuItem
+		switch zone {
+		case menubar.SectionHidden:
+			list = st.HiddenLiveItems()
+		case menubar.SectionAlwaysHidden:
+			list = st.AlwaysHiddenLiveItems()
+		default:
+			list = st.VisibleLiveItems()
+		}
+		srcIdx, ancIdx := -1, -1
+		for i, it := range list {
+			if srcIdx < 0 && ((payload.WindowID != 0 && it.WindowID == payload.WindowID) || it.StableKey() == payload.ItemKey) {
+				srcIdx = i
+			}
+			if ancIdx < 0 && ((anchorWID != 0 && it.WindowID == anchorWID) || (anchorKey != "" && it.StableKey() == anchorKey)) {
+				ancIdx = i
+			}
+		}
+		if srcIdx >= 0 && ancIdx >= 0 {
+			if before && srcIdx == ancIdx-1 {
+				return true
+			}
+			if !before && srcIdx == ancIdx+1 {
+				return true
+			}
+		}
+		return false
+	}
+
+	commitDrop := func(payload menuBarDragPayload, zone menubar.Section, anchorKey string, anchorWID uint32, before bool) {
+		now := time.Now()
+		lastDropAt.Set(now)
+		lastDragActivityAt.Set(now)
 		clearDragUI()
-		if payload.ItemKey == "" || payload.ItemKey == anchorKey {
+		if isNoOpDrop(payload, zone, anchorKey, anchorWID, before) {
+			return
+		}
+		if ctrl.IsMenuBarMoveInFlight() {
 			return
 		}
 		ctrl.ExecuteMenuBarMoveIntent(menubar.MoveIntent{
-			ItemKey:       payload.ItemKey,
-			WindowID:      payload.WindowID,
-			TargetSection: zone,
-			AnchorKey:     anchorKey,
-			InsertBefore:  before,
-			Generation:    ctrl.MenuBarStatus.Get().Generation,
-			Source:        "drag",
+			ItemKey:        payload.ItemKey,
+			WindowID:       payload.WindowID,
+			TargetSection:  zone,
+			AnchorKey:      anchorKey,
+			AnchorWindowID: anchorWID,
+			InsertBefore:   before,
+			Generation:     ctrl.MenuBarStatus.Get().Generation,
+			Source:         "drag",
 		})
 	}
 
@@ -252,6 +304,8 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 				return ok && p.ItemKey != "" && !ctrl.MenuBarStatus.Get().ReadOnlyConflict
 			},
 			OnDragEnter: func(ev core.DragEvent) {
+				ctrl.SetMenuBarUIDragActive(true)
+				lastDragActivityAt.Set(time.Now())
 				if p, ok := ev.Value.(menuBarDragPayload); ok {
 					dragSourceKey.Set(p.ItemKey)
 				}
@@ -259,6 +313,8 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 				dragHover.Set(menuBarDragHover{Active: true, TargetZone: zone, AnchorKey: key, InsertBefore: before})
 			},
 			OnDragOver: func(ev core.DragEvent) {
+				ctrl.SetMenuBarUIDragActive(true)
+				lastDragActivityAt.Set(time.Now())
 				before := ev.Position.X < ev.Size.Width/2
 				cur := dragHover.Get()
 				if !cur.Active || cur.TargetZone != zone || cur.AnchorKey != key || cur.InsertBefore != before {
@@ -266,16 +322,19 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 				}
 			},
 			OnDragLeave: func(core.DragEvent) {
+				lastDragActivityAt.Set(time.Now())
 				cur := dragHover.Get()
 				if cur.AnchorKey == key {
 					dragHover.Set(menuBarDragHover{})
+					ctrl.SetMenuBarUIDragActive(false)
 				}
 			},
 			OnDrop: func(ev core.DragEvent) {
 				if p, ok := ev.Value.(menuBarDragPayload); ok {
 					before := ev.Position.X < ev.Size.Width/2
-					commitDrop(p, zone, key, before)
+					commitDrop(p, zone, key, itemFn().WindowID, before)
 				} else {
+					lastDragActivityAt.Set(time.Now())
 					clearDragUI()
 				}
 			},
@@ -330,8 +389,11 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 				}
 			},
 			OnPress: func(core.PressEvent) {
-				// Prevent accidental click-move immediately after releasing a drag gesture.
-				if time.Since(lastDropAt.Get()) < 220*time.Millisecond {
+				// Prevent accidental click-move immediately after any drag gesture or while a move is running.
+				if time.Since(lastDropAt.Get()) < 350*time.Millisecond ||
+					time.Since(lastDragActivityAt.Get()) < 350*time.Millisecond ||
+					dragSourceKey.Get() != "" ||
+					ctrl.IsMenuBarMoveInFlight() {
 					return
 				}
 				it := itemFn()
@@ -448,27 +510,34 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 					return ok && p.ItemKey != "" && !ctrl.MenuBarStatus.Get().ReadOnlyConflict
 				},
 				OnDragEnter: func(ev core.DragEvent) {
+					ctrl.SetMenuBarUIDragActive(true)
+					lastDragActivityAt.Set(time.Now())
 					if p, ok := ev.Value.(menuBarDragPayload); ok {
 						dragSourceKey.Set(p.ItemKey)
 					}
 					dragHover.Set(menuBarDragHover{Active: true, TargetZone: zone})
 				},
 				OnDragOver: func(core.DragEvent) {
+					ctrl.SetMenuBarUIDragActive(true)
+					lastDragActivityAt.Set(time.Now())
 					cur := dragHover.Get()
 					if !cur.Active || cur.TargetZone != zone {
 						dragHover.Set(menuBarDragHover{Active: true, TargetZone: zone})
 					}
 				},
 				OnDragLeave: func(core.DragEvent) {
+					lastDragActivityAt.Set(time.Now())
 					cur := dragHover.Get()
 					if cur.TargetZone == zone && cur.AnchorKey == "" {
 						dragHover.Set(menuBarDragHover{})
+						ctrl.SetMenuBarUIDragActive(false)
 					}
 				},
 				OnDrop: func(ev core.DragEvent) {
 					if p, ok := ev.Value.(menuBarDragPayload); ok {
-						commitDrop(p, zone, "", false)
+						commitDrop(p, zone, "", 0, false)
 					} else {
+						lastDragActivityAt.Set(time.Now())
 						clearDragUI()
 					}
 				},

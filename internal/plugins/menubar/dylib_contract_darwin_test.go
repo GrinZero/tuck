@@ -109,4 +109,10 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawCap), &capResp); err != nil {
 		t.Fatalf("json.Unmarshal capture_icons failed: %v\nraw=%s", err, rawCap)
 	}
+
+	// 4. Read-only user idle timer contract (must never touch cursor or return negative duration).
+	idleMs := sysbridge.MenuBarUserIdleMs()
+	if idleMs < 0 {
+		t.Fatalf("MenuBarUserIdleMs returned negative value %d", idleMs)
+	}
 }

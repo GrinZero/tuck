@@ -264,6 +264,7 @@ static void tuckClearWorkspaceObservers(void) {
 
 static void tuckHandleHoverMoveEvent(void) {
     if (!atomic_load(&gTuckMenuBarEnabled)) return;
+    if (atomic_load(&gTuckSyntheticDragActive)) return;
     if (!gTuckSeparatorItem || !gTuckSeparatorItem.button || !gTuckSeparatorItem.button.window) return;
     NSRect winFrame = gTuckSeparatorItem.button.window.frame;
     NSPoint loc = [NSEvent mouseLocation];
@@ -366,6 +367,7 @@ static void tuckHandleSysDragEvent(NSEvent *ev) {
 
 static void tuckHandleLeaveBarEvent(void) {
     if (!atomic_load(&gTuckMenuBarEnabled)) return;
+    if (atomic_load(&gTuckSyntheticDragActive)) return;
     BOOL inBand = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
     if (inBand) {
         gTuckMouseWasInBar = YES;
@@ -1537,11 +1539,11 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
             if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
             AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
             if (!appEl) continue;
-            AXUIElementSetMessagingTimeout(appEl, 0.08f);
+            AXUIElementSetMessagingTimeout(appEl, 0.04f);
 
             CFTypeRef extras = NULL;
             if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras) == kAXErrorSuccess && extras) {
-                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.06f);
+                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.04f);
                 CFTypeRef children = NULL;
                 if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
                     NSArray *arr = (__bridge NSArray *)children;
@@ -1799,7 +1801,7 @@ char *tuck_menubar_list_items_json(void) {
 }
 
 // =========================================================================
-// Safe Minimized Physical Cmd+Drag & Click-Through (Guaranteed Cleanup)
+// Safe Minimized Physical Cmd+Drag & Click-Through (Ice-Grade Cursor Guard)
 // =========================================================================
 
 static BOOL tuckReadCurrentCursor(CGPoint *outPt) {
@@ -1810,6 +1812,85 @@ static BOOL tuckReadCurrentCursor(CGPoint *outPt) {
     return YES;
 }
 
+static BOOL tuckAnyUserMouseButtonOrModifierActive(void) {
+    CGEventSourceStateID st = kCGEventSourceStateCombinedSessionState;
+    for (uint32_t btn = 0; btn < 8; btn++) {
+        if (CGEventSourceButtonState(st, (CGMouseButton)btn)) {
+            return YES;
+        }
+    }
+    CGEventFlags flags = CGEventSourceFlagsState(st);
+    CGEventFlags activeMods = flags & (kCGEventFlagMaskCommand |
+                                       kCGEventFlagMaskControl |
+                                       kCGEventFlagMaskAlternate |
+                                       kCGEventFlagMaskShift);
+    return activeMods != 0;
+}
+
+// Returns the minimum idle duration in milliseconds since the user's last mouse
+// movement, drag, button press/release, scroll wheel, or key event. Returns 0
+// immediately whenever any mouse button or modifier key is actively held.
+int32_t tuck_menubar_user_idle_ms(void) {
+    if (tuckAnyUserMouseButtonOrModifierActive()) {
+        return 0;
+    }
+    CGEventSourceStateID st = kCGEventSourceStateCombinedSessionState;
+    const CGEventType types[] = {
+        kCGEventMouseMoved,
+        kCGEventLeftMouseDown,
+        kCGEventLeftMouseUp,
+        kCGEventLeftMouseDragged,
+        kCGEventRightMouseDown,
+        kCGEventRightMouseUp,
+        kCGEventRightMouseDragged,
+        kCGEventOtherMouseDown,
+        kCGEventOtherMouseUp,
+        kCGEventOtherMouseDragged,
+        kCGEventScrollWheel,
+        kCGEventKeyDown,
+        kCGEventFlagsChanged,
+    };
+    double minSec = 3600.0;
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        CFTimeInterval sec = CGEventSourceSecondsSinceLastEventType(st, types[i]);
+        if (sec < 0.0) sec = 0.0;
+        if (sec < minSec) minSec = sec;
+    }
+    if (minSec > 3600.0) minSec = 3600.0;
+    return (int32_t)llround(minSec * 1000.0);
+}
+
+static void tuckPermitLocalEvents(CGEventSourceRef src) {
+    if (src) {
+        CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            src,
+            kCGEventFilterMaskPermitAllEvents,
+            kCGEventSuppressionStateSuppressionInterval
+        );
+        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            src,
+            kCGEventFilterMaskPermitAllEvents,
+            kCGEventSuppressionStateRemoteMouseDrag
+        );
+    }
+    CGEventSourceRef combined = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (combined) {
+        CGEventSourceSetLocalEventsSuppressionInterval(combined, 0.0);
+        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            combined,
+            kCGEventFilterMaskPermitAllEvents,
+            kCGEventSuppressionStateSuppressionInterval
+        );
+        CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            combined,
+            kCGEventFilterMaskPermitAllEvents,
+            kCGEventSuppressionStateRemoteMouseDrag
+        );
+        CFRelease(combined);
+    }
+}
+
 int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, int32_t to_y, int32_t steps) {
     if (!AXIsProcessTrusted()) {
         return -1;
@@ -1817,17 +1898,18 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
     if (abs(from_x - to_x) < 4) {
         return -2;
     }
-    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
-        return -10; // User is actively holding mouse button; never hijack.
+    if (tuckAnyUserMouseButtonOrModifierActive()) {
+        return -10; // User is actively holding a mouse button or modifier; never hijack.
     }
-    if (steps < 6) steps = 10;
-    if (steps > 18) steps = 18;
+    if (steps < 6) steps = 8;
+    if (steps > 12) steps = 12;
 
     @autoreleasepool {
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         if (!src) {
             return -3;
         }
+        tuckPermitLocalEvents(src);
 
         atomic_store(&gTuckSyntheticDragActive, true);
         CGPoint origPt = CGPointMake(400, 400);
@@ -1835,20 +1917,23 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
         CGPoint startPt = CGPointMake((CGFloat)from_x, (CGFloat)from_y);
         CGPoint endPt = CGPointMake((CGFloat)to_x, (CGFloat)to_y);
 
+        BOOL cursorHidden = NO;
+        BOOL mouseDissociated = NO;
         BOOL cmdPressed = NO;
         BOOL mousePressed = NO;
-        BOOL userIntervened = NO;
         int32_t result = 0;
 
-        CGEventRef moveStart = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
-        if (!moveStart) {
-            result = -4;
-            goto cleanup;
+        // Ice-grade atomic cursor shield: hide cursor, dissociate hardware mouse from cursor
+        // during the brief (~90ms) Cmd+Drag window, and warp silently so the pointer never
+        // visibly jumps to the top menu bar or fights the user's hand.
+        if (CGDisplayHideCursor(CGMainDisplayID()) == kCGErrorSuccess) {
+            cursorHidden = YES;
         }
-        CGEventSetFlags(moveStart, 0);
-        CGEventPost(kCGHIDEventTap, moveStart);
-        CFRelease(moveStart);
-        usleep(12000);
+        if (CGAssociateMouseAndMouseCursorPosition(false) == kCGErrorSuccess) {
+            mouseDissociated = YES;
+        }
+        CGWarpMouseCursorPosition(startPt);
+        usleep(8000);
 
         CGEventRef cmdDown = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, true);
         if (!cmdDown) {
@@ -1859,7 +1944,7 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
         CGEventPost(kCGHIDEventTap, cmdDown);
         CFRelease(cmdDown);
         cmdPressed = YES;
-        usleep(12000);
+        usleep(8000);
 
         CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, startPt, kCGMouseButtonLeft);
         if (!down) {
@@ -1871,18 +1956,10 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
         CGEventPost(kCGHIDEventTap, down);
         CFRelease(down);
         mousePressed = YES;
-        usleep(22000);
+        usleep(16000);
 
         CGPoint prevPt = startPt;
         for (int i = 1; i <= steps; i++) {
-            CGPoint livePt = CGPointZero;
-            if (tuckReadCurrentCursor(&livePt)) {
-                if (fabs(livePt.x - prevPt.x) > 48.0 || fabs(livePt.y - prevPt.y) > 48.0) {
-                    userIntervened = YES;
-                    result = -10;
-                    goto cleanup;
-                }
-            }
             CGFloat t = (CGFloat)i / (CGFloat)steps;
             CGPoint pt = CGPointMake(
                 round(startPt.x + (endPt.x - startPt.x) * t),
@@ -1899,21 +1976,20 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
             CGEventPost(kCGHIDEventTap, drag);
             CFRelease(drag);
             prevPt = pt;
-            usleep(7000);
+            usleep(4500);
         }
-        usleep(20000);
+        usleep(14000);
 
     cleanup:
         if (mousePressed) {
-            CGPoint releasePt = userIntervened ? prevPt : endPt;
-            CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, releasePt, kCGMouseButtonLeft);
+            CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, endPt, kCGMouseButtonLeft);
             if (up) {
                 CGEventSetFlags(up, cmdPressed ? kCGEventFlagMaskCommand : 0);
                 CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
                 CGEventPost(kCGHIDEventTap, up);
                 CFRelease(up);
             }
-            usleep(10000);
+            usleep(8000);
         }
         if (cmdPressed) {
             CGEventRef cmdUp = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, false);
@@ -1922,17 +1998,19 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
                 CGEventPost(kCGHIDEventTap, cmdUp);
                 CFRelease(cmdUp);
             }
-            usleep(10000);
+            usleep(8000);
         }
-        // Only restore cursor if the user did NOT intervene.
-        if (hasOrig && !userIntervened) {
-            CGEventRef restore = CGEventCreateMouseEvent(src, kCGEventMouseMoved, origPt, kCGMouseButtonLeft);
-            if (restore) {
-                CGEventSetFlags(restore, 0);
-                CGEventPost(kCGHIDEventTap, restore);
-                CFRelease(restore);
-            }
+        if (hasOrig) {
+            // Silently warp back before showing cursor so zero jump or spurious MouseMoved occurs.
+            CGWarpMouseCursorPosition(origPt);
         }
+        if (mouseDissociated) {
+            CGAssociateMouseAndMouseCursorPosition(true);
+        }
+        if (cursorHidden) {
+            CGDisplayShowCursor(CGMainDisplayID());
+        }
+        tuckPermitLocalEvents(src);
         CFRelease(src);
         atomic_store(&gTuckSyntheticDragActive, false);
         return result;
@@ -1940,7 +2018,7 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
 }
 
 int32_t tuck_menubar_cmd_drag(int32_t from_x, int32_t to_x) {
-    return tuck_menubar_cmd_drag_ex(from_x, 16, to_x, 16, 10);
+    return tuck_menubar_cmd_drag_ex(from_x, 16, to_x, 16, 8);
 }
 
 int32_t tuck_menubar_click_at(int32_t x, int32_t y) {
@@ -1950,43 +2028,57 @@ int32_t tuck_menubar_click_at(int32_t x, int32_t y) {
     @autoreleasepool {
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         if (!src) return -3;
+        tuckPermitLocalEvents(src);
 
+        atomic_store(&gTuckSyntheticDragActive, true);
         CGPoint origPt = CGPointMake(400, 400);
         BOOL hasOrig = tuckReadCurrentCursor(&origPt);
         CGPoint targetPt = CGPointMake((CGFloat)x, (CGFloat)y);
 
-        CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, targetPt, kCGMouseButtonLeft);
+        BOOL cursorHidden = NO;
+        BOOL mouseDissociated = NO;
+        int32_t result = 0;
+
         CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, targetPt, kCGMouseButtonLeft);
         CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, targetPt, kCGMouseButtonLeft);
-        if (!move || !down || !up) {
-            if (move) CFRelease(move);
+        if (!down || !up) {
             if (down) CFRelease(down);
             if (up) CFRelease(up);
-            CFRelease(src);
-            return -4;
+            result = -4;
+            goto cleanup;
         }
         CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
         CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
 
-        CGEventPost(kCGHIDEventTap, move);
-        usleep(8000);
+        if (CGDisplayHideCursor(CGMainDisplayID()) == kCGErrorSuccess) {
+            cursorHidden = YES;
+        }
+        if (CGAssociateMouseAndMouseCursorPosition(false) == kCGErrorSuccess) {
+            mouseDissociated = YES;
+        }
+        CGWarpMouseCursorPosition(targetPt);
+        usleep(6000);
         CGEventPost(kCGHIDEventTap, down);
-        usleep(12000);
+        usleep(10000);
         CGEventPost(kCGHIDEventTap, up);
-        usleep(12000);
+        usleep(10000);
 
-        CFRelease(move);
         CFRelease(down);
         CFRelease(up);
 
+    cleanup:
         if (hasOrig) {
-            CGEventRef restore = CGEventCreateMouseEvent(src, kCGEventMouseMoved, origPt, kCGMouseButtonLeft);
-            if (restore) {
-                CGEventPost(kCGHIDEventTap, restore);
-                CFRelease(restore);
-            }
+            CGWarpMouseCursorPosition(origPt);
         }
+        if (mouseDissociated) {
+            CGAssociateMouseAndMouseCursorPosition(true);
+        }
+        if (cursorHidden) {
+            CGDisplayShowCursor(CGMainDisplayID());
+        }
+        tuckPermitLocalEvents(src);
         CFRelease(src);
-        return 0;
+        atomic_store(&gTuckSyntheticDragActive, false);
+        return result;
     }
 }

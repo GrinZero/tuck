@@ -1,7 +1,9 @@
 package menubar
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pocketlake/tuck/internal/config"
@@ -112,6 +114,102 @@ func ComputeDragPlan(item LiveMenuItem, snap LiveSnapshot, toHidden bool, retry 
 	}, snap, retry)
 }
 
+// IsUnstablePositionalKey reports whether a preference key is a volatile macOS 26
+// Control Center placeholder (e.g. "Control Center::Item-0::#3") whose trailing #N
+// changes whenever any status bar item moves, launches, or exits. Such keys MUST NEVER
+// drive background auto-reconciliation or be persisted as cross-session preferences.
+func IsUnstablePositionalKey(key string) bool {
+	low := strings.ToLower(strings.TrimSpace(key))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "control center::item") ||
+		strings.HasPrefix(low, "com.apple.controlcenter::item")
+}
+
+// HasStableConfigIdentity reports whether a live item has a real application or system
+// widget identity rather than an unresolved macOS 26 Control Center generic "Item-0" slot.
+func HasStableConfigIdentity(it LiveMenuItem) bool {
+	bundle := strings.ToLower(strings.TrimSpace(it.BundleID))
+	owner := strings.ToLower(strings.TrimSpace(it.Owner))
+	appName := strings.ToLower(strings.TrimSpace(it.AppName))
+	title := strings.ToLower(strings.TrimSpace(it.Title))
+
+	// Resolved non-Control-Center bundle or app name is always stable.
+	if bundle != "" && bundle != "com.apple.controlcenter" {
+		return true
+	}
+	if appName != "" && appName != "control center" {
+		return true
+	}
+	if owner != "" && owner != "control center" {
+		return true
+	}
+	// Known Control Center built-in widgets (Clock, Battery, WiFi, BentoBox-0, etc.) have specific titles.
+	if title != "" && !strings.HasPrefix(title, "item") {
+		return true
+	}
+	return false
+}
+
+// IsMoveIntentAlreadySatisfied reports whether the item is already physically in the
+// requested target section and, when an anchor is specified, already immediately adjacent
+// to that anchor on the requested side. Callers skip spacer expansion and Cmd+Drag when true.
+func IsMoveIntentAlreadySatisfied(item LiveMenuItem, intent MoveIntent, snap LiveSnapshot) bool {
+	if !snap.SeparatorFound {
+		return false
+	}
+	liveZone := Section(ClassifyZone(item.X+item.Width/2, snap, item.OnScreen))
+	if liveZone != intent.TargetSection {
+		return false
+	}
+	if intent.AnchorKey == "" && intent.AnchorWindowID == 0 {
+		return true
+	}
+	if (intent.AnchorKey != "" && (intent.AnchorKey == item.StableKey() || intent.AnchorKey == item.ID)) ||
+		(intent.AnchorWindowID != 0 && intent.AnchorWindowID == item.WindowID) {
+		return true
+	}
+
+	sectionItems := make([]LiveMenuItem, 0, len(snap.Items))
+	for _, it := range snap.Items {
+		z := Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen))
+		if z == intent.TargetSection {
+			sectionItems = append(sectionItems, it)
+		}
+	}
+	slices.SortFunc(sectionItems, func(a, b LiveMenuItem) int {
+		if c := cmp.Compare(a.X, b.X); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.WindowID, b.WindowID)
+	})
+
+	itemIdx := -1
+	anchorIdx := -1
+	for i, it := range sectionItems {
+		if itemIdx < 0 {
+			if (item.WindowID != 0 && it.WindowID == item.WindowID) ||
+				(item.WindowID == 0 && (it.StableKey() == item.StableKey() || (item.ID != "" && it.ID == item.ID))) {
+				itemIdx = i
+			}
+		}
+		if anchorIdx < 0 {
+			if (intent.AnchorWindowID != 0 && it.WindowID == intent.AnchorWindowID) ||
+				(intent.AnchorWindowID == 0 && intent.AnchorKey != "" && (it.IdentityKey == intent.AnchorKey || it.ID == intent.AnchorKey)) {
+				anchorIdx = i
+			}
+		}
+	}
+	if itemIdx < 0 || anchorIdx < 0 {
+		return false
+	}
+	if intent.InsertBefore {
+		return itemIdx == anchorIdx-1
+	}
+	return itemIdx == anchorIdx+1
+}
+
 // ComputeMoveIntentPlan computes exact physical Cmd+Drag coordinates for a unified MoveIntent:
 // supports three-zone boundaries, intra-section reordering before/after an anchor item,
 // empty-section control-item anchors, NotchLeftX..NotchRightX dead-zone avoidance, negative-origin
@@ -122,10 +220,10 @@ func ComputeMoveIntentPlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 	}
 
 	offset := 20
-	steps := 10
+	steps := 8
 	if retry {
 		offset = 34
-		steps = 14
+		steps = 12
 	}
 
 	minDispX := snap.ScreenOriginX
@@ -152,8 +250,8 @@ func ComputeMoveIntentPlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 
 		var toX int
 		hasAnchor := false
-		if intent.AnchorKey != "" {
-			if anchor, ok, ambig := ResolveTargetIdentity(snap.Items, intent.AnchorKey, 0, "", "", ""); ok && !ambig && anchor.OnScreen {
+		if intent.AnchorKey != "" || intent.AnchorWindowID != 0 {
+			if anchor, ok, ambig := ResolveTargetIdentity(snap.Items, intent.AnchorKey, intent.AnchorWindowID, "", "", ""); ok && !ambig && anchor.OnScreen {
 				hasAnchor = true
 				if intent.InsertBefore {
 					toX = anchor.X - 6
@@ -329,8 +427,16 @@ func VerifyMoveResult(orig LiveMenuItem, intent MoveIntent, beforeSnap, afterSna
 	}
 
 	// Verify neighbor adjacency when a specific anchor was requested.
-	if intent.AnchorKey != "" {
-		anchor, ok, anchorAmbig := ResolveTargetIdentity(afterSnap.Items, intent.AnchorKey, 0, "", "", "")
+	// Resolve anchor's stable WindowID from beforeSnap when not explicitly provided so
+	// macOS 26 Control Center positional #N renumbering never causes false verification failures.
+	if intent.AnchorKey != "" || intent.AnchorWindowID != 0 {
+		anchorWID := intent.AnchorWindowID
+		if anchorWID == 0 && intent.AnchorKey != "" {
+			if prevAnchor, prevOK, prevAmbig := ResolveTargetIdentity(beforeSnap.Items, intent.AnchorKey, 0, "", "", ""); prevOK && !prevAmbig {
+				anchorWID = prevAnchor.WindowID
+			}
+		}
+		anchor, ok, anchorAmbig := ResolveTargetIdentity(afterSnap.Items, intent.AnchorKey, anchorWID, "", "", "")
 		if !ok || anchorAmbig {
 			return afterItem, false, "未能回读参考邻项位置以确认次序"
 		}
@@ -406,6 +512,39 @@ func MoveItemToSection(cfg config.MenuBarConfig, name string, section Section, a
 	return cfg
 }
 
+// MoveLiveItemInConfig updates 3-zone preferences for a real verified LiveMenuItem:
+// it removes ALL stale alias/key entries matching that live item across all sections
+// (so e.g. dragging Docker out of Hidden removes legacy "Docker" too, preventing reconcile
+// from yanking it back), and only persists a stable canonical key (never volatile macOS 26
+// "Control Center::Item-0::#N" positional keys).
+func MoveLiveItemInConfig(cfg config.MenuBarConfig, it LiveMenuItem, canonicalKey string, section Section, anchor string, insertBefore bool) config.MenuBarConfig {
+	canonicalKey = strings.TrimSpace(canonicalKey)
+	removeMatching := func(list []string) []string {
+		out := make([]string, 0, len(list))
+		for _, entry := range list {
+			if canonicalKey != "" && entry == canonicalKey {
+				continue
+			}
+			if HasStableConfigIdentity(it) && MatchConfiguredItem(entry, it) {
+				continue
+			}
+			out = append(out, entry)
+		}
+		return out
+	}
+	cfg.AlwaysVisible = removeMatching(cfg.AlwaysVisible)
+	cfg.HiddenItems = removeMatching(cfg.HiddenItems)
+	cfg.AlwaysHiddenItems = removeMatching(cfg.AlwaysHiddenItems)
+
+	if canonicalKey == "" || IsUnstablePositionalKey(canonicalKey) {
+		return cfg
+	}
+	if IsUnstablePositionalKey(anchor) {
+		anchor = ""
+	}
+	return MoveItemToSection(cfg, canonicalKey, section, anchor, insertBefore)
+}
+
 var configuredAppAliases = map[string][]string{
 	"飞书":        {"feishu", "lark", "com.electron.lark", "com.bytedance.feishu"},
 	"feishu":    {"飞书", "lark", "com.electron.lark", "com.bytedance.feishu"},
@@ -426,6 +565,9 @@ var configuredAppAliases = map[string][]string{
 // bundle ID, or stable identity key) refers to a discovered LiveMenuItem.
 func MatchConfiguredItem(pref string, it LiveMenuItem) bool {
 	if it.Immovable {
+		return false
+	}
+	if IsUnstablePositionalKey(pref) || !HasStableConfigIdentity(it) {
 		return false
 	}
 	want := strings.ToLower(strings.TrimSpace(pref))
@@ -479,7 +621,7 @@ func PlanConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) []Mov
 	intents := make([]MoveIntent, 0)
 	seen := make(map[string]struct{})
 	for _, it := range snap.Items {
-		if it.Immovable {
+		if it.Immovable || !HasStableConfigIdentity(it) {
 			continue
 		}
 		key := it.StableKey()

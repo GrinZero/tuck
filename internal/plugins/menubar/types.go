@@ -185,14 +185,15 @@ type IconCaptureResult struct {
 
 // MoveIntent unifies 60fps drag-and-drop, quick-click, and keyboard moves onto one verified transaction pipeline.
 type MoveIntent struct {
-	ItemKey       string  `json:"item_key"`
-	WindowID      uint32  `json:"window_id,omitempty"`
-	TargetSection Section `json:"target_section"`
-	AnchorKey     string  `json:"anchor_key,omitempty"` // empty => section boundary / empty section drop
-	InsertBefore  bool    `json:"insert_before"`
-	DisplayID     uint32  `json:"display_id,omitempty"`
-	Generation    uint64  `json:"generation,omitempty"`
-	Source        string  `json:"source,omitempty"` // "drag", "click", "keyboard"
+	ItemKey        string  `json:"item_key"`
+	WindowID       uint32  `json:"window_id,omitempty"`
+	TargetSection  Section `json:"target_section"`
+	AnchorKey      string  `json:"anchor_key,omitempty"`       // empty => section boundary / empty section drop
+	AnchorWindowID uint32  `json:"anchor_window_id,omitempty"` // stable session WindowID of anchor (immune to macOS 26 #N shifts)
+	InsertBefore   bool    `json:"insert_before"`
+	DisplayID      uint32  `json:"display_id,omitempty"`
+	Generation     uint64  `json:"generation,omitempty"`
+	Source         string  `json:"source,omitempty"` // "drag", "click", "keyboard", "reconcile"
 }
 
 // TuckBarState describes the floating Tuck Bar presentation state.
@@ -315,6 +316,7 @@ type NativeBackend interface {
 	CmdDrag(fromX, fromY, toX, toY, steps int) error
 	ClickAt(x, y int) error
 	IsMouseInBar() bool
+	UserIdleMs() int
 	WaitEvent(timeoutMs int) (NativeEvent, bool)
 	WakeEvents()
 }

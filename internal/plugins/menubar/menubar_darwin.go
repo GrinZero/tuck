@@ -130,6 +130,10 @@ func (darwinNativeBackend) IsMouseInBar() bool {
 	return sysbridge.MenuBarIsMouseInBar()
 }
 
+func (darwinNativeBackend) UserIdleMs() int {
+	return sysbridge.MenuBarUserIdleMs()
+}
+
 func (darwinNativeBackend) WaitEvent(timeoutMs int) (NativeEvent, bool) {
 	raw, err := sysbridge.MenuBarWaitEventJSON(timeoutMs)
 	if err != nil || strings.TrimSpace(raw) == "" {

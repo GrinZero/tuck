@@ -1199,11 +1199,28 @@ func (c *Controller) RefreshLiveMenuBar() {
 	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 }
 
+func (c *Controller) SetMenuBarUIDragActive(active bool) {
+	if c.menuBarPlugin == nil {
+		return
+	}
+	c.menuBarPlugin.SetUIDragActive(active)
+}
+
+func (c *Controller) IsMenuBarMoveInFlight() bool {
+	if c.menuBarPlugin == nil {
+		return false
+	}
+	return c.menuBarPlugin.IsMoveInFlight()
+}
+
 func (c *Controller) ExecuteMenuBarMoveIntent(intent menubar.MoveIntent) {
 	if c.menuBarPlugin == nil {
 		return
 	}
 	if !c.opts.SkipTray && c.opts.MenuBarBackend == nil {
+		if c.menuBarPlugin.IsMoveInFlight() {
+			return
+		}
 		go func() {
 			note, err := c.menuBarPlugin.ExecuteMoveIntent(intent)
 			if c.closed.Load() {

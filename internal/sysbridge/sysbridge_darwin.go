@@ -34,6 +34,7 @@ var (
 	fnMenuBarWakeEvents    func()
 	fnMenuBarTrigSeq       func() uint64
 	fnMenuBarMouseInBar    func() int32
+	fnMenuBarUserIdleMs    func() int32
 	fnMenuBarCmdDrag       func(fromX, toX int32) int32
 	fnMenuBarCmdDragEx     func(fromX, fromY, toX, toY, steps int32) int32
 	fnMenuBarClickAt       func(x, y int32) int32
@@ -128,6 +129,7 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnMenuBarWakeEvents, lib, "tuck_menubar_wake_events")
 		purego.RegisterLibFunc(&fnMenuBarTrigSeq, lib, "tuck_menubar_trigger_seq")
 		purego.RegisterLibFunc(&fnMenuBarMouseInBar, lib, "tuck_menubar_is_mouse_in_bar")
+		purego.RegisterLibFunc(&fnMenuBarUserIdleMs, lib, "tuck_menubar_user_idle_ms")
 		purego.RegisterLibFunc(&fnMenuBarCmdDrag, lib, "tuck_menubar_cmd_drag")
 		purego.RegisterLibFunc(&fnMenuBarCmdDragEx, lib, "tuck_menubar_cmd_drag_ex")
 		purego.RegisterLibFunc(&fnMenuBarClickAt, lib, "tuck_menubar_click_at")
@@ -321,6 +323,15 @@ func MenuBarIsMouseInBar() bool {
 		return false
 	}
 	return fnMenuBarMouseInBar() != 0
+}
+
+// MenuBarUserIdleMs returns milliseconds since the last hardware mouse/keyboard event,
+// or 0 if any mouse button or modifier key is currently held (or if the bridge failed to load).
+func MenuBarUserIdleMs() int {
+	if err := ensureLoaded(); err != nil || fnMenuBarUserIdleMs == nil {
+		return 0
+	}
+	return int(fnMenuBarUserIdleMs())
 }
 
 func MenuBarCmdDrag(fromX, toX int) error {

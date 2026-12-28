@@ -27,6 +27,7 @@ type fakeBackend struct {
 	clearCacheN  int
 	onDrag       func(attempt int, call dragCall, snap *menubar.LiveSnapshot) error
 	mouseInBar   bool
+	userIdleMs   int
 	dragAttempt  int
 	eventCh      chan menubar.NativeEvent
 	wakeCh       chan struct{}
@@ -45,6 +46,7 @@ func newFakeBackend(snap menubar.LiveSnapshot) *fakeBackend {
 		snap:         snap,
 		axIdentities: make(map[uint32]menubar.AXIdentity),
 		icons:        make(map[uint32]menubar.CapturedIcon),
+		userIdleMs:   5000,
 		eventCh:      make(chan menubar.NativeEvent, 32),
 		wakeCh:       make(chan struct{}, 8),
 	}
@@ -164,6 +166,12 @@ func (m *fakeBackend) IsMouseInBar() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.mouseInBar
+}
+
+func (m *fakeBackend) UserIdleMs() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.userIdleMs
 }
 
 func (m *fakeBackend) WaitEvent(timeoutMs int) (menubar.NativeEvent, bool) {
@@ -765,5 +773,263 @@ func TestTuckBarBlurHideSyncPreventsSwallowedClick(t *testing.T) {
 	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click", AnchorX: 1000, AnchorY: 32})
 	if !p.Status().TuckBar.Open {
 		t.Fatalf("BUG REGRESSION: separator click after HideOnBlur was swallowed")
+	}
+}
+
+func TestReconcileBlocksWhileUserActiveOrUIDraggingAndConvergesWithoutRepeat(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 701, BundleID: "com.docker.docker", Owner: "Docker Desktop", X: 1080, Y: 0, Width: 34, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	fb.userIdleMs = 50 // User is actively moving mouse!
+	fb.onDrag = func(_ int, call dragCall, s *menubar.LiveSnapshot) error {
+		for i := range s.Items {
+			cx := s.Items[i].X + s.Items[i].Width/2
+			if cx >= call.fromX-20 && cx <= call.fromX+20 {
+				s.Items[i].X = call.toX - s.Items[i].Width/2
+				break
+			}
+		}
+		return nil
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetIdleTimingForTests(1200*time.Millisecond, 0, 0, 0, 10*time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"Docker"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	// 1. User actively moving mouse (idle=50ms < 1200ms) -> reconcile MUST perform 0 drags!
+	if moved := p.ReconcileSavedZones("active_mouse"); moved != 0 {
+		t.Fatalf("expected 0 moves while user is actively moving mouse, got %d", moved)
+	}
+	fb.mu.Lock()
+	dragsWhileMoving := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if dragsWhileMoving != 0 {
+		t.Fatalf("expected 0 CmdDrag calls while user mouse idle < threshold, got %d", dragsWhileMoving)
+	}
+
+	// 2. User idle >= threshold BUT actively holding/dragging an icon inside Tuck UI -> MUST perform 0 drags!
+	fb.mu.Lock()
+	fb.userIdleMs = 5000
+	fb.mu.Unlock()
+	p.SetUIDragActive(true)
+	if moved := p.ReconcileSavedZones("during_ui_drag"); moved != 0 {
+		t.Fatalf("expected 0 moves during active UI drag, got %d", moved)
+	}
+	if _, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+		ItemKey:       "com.docker.docker::Item-0::#0",
+		WindowID:      701,
+		TargetSection: menubar.SectionHidden,
+		Source:        "reconcile",
+	}); err == nil {
+		t.Fatalf("expected reconcile MoveIntent to abort during active UI drag")
+	}
+	fb.mu.Lock()
+	dragsDuringUI := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if dragsDuringUI != 0 {
+		t.Fatalf("expected 0 CmdDrag calls during active UI drag, got %d", dragsDuringUI)
+	}
+
+	// 3. Once UI drag ends and user is idle -> single atomic reconcile move succeeds and converges!
+	p.SetUIDragActive(false)
+	if moved := p.ReconcileSavedZones("idle_now"); moved != 1 {
+		t.Fatalf("expected 1 reconciled move once idle, got %d", moved)
+	}
+	fb.mu.Lock()
+	dragsAfterConverge := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if dragsAfterConverge != 1 {
+		t.Fatalf("expected exactly 1 atomic CmdDrag call, got %d", dragsAfterConverge)
+	}
+
+	// 4. Subsequent reconcile calls after convergence MUST perform 0 extra drags!
+	if moved := p.ReconcileSavedZones("repeat_check"); moved != 0 {
+		t.Fatalf("expected 0 moves after convergence, got %d", moved)
+	}
+	fb.mu.Lock()
+	dragsAfterRepeat := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if dragsAfterRepeat != 1 {
+		t.Fatalf("expected no repeated drags after convergence, got %d", dragsAfterRepeat)
+	}
+}
+
+func TestMacOS26ControlCenterPositionalKeysNeverDriveReconcileOrBreakAnchorVerify(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1200,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              1184,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "Control Center::Item-0::w8549", IdentityKey: "Control Center::Item-0::#0", WindowID: 8549, Owner: "Control Center", Title: "Item-0", X: 1050, Y: 0, Width: 34, Height: 33, OnScreen: true},
+			{ID: "Control Center::Item-0::w4300", IdentityKey: "Control Center::Item-0::#1", WindowID: 4300, Owner: "Control Center", Title: "Item-0", X: 1260, Y: 0, Width: 36, Height: 33, OnScreen: true},
+			{ID: "Control Center::Item-0::w9075", IdentityKey: "Control Center::Item-0::#2", WindowID: 9075, Owner: "Control Center", Title: "Item-0", X: 1310, Y: 0, Width: 36, Height: 33, OnScreen: true},
+		},
+	}
+
+	// Legacy config containing volatile macOS 26 positional keys MUST NOT trigger any reconcile!
+	cfg := config.DefaultMenuBarConfig()
+	cfg.HiddenItems = []string{"Control Center::Item-0::#1", "Control Center::Item-0::#2"}
+	if intents := menubar.PlanConfigReconciliation(cfg, snap); len(intents) != 0 {
+		t.Fatalf("volatile Control Center positional keys must produce 0 reconcile intents, got %+v", intents)
+	}
+
+	// Dragging w9075 (#2) BEFORE w4300 (#1) causes macOS 26 #N renumbering in afterSnap
+	// (w9075 becomes #1, w4300 becomes #2). VerifyMoveResult MUST match anchor by WindowID
+	// and succeed on 1 single atomic drag without persisting unstable #N keys to config!
+	fb := newFakeBackend(snap)
+	fb.onDrag = func(_ int, call dragCall, s *menubar.LiveSnapshot) error {
+		// Move w9075 to the left of w4300 and simulate macOS 26 re-indexing their IdentityKeys!
+		s.Items[2].X = 1240
+		s.Items[2].IdentityKey = "Control Center::Item-0::#1"
+		s.Items[1].X = 1280
+		s.Items[1].IdentityKey = "Control Center::Item-0::#2"
+		return nil
+	}
+
+	var savedCfg config.MenuBarConfig
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetConfigSyncListener(func(c config.MenuBarConfig) { savedCfg = c })
+	defer func() { _ = p.Close() }()
+	_ = p.Activate()
+
+	if _, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+		ItemKey:        "Control Center::Item-0::#2",
+		WindowID:       9075,
+		TargetSection:  menubar.SectionVisible,
+		AnchorKey:      "Control Center::Item-0::#1",
+		AnchorWindowID: 4300,
+		InsertBefore:   true,
+		Source:         "drag",
+	}); err != nil {
+		t.Fatalf("expected single atomic move across renumbered Control Center anchor to succeed, got err=%v", err)
+	}
+	fb.mu.Lock()
+	drags := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if drags != 1 {
+		t.Fatalf("expected strictly 1 atomic CmdDrag, got %d", drags)
+	}
+	for _, k := range append(slices.Clone(savedCfg.AlwaysVisible), savedCfg.HiddenItems...) {
+		if menubar.IsUnstablePositionalKey(k) {
+			t.Fatalf("must NOT persist unstable macOS 26 positional key %q in config", k)
+		}
+	}
+}
+
+func TestNoOpDropAndManualMoveOutOfHiddenCleansAliasPreventingSnapback(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 801, BundleID: "com.docker.docker", Owner: "Docker Desktop", X: 900, Y: 0, Width: 34, Height: 33, OnScreen: true},
+			{ID: "raycast", IdentityKey: "com.raycast.macos::Item-0::#0", WindowID: 802, BundleID: "com.raycast.macos", Owner: "Raycast", X: 1060, Y: 0, Width: 30, Height: 33, OnScreen: true},
+			{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 803, BundleID: "com.apple.wifi", Owner: "Wi-Fi", X: 1120, Y: 0, Width: 30, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	fb.onDrag = func(_ int, call dragCall, s *menubar.LiveSnapshot) error {
+		for i := range s.Items {
+			cx := s.Items[i].X + s.Items[i].Width/2
+			if cx >= call.fromX-20 && cx <= call.fromX+20 {
+				s.Items[i].X = call.toX - s.Items[i].Width/2
+				break
+			}
+		}
+		return nil
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"Docker"} // legacy alias!
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	// 1. No-op intra-section drop: Raycast is ALREADY immediately before Wi-Fi -> 0 drags!
+	if _, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+		ItemKey:        "com.raycast.macos::Item-0::#0",
+		WindowID:       802,
+		TargetSection:  menubar.SectionVisible,
+		AnchorKey:      "com.apple.wifi::WiFi::#0",
+		AnchorWindowID: 803,
+		InsertBefore:   true,
+		Source:         "drag",
+	}); err != nil {
+		t.Fatalf("no-op drop failed unexpectedly: %v", err)
+	}
+	fb.mu.Lock()
+	noopDrags := len(fb.dragCalls)
+	fb.mu.Unlock()
+	if noopDrags != 0 {
+		t.Fatalf("expected 0 CmdDrags on no-op adjacent drop, got %d", noopDrags)
+	}
+
+	// 2. Drag Docker from Hidden -> Visible. Must remove legacy alias "Docker" from HiddenItems
+	// so background reconcile NEVER snaps Docker back into Hidden!
+	if _, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+		ItemKey:       "com.docker.docker::Item-0::#0",
+		WindowID:      801,
+		TargetSection: menubar.SectionVisible,
+		Source:        "drag",
+	}); err != nil {
+		t.Fatalf("move Docker to Visible failed: %v", err)
+	}
+	st := p.Status()
+	if slices.Contains(st.HiddenItems, "Docker") {
+		t.Fatalf("legacy alias 'Docker' remained in HiddenItems after moving to Visible: %v", st.HiddenItems)
+	}
+	if st.PendingReconcileCount != 0 {
+		t.Fatalf("expected 0 pending reconciles after moving Docker to Visible, got %d (%v)", st.PendingReconcileCount, st.PendingReconcileItems)
 	}
 }

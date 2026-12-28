@@ -23,11 +23,17 @@ type Plugin struct {
 	deferNativeStart  bool
 
 	// Configurable timings for fast deterministic unit tests.
-	settleInterval time.Duration
-	settleMaxWait  time.Duration
-	verifyDelay    time.Duration
-	collapseDelay  time.Duration
-	axTimeoutMs    int
+	settleInterval    time.Duration
+	settleMaxWait     time.Duration
+	verifyDelay       time.Duration
+	collapseDelay     time.Duration
+	axTimeoutMs       int
+	reconcileIdleMin  time.Duration
+	reconcileDebounce time.Duration
+	reconcileDefer    time.Duration
+	moveIdleMin       time.Duration
+	moveIdleMaxWait   time.Duration
+	userMoveCooldown  time.Duration
 
 	moveMu sync.Mutex // serializes physical Cmd+Drag / Tuck Bar click-through transactions
 
@@ -45,6 +51,8 @@ type Plugin struct {
 	readOnlyConflict      bool
 	alwaysHiddenCollapsed bool
 	systemDragActive      bool
+	uiDragActive          bool
+	moveInFlight          bool
 	previewVisible        bool
 	trayVisible           bool
 	fullScreen            bool
@@ -54,13 +62,17 @@ type Plugin struct {
 	lastError             string
 
 	// Active cancellation & lifecycle guards.
-	moveCancel          context.CancelFunc
-	eventPumpStop       chan struct{}
-	eventPumpDone       chan struct{}
-	autoCollapseStop    *time.Timer
-	autoCollapseGen     uint64
-	tuckBarBlurHiddenAt time.Time
-	tuckBarBlurGuard    time.Duration
+	moveCancel            context.CancelFunc
+	eventPumpStop         chan struct{}
+	eventPumpDone         chan struct{}
+	autoCollapseStop      *time.Timer
+	autoCollapseGen       uint64
+	reconcileTimer        *time.Timer
+	reconcileGen          uint64
+	reconcileDefers       int
+	userMoveCooldownUntil time.Time
+	tuckBarBlurHiddenAt   time.Time
+	tuckBarBlurGuard      time.Duration
 
 	// Single-flight async coordination & saved-config auto-reconciliation.
 	geomInFlight       bool
@@ -112,7 +124,13 @@ func NewWithBackend(callbacks plugin.HostCallbacks, enableNativeItems bool, back
 		settleMaxWait:         280 * time.Millisecond,
 		verifyDelay:           120 * time.Millisecond,
 		collapseDelay:         100 * time.Millisecond,
-		axTimeoutMs:           350,
+		axTimeoutMs:           500,
+		reconcileIdleMin:      1200 * time.Millisecond,
+		reconcileDebounce:     600 * time.Millisecond,
+		reconcileDefer:        1500 * time.Millisecond,
+		moveIdleMin:           120 * time.Millisecond,
+		moveIdleMaxWait:       1200 * time.Millisecond,
+		userMoveCooldown:      3 * time.Second,
 		state:                 plugin.StateLoaded,
 		cfg:                   config.DefaultMenuBarConfig(),
 		axCache:               make(map[uint32]AXIdentity),
@@ -140,10 +158,46 @@ func (p *Plugin) SetDeferNativeStart(deferStart bool) {
 
 // SetTimingForTests overrides wait durations for fast deterministic unit tests.
 func (p *Plugin) SetTimingForTests(settlePoll, settleMax, verify, collapse time.Duration) {
+	p.mu.Lock()
 	p.settleInterval = settlePoll
 	p.settleMaxWait = settleMax
 	p.verifyDelay = verify
 	p.collapseDelay = collapse
+	p.reconcileDebounce = 0
+	p.reconcileDefer = 10 * time.Millisecond
+	p.moveIdleMin = 0
+	p.moveIdleMaxWait = 50 * time.Millisecond
+	p.userMoveCooldown = 0
+	p.mu.Unlock()
+}
+
+// SetIdleTimingForTests overrides user-idle and reconcile gating durations for deterministic unit tests.
+func (p *Plugin) SetIdleTimingForTests(reconcileIdle, reconcileDebounce, reconcileDefer, moveIdleMin, moveIdleMax time.Duration) {
+	p.mu.Lock()
+	p.reconcileIdleMin = reconcileIdle
+	p.reconcileDebounce = reconcileDebounce
+	p.reconcileDefer = reconcileDefer
+	p.moveIdleMin = moveIdleMin
+	p.moveIdleMaxWait = moveIdleMax
+	p.mu.Unlock()
+}
+
+// SetUIDragActive tracks whether the user is actively holding and dragging an icon inside Tuck's UI.
+// While active, background reconciliation is strictly paused and any pending reconcile timer is cancelled.
+func (p *Plugin) SetUIDragActive(active bool) {
+	p.mu.Lock()
+	p.uiDragActive = active
+	if active {
+		p.cancelReconcileTimerLocked()
+	}
+	p.mu.Unlock()
+}
+
+// IsMoveInFlight reports whether a physical Cmd+Drag transaction is currently executing.
+func (p *Plugin) IsMoveInFlight() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.moveInFlight
 }
 
 // SetStatusListener registers a UI callback invoked when status updates.
@@ -264,6 +318,7 @@ func (p *Plugin) Deactivate() error {
 	p.generation++
 	gen := p.generation
 	p.cancelAutoCollapseLocked()
+	p.cancelReconcileTimerLocked()
 	if p.moveCancel != nil {
 		p.moveCancel()
 		p.moveCancel = nil
@@ -271,6 +326,7 @@ func (p *Plugin) Deactivate() error {
 	p.tuckBar.Open = false
 	p.tuckBar.BusyItemKey = ""
 	p.systemDragActive = false
+	p.uiDragActive = false
 	wasNative := p.nativeActive
 	p.nativeActive = false
 	p.readOnlyConflict = false
@@ -317,6 +373,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	}
 	if !next.Enabled {
 		p.cancelAutoCollapseLocked()
+		p.cancelReconcileTimerLocked()
 		if p.moveCancel != nil {
 			p.moveCancel()
 			p.moveCancel = nil
@@ -1025,7 +1082,7 @@ func (p *Plugin) NotifyAccessibilityGranted() {
 	go func() {
 		p.RefreshGeometry(gen)
 		p.resolveAXAsync(gen)
-		p.ReconcileSavedZones("accessibility_granted")
+		p.maybeScheduleReconcile("accessibility_granted")
 	}()
 }
 
@@ -1047,6 +1104,14 @@ func (p *Plugin) NotifyScreenCaptureGranted() {
 	}()
 }
 
+func (p *Plugin) cancelReconcileTimerLocked() {
+	p.reconcileGen++
+	if p.reconcileTimer != nil {
+		p.reconcileTimer.Stop()
+		p.reconcileTimer = nil
+	}
+}
+
 func (p *Plugin) pendingReconcileIntentsLocked() []MoveIntent {
 	if !p.hasGeometry || len(p.liveItems) == 0 {
 		return nil
@@ -1057,7 +1122,11 @@ func (p *Plugin) pendingReconcileIntentsLocked() []MoveIntent {
 }
 
 func (p *Plugin) hasPendingUnattemptedReconcileLocked() bool {
-	if p.state != plugin.StateActive || !p.cfg.Enabled || !p.enableNativeItems || !p.nativeActive || p.readOnlyConflict || p.systemDragActive {
+	if p.state != plugin.StateActive || !p.cfg.Enabled || !p.enableNativeItems || !p.nativeActive ||
+		p.readOnlyConflict || p.systemDragActive || p.uiDragActive || p.moveInFlight {
+		return false
+	}
+	if !p.userMoveCooldownUntil.IsZero() && time.Now().Before(p.userMoveCooldownUntil) {
 		return false
 	}
 	if !p.hasGeometry || !p.lastSnap.AccessibilityTrusted || !p.lastSnap.SeparatorFound {
@@ -1080,14 +1149,55 @@ func (p *Plugin) maybeScheduleReconcile(reason string) {
 		p.mu.Unlock()
 		return
 	}
+	delay := p.reconcileDebounce
+	p.reconcileDefers = 0
+	p.cancelReconcileTimerLocked()
+	rGen := p.reconcileGen
+	if delay <= 0 {
+		p.mu.Unlock()
+		go func() {
+			p.ReconcileSavedZones(reason)
+		}()
+		return
+	}
+	p.reconcileTimer = time.AfterFunc(delay, func() {
+		p.mu.Lock()
+		valid := rGen == p.reconcileGen
+		if valid {
+			p.reconcileTimer = nil
+		}
+		p.mu.Unlock()
+		if valid {
+			p.ReconcileSavedZones(reason)
+		}
+	})
 	p.mu.Unlock()
-	go func() {
-		p.ReconcileSavedZones(reason)
-	}()
+}
+
+func (p *Plugin) scheduleDeferredReconcileLocked(reason string) {
+	if p.reconcileDefer <= 0 || p.reconcileDefers >= 3 {
+		return
+	}
+	p.reconcileDefers++
+	p.cancelReconcileTimerLocked()
+	rGen := p.reconcileGen
+	delay := p.reconcileDefer
+	p.reconcileTimer = time.AfterFunc(delay, func() {
+		p.mu.Lock()
+		valid := rGen == p.reconcileGen
+		if valid {
+			p.reconcileTimer = nil
+		}
+		p.mu.Unlock()
+		if valid {
+			p.ReconcileSavedZones(reason + "_deferred")
+		}
+	})
 }
 
 // ReconcileSavedZones physically moves live icons that match saved HiddenItems / AlwaysHiddenItems
-// preferences into their configured zones whenever Accessibility & native control are ready.
+// preferences into their configured zones ONLY when Accessibility & native control are ready,
+// the user is NOT dragging in UI or menu bar, and hardware input has been idle for >= reconcileIdleMin.
 // Returns the number of items successfully moved and verified.
 func (p *Plugin) ReconcileSavedZones(reason string) int {
 	p.mu.Lock()
@@ -1095,7 +1205,27 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 		p.mu.Unlock()
 		return 0
 	}
+	idleMin := p.reconcileIdleMin
+	p.mu.Unlock()
+
+	// Strict Ice-grade user-idle gate: NEVER hijack the cursor while the user is moving the mouse,
+	// scrolling, clicking, holding a modifier key, or typing!
+	if idleMin > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < idleMin {
+		p.mu.Lock()
+		if p.hasPendingUnattemptedReconcileLocked() && !p.reconcileInFlight {
+			p.scheduleDeferredReconcileLocked(reason)
+		}
+		p.mu.Unlock()
+		return 0
+	}
+
+	p.mu.Lock()
+	if p.reconcileInFlight || !p.hasPendingUnattemptedReconcileLocked() {
+		p.mu.Unlock()
+		return 0
+	}
 	p.reconcileInFlight = true
+	p.reconcileDefers = 0
 	intents := p.pendingReconcileIntentsLocked()
 	toRun := make([]MoveIntent, 0, len(intents))
 	for _, intent := range intents {
@@ -1118,16 +1248,31 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 	}
 
 	moved := 0
-	for _, intent := range toRun {
+	for idx, intent := range toRun {
 		p.mu.Lock()
-		stillReady := p.state == plugin.StateActive && p.cfg.Enabled && p.enableNativeItems && p.nativeActive && !p.readOnlyConflict && !p.systemDragActive && p.lastSnap.AccessibilityTrusted
+		stillReady := p.state == plugin.StateActive && p.cfg.Enabled && p.enableNativeItems && p.nativeActive &&
+			!p.readOnlyConflict && !p.systemDragActive && !p.uiDragActive && p.lastSnap.AccessibilityTrusted
+		idleMinNow := p.reconcileIdleMin
 		p.mu.Unlock()
 		if !stillReady {
 			break
 		}
+		// Re-verify user idle before EVERY item so we yield immediately if user touches mouse/keyboard!
+		if idleMinNow > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < idleMinNow {
+			p.mu.Lock()
+			for _, rem := range toRun[idx:] {
+				delete(p.reconcileAttempted, rem.ItemKey)
+			}
+			p.scheduleDeferredReconcileLocked(reason)
+			p.mu.Unlock()
+			break
+		}
 		_, err := p.ExecuteMoveIntent(intent)
 		if err != nil {
-			if strings.Contains(err.Error(), "手动移动了鼠标") || strings.Contains(err.Error(), "辅助功能") || strings.Contains(err.Error(), "只读保护") {
+			if strings.Contains(err.Error(), "手动移动了鼠标") ||
+				strings.Contains(err.Error(), "正在操作鼠标") ||
+				strings.Contains(err.Error(), "辅助功能") ||
+				strings.Contains(err.Error(), "只读保护") {
 				break
 			}
 			continue
@@ -1276,6 +1421,13 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	}
 
 	// 3. Click the real macOS status item so its native dropdown/action triggers.
+	// Wait briefly for user's click release to settle before atomic cursor click-through.
+	p.mu.Lock()
+	clickIdleMin := p.moveIdleMin
+	clickIdleMax := p.moveIdleMaxWait
+	p.mu.Unlock()
+	_ = p.waitForUserIdle(ctx, clickIdleMin, clickIdleMax)
+
 	cx := liveTarget.X + liveTarget.Width/2
 	cy := liveTarget.Y + max(24, liveTarget.Height)/2
 	if err := p.backend.ClickAt(cx, cy); err != nil {
@@ -1283,6 +1435,39 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 		return fmt.Errorf("触发「%s」失败：%w", liveTarget.Owner, err)
 	}
 	return nil
+}
+
+// waitForUserIdle waits up to maxWait for hardware mouse/keyboard input to pause for at least
+// minIdle (mirroring Ice's waitForUserToPauseInput), returning true when idle was reached.
+func (p *Plugin) waitForUserIdle(ctx context.Context, minIdle, maxWait time.Duration) bool {
+	if minIdle <= 0 {
+		return true
+	}
+	needMs := int(minIdle.Milliseconds())
+	if needMs < 1 {
+		needMs = 1
+	}
+	if p.backend.UserIdleMs() >= needMs {
+		return true
+	}
+	if maxWait <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false
+		}
+		if p.backend.UserIdleMs() >= needMs {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	return p.backend.UserIdleMs() >= needMs
 }
 
 // =========================================================================
@@ -1312,6 +1497,11 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	active := p.state == plugin.StateActive && p.cfg.Enabled
 	readOnly := p.readOnlyConflict
 	enableNative := p.enableNativeItems && p.nativeActive
+	uiDragging := p.uiDragActive
+	sysDragging := p.systemDragActive
+	hasGeom := p.hasGeometry
+	cachedSnap := p.lastSnap
+	cachedSnap.Items = slices.Clone(p.liveItems)
 	it, found, ambig := ResolveTargetIdentity(p.liveItems, intent.ItemKey, intent.WindowID, "", "", "")
 	p.metrics.MoveAttempts++
 	p.mu.Unlock()
@@ -1339,6 +1529,9 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	if readOnly {
 		return fail("检测到外部菜单栏管理器冲突，当前为只读保护模式，禁止移动图标", false)
 	}
+	if intent.Source == "reconcile" && (uiDragging || sysDragging) {
+		return fail("检测到正在拖拽顶栏图标，已中止后台自动对账", true)
+	}
 	if ambig {
 		return fail("存在重名顶栏项且身份消歧不足，已拒绝猜测移动", false)
 	}
@@ -1355,14 +1548,49 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		return fail("尚未开启「始终隐藏」第三分区", false)
 	}
 
+	// Fast no-op short-circuit BEFORE expanding spacers or touching cursor:
+	// if item is already in target section & exact requested neighbor order, do nothing!
+	if hasGeom && cachedSnap.SeparatorFound && IsMoveIntentAlreadySatisfied(it, intent, cachedSnap) {
+		note := fmt.Sprintf("「%s」已在%s目标位置", it.Owner, SectionLabel(intent.TargetSection))
+		p.recordVerifiedMove(it, intent, note, time.Since(tStart).Milliseconds())
+		return note, nil
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	p.mu.Lock()
+	p.moveInFlight = true
 	p.moveCancel = cancel
 	p.cancelAutoCollapseLocked()
+	p.cancelReconcileTimerLocked()
 	p.tuckBar.Open = false
 	p.generation++
 	moveGen := p.generation
+	reconcileIdleMin := p.reconcileIdleMin
+	moveIdleMin := p.moveIdleMin
+	moveIdleMax := p.moveIdleMaxWait
+	cooldownDur := p.userMoveCooldown
 	p.mu.Unlock()
+
+	// Wait for user input to pause BEFORE expanding spacers or touching the cursor (Ice pattern).
+	if intent.Source == "reconcile" {
+		if reconcileIdleMin > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < reconcileIdleMin {
+			cancel()
+			p.mu.Lock()
+			p.moveInFlight = false
+			p.moveCancel = nil
+			p.mu.Unlock()
+			return fail("检测到您正在操作鼠标或按键，已取消本次后台移动", true)
+		}
+	} else {
+		if !p.waitForUserIdle(ctx, moveIdleMin, moveIdleMax) {
+			cancel()
+			p.mu.Lock()
+			p.moveInFlight = false
+			p.moveCancel = nil
+			p.mu.Unlock()
+			return fail("检测到您正在操作鼠标或按键，已取消本次自动移动", true)
+		}
+	}
 
 	needAHExpand := intent.TargetSection == SectionAlwaysHidden || Section(it.Zone) == SectionAlwaysHidden
 	expandedTemporarily := false
@@ -1371,7 +1599,11 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	defer func() {
 		cancel()
 		p.mu.Lock()
+		p.moveInFlight = false
 		p.moveCancel = nil
+		if intent.Source != "reconcile" && cooldownDur > 0 {
+			p.userMoveCooldownUntil = time.Now().Add(cooldownDur)
+		}
 		stillActive := p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
 		latestCfg := p.cfg
 		curGen := p.generation
@@ -1450,77 +1682,56 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	}
 
 	zoneLabel := SectionLabel(intent.TargetSection)
-	liveZone := Section(ClassifyZone(liveItem.X+liveItem.Width/2, snap, liveItem.OnScreen))
-	if liveZone == intent.TargetSection && intent.AnchorKey == "" {
+	if IsMoveIntentAlreadySatisfied(liveItem, intent, snap) {
 		note := fmt.Sprintf("「%s」已在%s", liveItem.Owner, zoneLabel)
 		p.recordVerifiedMove(liveItem, intent, note, time.Since(tStart).Milliseconds())
 		return note, nil
 	}
 
-	// Execute up to 2 attempts with strict readback verification.
-	verified := false
-	var lastDragErr error
-	var lastVerifyMsg string
-	curSnap := snap
-	curItem := liveItem
-
-	for attempt := 0; attempt < 2; attempt++ {
-		if ctx.Err() != nil {
-			return fail("移动途中模块已停用，已安全中止", false)
-		}
-		plan, planErr := ComputeMoveIntentPlan(curItem, intent, curSnap, attempt > 0)
-		if planErr != nil {
-			lastDragErr = planErr
-			break
-		}
-		if err := p.backend.CmdDrag(plan.FromX, plan.FromY, plan.ToX, plan.ToY, plan.Steps); err != nil {
-			if strings.Contains(err.Error(), "user_intervened") {
-				return fail("检测到您手动移动了鼠标，已立即中止自动拖拽且未抢回光标", true)
-			}
-			lastDragErr = err
-			break
-		}
-		if ctx.Err() != nil {
-			return fail("移动途中模块已停用，已安全中止", false)
-		}
-		if p.verifyDelay > 0 {
-			select {
-			case <-ctx.Done():
-				return fail("移动途中模块已停用，已安全中止", false)
-			case <-time.After(p.verifyDelay):
-			}
-		}
-
-		afterSnap, probeErr := p.backend.ProbeGeometry()
-		if probeErr != nil {
-			lastDragErr = probeErr
-			break
-		}
-		afterItem, ok, reason := VerifyMoveResult(curItem, intent, curSnap, afterSnap)
-		if ok {
-			verified = true
-			curItem = afterItem
-			break
-		}
-		lastVerifyMsg = reason
-		if afterItem.WindowID != 0 {
-			curItem = afterItem
-		}
-		curSnap = afterSnap
+	// Final idle check right before posting synthetic events for background reconcile.
+	if intent.Source == "reconcile" && reconcileIdleMin > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < reconcileIdleMin {
+		return fail("检测到您正在操作鼠标或按键，已中止后台自动移动", true)
 	}
 
-	if !verified {
-		if lastDragErr != nil {
-			return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, lastDragErr.Error()), false)
+	// Execute ONE single atomic hidden-cursor Cmd+Drag (never retry-thrash the user's pointer).
+	if ctx.Err() != nil {
+		return fail("移动途中模块已停用，已安全中止", false)
+	}
+	plan, planErr := ComputeMoveIntentPlan(liveItem, intent, snap, false)
+	if planErr != nil {
+		return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, planErr.Error()), false)
+	}
+	if err := p.backend.CmdDrag(plan.FromX, plan.FromY, plan.ToX, plan.ToY, plan.Steps); err != nil {
+		if strings.Contains(err.Error(), "user_intervened") {
+			return fail("检测到您手动移动了鼠标，已立即中止自动拖拽且未抢回光标", true)
 		}
-		if lastVerifyMsg != "" {
-			return fail(fmt.Sprintf("移动「%s」校验未通过：%s（已回滚并保持真实状态）", liveItem.Owner, lastVerifyMsg), false)
+		return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, err.Error()), false)
+	}
+	if ctx.Err() != nil {
+		return fail("移动途中模块已停用，已安全中止", false)
+	}
+	if p.verifyDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return fail("移动途中模块已停用，已安全中止", false)
+		case <-time.After(p.verifyDelay):
+		}
+	}
+
+	afterSnap, probeErr := p.backend.ProbeGeometry()
+	if probeErr != nil {
+		return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, probeErr.Error()), false)
+	}
+	afterItem, verified, verifyMsg := VerifyMoveResult(liveItem, intent, snap, afterSnap)
+	if !verified {
+		if verifyMsg != "" {
+			return fail(fmt.Sprintf("移动「%s」校验未通过：%s（已回滚并保持真实状态）", liveItem.Owner, verifyMsg), false)
 		}
 		return fail(fmt.Sprintf("未能将「%s」移至%s（macOS 未接受该落点），当前状态未变更", liveItem.Owner, zoneLabel), false)
 	}
 
 	note := fmt.Sprintf("已将「%s」移至%s", liveItem.Owner, zoneLabel)
-	p.recordVerifiedMove(curItem, intent, note, time.Since(tStart).Milliseconds())
+	p.recordVerifiedMove(afterItem, intent, note, time.Since(tStart).Milliseconds())
 	return note, nil
 }
 
@@ -1575,21 +1786,31 @@ func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (L
 }
 
 func itemConfigKey(it LiveMenuItem) string {
-	if strings.TrimSpace(it.IdentityKey) != "" {
-		return strings.TrimSpace(it.IdentityKey)
+	idKey := strings.TrimSpace(it.IdentityKey)
+	if idKey != "" && !IsUnstablePositionalKey(idKey) {
+		return idKey
 	}
-	if strings.TrimSpace(it.Owner) != "" {
-		return strings.TrimSpace(it.Owner)
+	if b := strings.TrimSpace(it.BundleID); b != "" && !strings.EqualFold(b, "com.apple.controlcenter") {
+		return b
 	}
-	if strings.TrimSpace(it.BundleID) != "" {
-		return strings.TrimSpace(it.BundleID)
+	if a := strings.TrimSpace(it.AppName); a != "" && !strings.EqualFold(a, "Control Center") {
+		return a
 	}
-	return it.ID
+	if o := strings.TrimSpace(it.Owner); o != "" && !strings.EqualFold(o, "Control Center") {
+		return o
+	}
+	if id := strings.TrimSpace(it.ID); id != "" && !IsUnstablePositionalKey(id) && !strings.HasPrefix(strings.ToLower(id), "control center::item") {
+		return id
+	}
+	return ""
 }
 
 func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, note string, elapsedMs int64) {
 	p.mu.Lock()
-	p.cfg = MoveItemToSection(p.cfg, itemConfigKey(it), intent.TargetSection, intent.AnchorKey, intent.InsertBefore)
+	p.cfg = MoveLiveItemInConfig(p.cfg, it, itemConfigKey(it), intent.TargetSection, intent.AnchorKey, intent.InsertBefore)
+	if sk := it.StableKey(); sk != "" {
+		p.reconcileAttempted[sk] = intent.TargetSection
+	}
 	cfgCopy := p.cfg
 	p.lastError = ""
 	p.lastActionNote = note

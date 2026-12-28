@@ -436,6 +436,7 @@ func (f *uiFakeMenuBarBackend) ClearIconCache()                    {}
 func (f *uiFakeMenuBarBackend) CmdDrag(int, int, int, int, int) error { return nil }
 func (f *uiFakeMenuBarBackend) ClickAt(int, int) error             { return nil }
 func (f *uiFakeMenuBarBackend) IsMouseInBar() bool                 { return false }
+func (f *uiFakeMenuBarBackend) UserIdleMs() int                    { return 5000 }
 func (f *uiFakeMenuBarBackend) WaitEvent(int) (menubar.NativeEvent, bool) {
 	time.Sleep(15 * time.Millisecond)
 	return menubar.NativeEvent{}, false
