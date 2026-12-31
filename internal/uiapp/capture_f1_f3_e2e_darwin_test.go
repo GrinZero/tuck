@@ -20,11 +20,14 @@ type captureF1F3TransitionReport struct {
 	OK                                   bool   `json:"ok"`
 	Error                                string `json:"error,omitempty"`
 	F1SelectedThenF3GlobalHotkey         bool   `json:"f1_selected_then_f3_global_hotkey"`
+	F1SelectedThenF3NoUAFAndDealloc      bool   `json:"f1_selected_then_f3_no_uaf_and_dealloc"`
 	F1SelectingThenF3UpgradesDirectPin   bool   `json:"f1_selecting_then_f3_upgrades_direct_pin"`
 	F1StartingInflightThenF3UpgradesPend bool   `json:"f1_starting_inflight_then_f3_upgrades_pending"`
 	F1SelectedThenF3KeyDownFallback      bool   `json:"f1_selected_then_f3_keydown_fallback"`
 	F3SelectingThenF1DowngradesRegion    bool   `json:"f3_selecting_then_f1_downgrades_region"`
 	F1DrawingThenF3CommitsAndPins        bool   `json:"f1_drawing_then_f3_commits_and_pins"`
+	F1StartingF3EscCancelThenFreshF1     bool   `json:"f1_starting_f3_esc_cancel_then_fresh_f1"`
+	StartupCancelBeforeMainClearsStale   bool   `json:"startup_cancel_before_main_work_clears_stale"`
 }
 
 // TestCaptureVerifyF1F3TransitionBridgeSafeWithoutNSApp verifies the native verification
@@ -91,11 +94,14 @@ func TestRealAppKitCaptureOverlayF1ThenF3Transitions(t *testing.T) {
 		t.Fatalf("live AppKit F1->F3 verification failed: %+v", rep)
 	}
 	if !rep.F1SelectedThenF3GlobalHotkey ||
+		!rep.F1SelectedThenF3NoUAFAndDealloc ||
 		!rep.F1SelectingThenF3UpgradesDirectPin ||
 		!rep.F1StartingInflightThenF3UpgradesPend ||
 		!rep.F1SelectedThenF3KeyDownFallback ||
 		!rep.F3SelectingThenF1DowngradesRegion ||
-		!rep.F1DrawingThenF3CommitsAndPins {
+		!rep.F1DrawingThenF3CommitsAndPins ||
+		!rep.F1StartingF3EscCancelThenFreshF1 ||
+		!rep.StartupCancelBeforeMainClearsStale {
 		t.Fatalf("not all F1->F3 transitions succeeded: %+v", rep)
 	}
 }

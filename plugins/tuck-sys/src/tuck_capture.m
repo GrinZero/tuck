@@ -2478,18 +2478,25 @@ static void tuckDrawSingleAnnotation(
     _finished = YES;
     [self commitInlineTextIfNeeded];
 
+    // Snapshot all ivars needed after teardown/close onto local stack variables so no code
+    // below win.contentView = nil / closedCb() can ever read self ivars under optimized ARC.
+    NSString *actionCopy = action ? [action copy] : @"cancel";
+    const CGRect selRect = _selectionRect;
+    const int logicalW = (int)llround(selRect.size.width);
+    const int logicalH = (int)llround(selRect.size.height);
+
     NSString *pngPath = @"";
     int pixelW = 0, pixelH = 0;
     NSData *pngData = nil;
-    if (![action isEqualToString:@"cancel"] && _selectionRect.size.width >= 2 && _selectionRect.size.height >= 2) {
+    if (![actionCopy isEqualToString:@"cancel"] && selRect.size.width >= 2 && selRect.size.height >= 2) {
         pngData = [self renderAnnotatedSelectionPNG:&pixelW pixelH:&pixelH];
         if (pngData && pngData.length > 0) {
             // For instant zero-latency Copy, write to NSPasteboard immediately without creating an orphan temp file.
-            if ([action isEqualToString:@"copy"]) {
+            if ([actionCopy isEqualToString:@"copy"]) {
                 NSPasteboard *pb = [NSPasteboard generalPasteboard];
                 [pb clearContents];
                 [pb setData:pngData forType:NSPasteboardTypePNG];
-            } else if ([action isEqualToString:@"save"] || [action isEqualToString:@"pin"]) {
+            } else if ([actionCopy isEqualToString:@"save"] || [actionCopy isEqualToString:@"pin"]) {
                 pngPath = tuckWriteTempPNG(pngData) ?: @"";
             }
         }
@@ -2497,8 +2504,8 @@ static void tuckDrawSingleAnnotation(
 
     // Compute exact AppKit screen origin for in-place Pin placement
     NSRect sf = self.targetScreen ? self.targetScreen.frame : self.window.frame;
-    double pinScreenX = sf.origin.x + _selectionRect.origin.x;
-    double pinScreenY = sf.origin.y + (sf.size.height - _selectionRect.origin.y - _selectionRect.size.height);
+    double pinScreenX = sf.origin.x + selRect.origin.x;
+    double pinScreenY = sf.origin.y + (sf.size.height - selRect.origin.y - selRect.size.height);
 
     NSString *title = @"桌面贴图";
     if (_snapLabel.length > 0 && ![_snapLabel isEqualToString:@"自由选区"]) {
@@ -2518,7 +2525,7 @@ static void tuckDrawSingleAnnotation(
     [CATransaction flush];
 
     // If user requested "save_as" (⇧⌘S), show native NSSavePanel now that overlay is closed
-    if ([action isEqualToString:@"save_as"] && pngData && pngData.length > 0) {
+    if ([actionCopy isEqualToString:@"save_as"] && pngData && pngData.length > 0) {
         NSSavePanel *panel = [NSSavePanel savePanel];
         panel.nameFieldStringValue = [NSString stringWithFormat:@"Tuck-%.0f.png", [[NSDate date] timeIntervalSince1970]];
         panel.canCreateDirectories = YES;
@@ -2536,10 +2543,10 @@ static void tuckDrawSingleAnnotation(
     }
 
     tuckPushCaptureEvent(@{
-        @"action": action ?: @"cancel",
+        @"action": actionCopy,
         @"png_path": pngPath,
-        @"logical_w": @((int)llround(_selectionRect.size.width)),
-        @"logical_h": @((int)llround(_selectionRect.size.height)),
+        @"logical_w": @(logicalW),
+        @"logical_h": @(logicalH),
         @"pixel_w": @(pixelW),
         @"pixel_h": @(pixelH),
         @"screen_x": @(pinScreenX),
@@ -2851,11 +2858,86 @@ static TuckCaptureOverlayView *gActiveOverlayView = nil;
 static BOOL gCaptureStarting = NO;
 static BOOL gActiveSessionDirectPin = NO;
 static BOOL gActiveSessionDirectPinSwitched = NO;
+static id gStartupLocalEscMonitor = nil;
+static id gStartupGlobalEscMonitor = nil;
 static uint64_t gActiveSessionGen = 0;
 static uint64_t gActiveSessionCancelSnap = 0;
 static atomic_bool gCaptureOverlayActive = false;
 static atomic_uint_fast64_t gCaptureCancelGen = 0;
 static atomic_uint_fast64_t gCaptureSessionSeq = 0;
+
+void tuck_capture_overlay_close(void);
+
+static BOOL tuckIsBareEscapeKeyEvent(NSEvent *event) {
+    if (!event || event.type != NSEventTypeKeyDown || event.keyCode != 53) {
+        return NO;
+    }
+    NSEventModifierFlags mods = event.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+         NSEventModifierFlagOption | NSEventModifierFlagShift);
+    return mods == 0;
+}
+
+static void tuckRemoveStartupEscMonitors(void) {
+    if (gStartupLocalEscMonitor) {
+        [NSEvent removeMonitor:gStartupLocalEscMonitor];
+        gStartupLocalEscMonitor = nil;
+    }
+    if (gStartupGlobalEscMonitor) {
+        [NSEvent removeMonitor:gStartupGlobalEscMonitor];
+        gStartupGlobalEscMonitor = nil;
+    }
+}
+
+static NSEvent * _Nullable tuckHandleStartupLocalEscEvent(NSEvent *event) {
+    if (gCaptureStarting && tuckIsBareEscapeKeyEvent(event)) {
+        tuck_capture_overlay_close();
+        return nil;
+    }
+    return event;
+}
+
+static void tuckInstallStartupEscMonitors(void) {
+    tuckRemoveStartupEscMonitors();
+    if (NSApp == nil) return;
+    gStartupLocalEscMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                    handler:^NSEvent * _Nullable(NSEvent *event) {
+        return tuckHandleStartupLocalEscEvent(event);
+    }];
+    gStartupGlobalEscMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                      handler:^(NSEvent *event) {
+        if (gCaptureStarting && tuckIsBareEscapeKeyEvent(event)) {
+            tuck_capture_overlay_close();
+        }
+    }];
+}
+
+static BOOL tuckCleanupCancelledSessionIfNeeded(uint64_t cancelSnap) {
+    if (!(gCaptureStarting || gActiveOverlayView != nil || gActiveOverlayWin != nil) ||
+        gActiveSessionCancelSnap >= cancelSnap) {
+        return NO;
+    }
+    gActiveSessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
+    gCaptureStarting = NO;
+    gActiveSessionDirectPin = NO;
+    gActiveSessionDirectPinSwitched = NO;
+    tuckRemoveStartupEscMonitors();
+    TuckCaptureOverlayView *staleView = gActiveOverlayView;
+    if (staleView != nil) {
+        [staleView finishWithAction:@"cancel"];
+    } else if (gActiveOverlayWin != nil) {
+        TuckCaptureOverlayWindow *staleWin = gActiveOverlayWin;
+        gActiveOverlayWin = nil;
+        [staleWin orderOut:nil];
+        staleWin.contentView = nil;
+        [staleWin close];
+        atomic_store(&gCaptureOverlayActive, false);
+        [CATransaction flush];
+    } else {
+        atomic_store(&gCaptureOverlayActive, false);
+    }
+    return YES;
+}
 
 int32_t tuck_capture_overlay_start(
     int32_t direct_pin,
@@ -2881,13 +2963,17 @@ int32_t tuck_capture_overlay_start(
                     if (NSApp == nil) {
                         return;
                     }
-                    // If an overlay is already active, route F3 (direct_pin=1) to pin the current
-                    // selection (or upgrade to direct-pin mode before selection), and F1 symmetrically.
-                    if (gActiveOverlayView != nil) {
+                    // If an async close() already bumped gCaptureCancelGen ahead of the old session,
+                    // finalize its cancellation right here so this newer start() opens a brand-new session.
+                    tuckCleanupCancelledSessionIfNeeded(cancelSnap);
+                    // Hold a strong local reference across handlePinHotkey / handleRegionHotkey so
+                    // teardown inside finishWithAction: can never leave a dangling receiver.
+                    TuckCaptureOverlayView *activeView = gActiveOverlayView;
+                    if (activeView != nil) {
                         if (direct_pin != 0) {
-                            [gActiveOverlayView handlePinHotkey];
+                            [activeView handlePinHotkey];
                         } else {
-                            [gActiveOverlayView handleRegionHotkey];
+                            [activeView handleRegionHotkey];
                         }
                         return;
                     }
@@ -2916,10 +3002,14 @@ int32_t tuck_capture_overlay_start(
                         gCaptureStarting = NO;
                         gActiveSessionDirectPin = NO;
                         gActiveSessionDirectPinSwitched = NO;
+                        tuckRemoveStartupEscMonitors();
                         atomic_store(&gCaptureOverlayActive, false);
                         tuckPushCaptureEvent(@{@"action": @"error", @"message": @"未检测到可用显示器"});
                         return;
                     }
+                    // Allow bare Esc to cancel the in-flight capture immediately while gCaptureStarting == YES;
+                    // removed on every exit path (overlay open / failure / cancel) for 0 steady-state wakeups.
+                    tuckInstallStartupEscMonitors();
                     // Extract all NSScreen properties on the main thread before dispatching background capture.
                     NSNumber *screenNum = screen.deviceDescription[@"NSScreenNumber"];
                     CGDirectDisplayID targetID = screenNum ? (CGDirectDisplayID)[screenNum unsignedIntValue] : CGMainDisplayID();
@@ -2946,7 +3036,7 @@ int32_t tuck_capture_overlay_start(
                                 @autoreleasepool {
                                     @try {
                                         // Stale/cancelled callback: release image and return WITHOUT mutating
-                                        // gCaptureStarting or gCaptureOverlayActive of any newer session!
+                                        // gCaptureStarting, monitors, or gCaptureOverlayActive of any newer session!
                                         if (atomic_load(&gCaptureCancelGen) != cancelSnap ||
                                             gActiveSessionGen != sessionGen ||
                                             NSApp == nil) {
@@ -2954,6 +3044,7 @@ int32_t tuck_capture_overlay_start(
                                             return;
                                         }
                                         gCaptureStarting = NO;
+                                        tuckRemoveStartupEscMonitors();
                                         BOOL effectiveDirectPin = gActiveSessionDirectPin;
                                         BOOL switchedDuringStart = gActiveSessionDirectPinSwitched;
                                         gActiveSessionDirectPinSwitched = NO;
@@ -3058,6 +3149,7 @@ int32_t tuck_capture_overlay_start(
                                             gCaptureStarting = NO;
                                             gActiveSessionDirectPin = NO;
                                             gActiveSessionDirectPinSwitched = NO;
+                                            tuckRemoveStartupEscMonitors();
                                             atomic_store(&gCaptureOverlayActive, false);
                                         }
                                     }
@@ -3070,6 +3162,7 @@ int32_t tuck_capture_overlay_start(
                     gCaptureStarting = NO;
                     gActiveSessionDirectPin = NO;
                     gActiveSessionDirectPinSwitched = NO;
+                    tuckRemoveStartupEscMonitors();
                     atomic_store(&gCaptureOverlayActive, false);
                 }
             }
@@ -3088,8 +3181,9 @@ void tuck_capture_overlay_set_dark(int32_t is_dark) {
     dispatch_block_t work = ^{
         @autoreleasepool {
             @try {
-                if (gActiveOverlayView) {
-                    [gActiveOverlayView setDarkMode:(is_dark != 0)];
+                TuckCaptureOverlayView *activeView = gActiveOverlayView;
+                if (activeView) {
+                    [activeView setDarkMode:(is_dark != 0)];
                 }
             } @catch (NSException *ex) {
                 (void)ex;
@@ -3109,24 +3203,38 @@ void tuck_capture_overlay_close(void) {
                 if (gActiveSessionCancelSnap >= myCancel) {
                     return;
                 }
+                BOOL wasStarting = gCaptureStarting;
                 gActiveSessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
                 gCaptureStarting = NO;
                 gActiveSessionDirectPin = NO;
                 gActiveSessionDirectPinSwitched = NO;
-                if (gActiveOverlayView) {
-                    [gActiveOverlayView finishWithAction:@"cancel"];
+                tuckRemoveStartupEscMonitors();
+                TuckCaptureOverlayView *activeView = gActiveOverlayView;
+                if (activeView) {
+                    [activeView finishWithAction:@"cancel"];
                 } else if (gActiveOverlayWin) {
-                    [gActiveOverlayWin orderOut:nil];
-                    gActiveOverlayWin.contentView = nil;
-                    [gActiveOverlayWin close];
+                    TuckCaptureOverlayWindow *activeWin = gActiveOverlayWin;
                     gActiveOverlayWin = nil;
+                    [activeWin orderOut:nil];
+                    activeWin.contentView = nil;
+                    [activeWin close];
                     atomic_store(&gCaptureOverlayActive, false);
                     [CATransaction flush];
+                    if (wasStarting) {
+                        tuckPushCaptureEvent(@{@"action": @"cancel"});
+                    }
                 } else {
                     atomic_store(&gCaptureOverlayActive, false);
+                    if (wasStarting) {
+                        tuckPushCaptureEvent(@{@"action": @"cancel"});
+                    }
                 }
             } @catch (NSException *ex) {
                 (void)ex;
+                gCaptureStarting = NO;
+                gActiveSessionDirectPin = NO;
+                gActiveSessionDirectPinSwitched = NO;
+                tuckRemoveStartupEscMonitors();
                 atomic_store(&gCaptureOverlayActive, false);
             }
         }
@@ -4041,17 +4149,31 @@ char *tuck_capture_verify_f1_f3_transition_json(void) {
                 }
                 tuckDrainAllCaptureEventsAndRemoveTempFiles();
 
-                // 1. F1 -> drag select (120x80 pt) -> press F3 via tuck_capture_overlay_start(1, ...) => immediate Pin!
+                // 1. F1 -> drag select (120x80 pt) -> press F3 via tuck_capture_overlay_start(1, ...) with NO
+                //    external strong refs (only gActiveOverlayWin / gActiveOverlayView hold it) => Pin + zero UAF + clean dealloc!
                 BOOL s1 = NO;
+                BOOL s1Dealloc = NO;
                 {
-                    TuckCaptureOverlayWindow *win = nil;
-                    TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, NO, &win);
-                    tuckSimulateFlippedDrag(view, win, CGPointMake(40, 30), CGPointMake(160, 110));
-                    BOOL stillOpenAfterDrag = (tuck_capture_overlay_is_active() != 0 && gActiveOverlayView == view);
-                    tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    __weak TuckCaptureOverlayView *weakView = nil;
+                    __weak TuckCaptureOverlayWindow *weakWin = nil;
+                    BOOL stillOpenAfterDrag = NO;
+                    @autoreleasepool {
+                        TuckCaptureOverlayWindow *win = nil;
+                        TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, NO, &win);
+                        weakView = view;
+                        weakWin = win;
+                        tuckSimulateFlippedDrag(view, win, CGPointMake(40, 30), CGPointMake(160, 110));
+                        stillOpenAfterDrag = (tuck_capture_overlay_is_active() != 0 && gActiveOverlayView == view);
+                    }
+                    // Outside the inner pool, ONLY globals own view & win (identical to production Carbon F3 path).
+                    BOOL ownedOnlyByGlobals = (weakView != nil && weakWin != nil);
+                    @autoreleasepool {
+                        tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    }
                     BOOL closedAfterF3 = (tuck_capture_overlay_is_active() == 0 && gActiveOverlayView == nil && gActiveOverlayWin == nil);
                     NSDictionary *ev = tuckDrainSingleCaptureEventDict();
-                    s1 = stillOpenAfterDrag && closedAfterF3 && tuckVerifyPinEventPNGAndCleanup(ev, 120, 80, 240, 160);
+                    s1 = stillOpenAfterDrag && ownedOnlyByGlobals && closedAfterF3 && tuckVerifyPinEventPNGAndCleanup(ev, 120, 80, 240, 160);
+                    s1Dealloc = s1 && (weakView == nil) && (weakWin == nil);
                     tuckDrainAllCaptureEventsAndRemoveTempFiles();
                 }
 
@@ -4163,16 +4285,117 @@ char *tuck_capture_verify_f1_f3_transition_json(void) {
                     tuckDrainAllCaptureEventsAndRemoveTempFiles();
                 }
 
+                // 7. P1-2 regression: Startup F1 -> F3 -> bare Esc/close cancels in-flight startup cleanly,
+                //    removes Esc monitors, rejects stale old callback, and allows a fresh F1 session in region mode!
+                BOOL s7 = NO;
+                {
+                    uint64_t cancelSnap1 = atomic_load(&gCaptureCancelGen);
+                    uint64_t sessionGen1 = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
+                    gCaptureStarting = YES;
+                    gActiveSessionDirectPin = NO;
+                    gActiveSessionDirectPinSwitched = NO;
+                    gActiveSessionGen = sessionGen1;
+                    gActiveSessionCancelSnap = cancelSnap1;
+                    atomic_store(&gCaptureOverlayActive, true);
+                    tuckInstallStartupEscMonitors();
+                    BOOL monitorsInstalled = (gStartupLocalEscMonitor != nil && gStartupGlobalEscMonitor != nil);
+
+                    // F3 during in-flight F1 startup upgrades pending directPin=YES
+                    tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL switchedToF3 = (gCaptureStarting && gActiveSessionDirectPin && gActiveSessionDirectPinSwitched);
+
+                    // Verify bare Esc classifier ignores Cmd+Esc and accepts bare Esc
+                    NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+                    NSEvent *cmdEsc = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                       location:NSZeroPoint
+                                                  modifierFlags:NSEventModifierFlagCommand
+                                                      timestamp:ts
+                                                   windowNumber:0
+                                                        context:nil
+                                                     characters:@"\x1b"
+                                    charactersIgnoringModifiers:@"\x1b"
+                                                      isARepeat:NO
+                                                        keyCode:53];
+                    NSEvent *bareEsc = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                        location:NSZeroPoint
+                                                   modifierFlags:0
+                                                       timestamp:ts + 0.01
+                                                    windowNumber:0
+                                                         context:nil
+                                                      characters:@"\x1b"
+                                     charactersIgnoringModifiers:@"\x1b"
+                                                       isARepeat:NO
+                                                         keyCode:53];
+                    // Production local Esc handler ignores Cmd+Esc (passes event through, keeps starting)
+                    // and consumes bare Esc (returns nil, invokes tuck_capture_overlay_close()).
+                    NSEvent *cmdRes = tuckHandleStartupLocalEscEvent(cmdEsc);
+                    BOOL cmdIgnored = (cmdRes == cmdEsc && gCaptureStarting && gStartupLocalEscMonitor != nil);
+                    NSEvent *bareRes = tuckHandleStartupLocalEscEvent(bareEsc);
+                    BOOL escFilterOK = cmdIgnored && (bareRes == nil);
+                    BOOL cancelledCleanly = (!gCaptureStarting &&
+                                             !gActiveSessionDirectPin &&
+                                             !gActiveSessionDirectPinSwitched &&
+                                             gStartupLocalEscMonitor == nil &&
+                                             gStartupGlobalEscMonitor == nil &&
+                                             tuck_capture_overlay_is_active() == 0);
+                    NSDictionary *cancelEv = tuckDrainSingleCaptureEventDict();
+                    BOOL cancelEventEmitted = (cancelEv != nil && [cancelEv[@"action"] isEqualToString:@"cancel"]);
+                    BOOL staleOldCallbackRejected = (atomic_load(&gCaptureCancelGen) != cancelSnap1 &&
+                                                     gActiveSessionGen != sessionGen1);
+
+                    // Fresh F1 after Esc cancel starts a brand-new region session (directPin=NO, NOT polluted by old F3)
+                    TuckCaptureOverlayWindow *win2 = nil;
+                    TuckCaptureOverlayView *view2 = tuckInstallIsolatedOverlay(img, NO, &win2);
+                    BOOL freshSessionGen = (gActiveSessionGen != sessionGen1 && !view2.directPin);
+                    tuckSimulateFlippedDrag(view2, win2, CGPointMake(30, 30), CGPointMake(120, 90));
+                    BOOL stayedInRegionMode = (tuck_capture_overlay_is_active() != 0 && gActiveOverlayView == view2);
+                    tuck_capture_overlay_close();
+                    BOOL finalClosed = (tuck_capture_overlay_is_active() == 0 &&
+                                        gActiveOverlayView == nil &&
+                                        gStartupLocalEscMonitor == nil &&
+                                        gStartupGlobalEscMonitor == nil);
+                    tuckDrainAllCaptureEventsAndRemoveTempFiles();
+
+                    s7 = monitorsInstalled && switchedToF3 && escFilterOK && cancelledCleanly &&
+                         cancelEventEmitted && staleOldCallbackRejected && freshSessionGen &&
+                         stayedInRegionMode && finalClosed;
+                }
+
+                // 8. Cross-thread cancel-before-main-work race: if gCaptureCancelGen jumped ahead of
+                //    gActiveSessionCancelSnap while gCaptureStarting==YES, a newer start() clears the
+                //    stale startup instead of modifying the cancelled session.
+                BOOL s8 = NO;
+                {
+                    uint64_t snapOld = atomic_load(&gCaptureCancelGen);
+                    uint64_t genOld = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
+                    gCaptureStarting = YES;
+                    gActiveSessionDirectPin = YES;
+                    gActiveSessionDirectPinSwitched = YES;
+                    gActiveSessionGen = genOld;
+                    gActiveSessionCancelSnap = snapOld;
+                    atomic_store(&gCaptureOverlayActive, true);
+                    tuckInstallStartupEscMonitors();
+                    // Simulate background thread incrementing gCaptureCancelGen before main-queue close runs
+                    uint64_t myCancel = atomic_fetch_add(&gCaptureCancelGen, 1) + 1;
+                    BOOL cleared = tuckCleanupCancelledSessionIfNeeded(myCancel);
+                    s8 = cleared && !gCaptureStarting && !gActiveSessionDirectPin &&
+                         gStartupLocalEscMonitor == nil && gStartupGlobalEscMonitor == nil &&
+                         gActiveSessionGen != genOld && tuck_capture_overlay_is_active() == 0;
+                }
+
                 CGImageRelease(img);
-                BOOL allOK = s1 && s2 && s3 && s4 && s5 && s6;
+                BOOL allOK = s1 && s1Dealloc && s2 && s3 && s4 && s5 && s6 && s7 && s8;
                 NSDictionary *report = @{
                     @"ok": [NSNumber numberWithBool:allOK],
                     @"f1_selected_then_f3_global_hotkey": [NSNumber numberWithBool:s1],
+                    @"f1_selected_then_f3_no_uaf_and_dealloc": [NSNumber numberWithBool:s1Dealloc],
                     @"f1_selecting_then_f3_upgrades_direct_pin": [NSNumber numberWithBool:s2],
                     @"f1_starting_inflight_then_f3_upgrades_pending": [NSNumber numberWithBool:s3],
                     @"f1_selected_then_f3_keydown_fallback": [NSNumber numberWithBool:s4],
                     @"f3_selecting_then_f1_downgrades_region": [NSNumber numberWithBool:s5],
                     @"f1_drawing_then_f3_commits_and_pins": [NSNumber numberWithBool:s6],
+                    @"f1_starting_f3_esc_cancel_then_fresh_f1": [NSNumber numberWithBool:s7],
+                    @"startup_cancel_before_main_work_clears_stale": [NSNumber numberWithBool:s8],
                 };
                 NSData *jsonData = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
                 if (!jsonData) {
@@ -4186,6 +4409,7 @@ char *tuck_capture_verify_f1_f3_transition_json(void) {
                 gCaptureStarting = NO;
                 gActiveSessionDirectPin = NO;
                 gActiveSessionDirectPinSwitched = NO;
+                tuckRemoveStartupEscMonitors();
                 gActiveOverlayView = nil;
                 gActiveOverlayWin = nil;
                 atomic_store(&gCaptureOverlayActive, false);
