@@ -369,6 +369,7 @@ func (p *Plugin) AddMinutes(minutes int) {
 	active := p.active
 	indef := p.indefinite
 	if active && !indef {
+		p.opGen++
 		addSec := minutes * 60
 		p.remainingSeconds += addSec
 		p.totalSeconds += addSec
@@ -414,6 +415,41 @@ func (p *Plugin) Stop(reason string) {
 	}
 }
 
+// stopIfGen stops the active assertion ONLY if opGen still matches expectedGen,
+// preventing stale reacquire errors, countdown expirations, or low-battery guards
+// from clobbering a newer assertion or extended session.
+func (p *Plugin) stopIfGen(expectedGen uint64, reason string, markLowBattery bool) {
+	p.mu.Lock()
+	if p.closed || !p.active || p.opGen != expectedGen {
+		p.mu.Unlock()
+		return
+	}
+	p.opGen++
+	oldID := p.assertionID
+	p.assertionID = 0
+	p.active = false
+	p.indefinite = false
+	p.remainingSeconds = 0
+	p.totalSeconds = 0
+	p.endsAt = time.Time{}
+	p.assertionKind = "none"
+	p.state = plugin.StateDeactivated
+	p.cfg.Enabled = false
+	if markLowBattery {
+		p.lowBatteryTriggered = true
+	}
+	if reason != "" {
+		p.lastMessage = reason
+	}
+	listener := p.onStatusChange
+	p.mu.Unlock()
+
+	if oldID != 0 {
+		_ = p.backend.Release(oldID)
+	}
+	p.notifyListener(listener)
+}
+
 func (p *Plugin) reacquireAssertion() error {
 	p.mu.Lock()
 	if p.closed || !p.active {
@@ -434,7 +470,7 @@ func (p *Plugin) reacquireAssertion() error {
 	assertType, kind := p.desiredAssertionType(cfg, pwr)
 	id, err := p.backend.Acquire(assertType, "Tuck KeepAwake Active")
 	if err != nil {
-		p.Stop("切换电源断言失败：" + err.Error())
+		p.stopIfGen(gen, "切换电源断言失败："+err.Error(), false)
 		return err
 	}
 	p.mu.Lock()
@@ -467,8 +503,9 @@ func (p *Plugin) StepSecond() {
 		p.notifyListener(listener)
 		return
 	}
+	gen := p.opGen
 	p.mu.Unlock()
-	p.Stop("倒计时归零，已恢复系统休眠策略")
+	p.stopIfGen(gen, "倒计时归零，已恢复系统休眠策略", false)
 }
 
 // EvaluatePowerGuards refreshes battery/AC info and enforces low-battery stop and AC auto-enable.
@@ -490,13 +527,11 @@ func (p *Plugin) EvaluatePowerGuards() {
 	p.power = pwr
 	cfg := p.cfg
 	active := p.active
+	gen := p.opGen
 	p.mu.Unlock()
 
 	if active && cfg.LowBatteryDisable && pwr.HasBattery && !pwr.OnACPower && pwr.BatteryPercent > 0 && pwr.BatteryPercent < cfg.LowBatteryThreshold {
-		p.mu.Lock()
-		p.lowBatteryTriggered = true
-		p.mu.Unlock()
-		p.Stop(fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold))
+		p.stopIfGen(gen, fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold), true)
 		return
 	}
 	if !active && cfg.AutoEnableOnAC && pwr.OnACPower && !prevAC {

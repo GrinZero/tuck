@@ -16,6 +16,7 @@ import (
 	"github.com/pocketlake/tuck/internal/config"
 	"github.com/pocketlake/tuck/internal/plugin"
 	"github.com/pocketlake/tuck/internal/plugins/capture"
+	"github.com/pocketlake/tuck/internal/sysbridge"
 )
 
 func TestCaptureSelectionStateMachineWindowSnapHandlesAndNudge(t *testing.T) {
@@ -332,5 +333,44 @@ func TestCaptureStabilityNilAndNonFiniteBoundaries(t *testing.T) {
 	bigPrev := capture.GeneratePreviewCanvas(99999, 99999, false)
 	if smallPrev.Bounds().Dx() < 16 || bigPrev.Bounds().Dx() > 4096 || bigPrev.Bounds().Dy() > 4096 {
 		t.Fatalf("GeneratePreviewCanvas failed to clamp bounds: small=%v big=%v", smallPrev.Bounds(), bigPrev.Bounds())
+	}
+}
+
+// TestNative6KMosaicFullCoverageZeroPrivacyLeak verifies P0 #2: large 6K / 3000x1650 selections
+// with fine mosaic strokes adaptively scale block step instead of returning early at 65536 blocks,
+// guaranteeing 100% pixel redaction (0 unredacted pixels at top, middle, and bottom-right).
+func TestNative6KMosaicFullCoverageZeroPrivacyLeak(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin CoreGraphics mosaic test")
+	}
+	cases := []struct {
+		name    string
+		w, h    int32
+		blockPt float64
+	}{
+		{"3000x1650_fine_8pt", 3000, 1650, 8.0},
+		{"6K_6016x3384_fine_6pt", 6016, 3384, 6.0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := sysbridge.CaptureVerifyMosaicCoverageJSON(tc.w, tc.h, tc.blockPt)
+			if err != nil {
+				t.Fatalf("CaptureVerifyMosaicCoverageJSON(%dx%d, %.1f): %v", tc.w, tc.h, tc.blockPt, err)
+			}
+			var res struct {
+				OK                  bool    `json:"ok"`
+				EffectiveStep       float64 `json:"effective_step"`
+				BlocksDrawn         uint64  `json:"blocks_drawn"`
+				UnredactedPixels    uint64  `json:"unredacted_pixels"`
+				BottomRightRedacted bool    `json:"bottom_right_redacted"`
+				Error               string  `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(raw), &res); err != nil {
+				t.Fatalf("invalid mosaic verify JSON: %v raw=%s", err, raw)
+			}
+			if !res.OK || res.UnredactedPixels != 0 || !res.BottomRightRedacted || res.BlocksDrawn == 0 || res.BlocksDrawn > 65536 {
+				t.Fatalf("PRIVACY REGRESSION on %s: %+v (raw=%s)", tc.name, res, raw)
+			}
+		})
 	}
 }

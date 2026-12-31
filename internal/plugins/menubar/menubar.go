@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pocketlake/tuck/internal/brand"
@@ -67,6 +68,8 @@ type Plugin struct {
 	eventPumpStop         chan struct{}
 	eventPumpDone         chan struct{}
 	oldPumpDones          []chan struct{}
+	activePumps           atomic.Int32
+	closed                bool
 	autoCollapseStop      *time.Timer
 	autoCollapseGen       uint64
 	reconcileTimer        *time.Timer
@@ -258,6 +261,10 @@ func (p *Plugin) State() plugin.PluginState {
 
 func (p *Plugin) Activate() error {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
 	p.state = plugin.StateActive
 	p.cfg.Enabled = true
 	p.generation++
@@ -272,13 +279,39 @@ func (p *Plugin) Activate() error {
 		if snap.ConflictLevel == "confirmed" {
 			p.enterReadOnlyConflictLocked(snap)
 		} else {
-			p.startEventPump()
+			p.startEventPump(gen)
 			p.syncNativeController(gen, false)
 		}
 	}
 	p.resolveAXAsync(gen)
 	p.maybeCaptureIconsAsync(gen)
 	return nil
+}
+
+// ActiveEventPumpCount returns the exact number of currently running event pump goroutines.
+func (p *Plugin) ActiveEventPumpCount() int {
+	return int(p.activePumps.Load())
+}
+
+func cloneLiveItems(in []LiveMenuItem) []LiveMenuItem {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]LiveMenuItem, len(in))
+	for i := range in {
+		out[i] = in[i]
+		if len(in[i].PNGData) > 0 {
+			out[i].PNGData = slices.Clone(in[i].PNGData)
+		}
+	}
+	return out
+}
+
+func cloneLiveSnapshot(s LiveSnapshot) LiveSnapshot {
+	cp := s
+	cp.Items = cloneLiveItems(s.Items)
+	cp.ConflictManagers = slices.Clone(s.ConflictManagers)
+	return cp
 }
 
 func (p *Plugin) getTimings() (settleInterval, settleMaxWait, verifyDelay, collapseDelay time.Duration) {
@@ -342,7 +375,13 @@ func (p *Plugin) StartNativeController() {
 		p.enterReadOnlyConflictLocked(snap)
 		return
 	}
-	p.startEventPump()
+	p.mu.Lock()
+	stillValid := !p.closed && p.state == plugin.StateActive && p.cfg.Enabled && p.generation == gen && !p.readOnlyConflict
+	p.mu.Unlock()
+	if !stillValid {
+		return
+	}
+	p.startEventPump(gen)
 	p.syncNativeController(gen, false)
 
 	p.spawnSafe("startup-refresh", func() {
@@ -430,7 +469,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 
 	if enableNative {
 		if active && !readOnly {
-			p.startEventPump()
+			p.startEventPump(gen)
 			p.syncNativeController(gen, false)
 			if prev.Collapsed != next.Collapsed || prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
 				p.spawnSafe("apply-config-refresh", func() {
@@ -481,11 +520,18 @@ func (p *Plugin) Invoke(method string, _ []byte) ([]byte, error) {
 }
 
 func (p *Plugin) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 	return p.Deactivate()
 }
 
-func (p *Plugin) startEventPump() {
+func (p *Plugin) startEventPump(gen uint64) {
 	p.mu.Lock()
+	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict || (gen != 0 && gen != p.generation) {
+		p.mu.Unlock()
+		return
+	}
 	if p.eventPumpStop != nil {
 		p.mu.Unlock()
 		return
@@ -497,9 +543,11 @@ func (p *Plugin) startEventPump() {
 	doneCh := make(chan struct{})
 	p.eventPumpStop = stopCh
 	p.eventPumpDone = doneCh
+	p.activePumps.Add(1)
 	p.mu.Unlock()
 
 	go func() {
+		defer p.activePumps.Add(-1)
 		defer close(doneCh)
 		defer func() {
 			if r := recover(); r != nil {
@@ -732,7 +780,7 @@ func (p *Plugin) probeGeometryAndApply(gen uint64, allowStale bool) (LiveSnapsho
 	}
 
 	p.applyGeometrySnapshot(snap, gen, allowStale, time.Since(t0).Milliseconds())
-	return snap, nil
+	return cloneLiveSnapshot(snap), nil
 }
 
 // ApplyExternalSnapshotForTest allows unit tests to inject a snapshot with a specific generation to verify stale rejection.
@@ -741,6 +789,9 @@ func (p *Plugin) ApplyExternalSnapshotForTest(snap LiveSnapshot, gen uint64) boo
 }
 
 func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale bool, elapsedMs int64) bool {
+	// Deep-copy snapshot immediately so caller's snap, p.lastSnap, and p.liveItems
+	// never alias the same backing slice under concurrent AX/icon updates.
+	snap = cloneLiveSnapshot(snap)
 	// Classify zones from real boundary geometry.
 	for i := range snap.Items {
 		centerX := snap.Items[i].X + snap.Items[i].Width/2
@@ -759,7 +810,7 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 
 	p.bridgeError = ""
 	p.hasGeometry = true
-	p.lastSnap = snap
+	p.lastSnap = cloneLiveSnapshot(snap)
 	p.metrics.LastLayoutStableMs = elapsedMs
 
 	axJustGranted := !prevAXTrusted && snap.AccessibilityTrusted
@@ -798,14 +849,14 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 		}
 		if len(snap.Items[i].PNGData) == 0 {
 			if ic, ok := p.iconCache[wid]; ok && len(ic.PNGData) > 0 {
-				snap.Items[i].PNGData = ic.PNGData
+				snap.Items[i].PNGData = slices.Clone(ic.PNGData)
 				snap.Items[i].HasRealPixels = ic.HasRealPixels
 				snap.Items[i].PixelSource = ic.Source
 			}
 		}
 	}
 
-	p.liveItems = snap.Items
+	p.liveItems = cloneLiveItems(snap.Items)
 	if snap.ConflictLevel == "confirmed" {
 		p.readOnlyConflict = true
 		p.tuckBar.Open = false
@@ -994,12 +1045,14 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 		}
 		for wid, ic := range res.Icons {
 			if len(ic.PNGData) > 0 {
-				p.iconCache[wid] = ic
+				icCopy := ic
+				icCopy.PNGData = slices.Clone(ic.PNGData)
+				p.iconCache[wid] = icCopy
 			}
 		}
 		for i := range p.liveItems {
 			if ic, ok := res.Icons[p.liveItems[i].WindowID]; ok && len(ic.PNGData) > 0 {
-				p.liveItems[i].PNGData = ic.PNGData
+				p.liveItems[i].PNGData = slices.Clone(ic.PNGData)
 				p.liveItems[i].HasRealPixels = ic.HasRealPixels
 				p.liveItems[i].PixelSource = ic.Source
 			}
@@ -2012,7 +2065,7 @@ func (p *Plugin) Status() Status {
 	defer p.mu.Unlock()
 	health, healthMsg := p.computeHealthLocked()
 	tb := p.tuckBar
-	tb.Items = slices.Clone(p.tuckBar.Items)
+	tb.Items = cloneLiveItems(p.tuckBar.Items)
 	pendingIntents := p.pendingReconcileIntentsLocked()
 	var pendingNames []string
 	if len(pendingIntents) > 0 {
@@ -2039,7 +2092,7 @@ func (p *Plugin) Status() Status {
 		AlwaysVisible:         slices.Clone(p.cfg.AlwaysVisible),
 		HiddenItems:           slices.Clone(p.cfg.HiddenItems),
 		AlwaysHiddenItems:     slices.Clone(p.cfg.AlwaysHiddenItems),
-		LiveItems:             slices.Clone(p.liveItems),
+		LiveItems:             cloneLiveItems(p.liveItems),
 		Health:                health,
 		HealthMessage:         healthMsg,
 		ConflictLevel:         p.lastSnap.ConflictLevel,

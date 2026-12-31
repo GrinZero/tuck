@@ -20,6 +20,7 @@ extern void sc_tap_engine_stop(sc_tap_engine_t *eng);
 extern void sc_tap_engine_destroy(sc_tap_engine_t *eng);
 extern bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bool enable_live);
 extern NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active);
+extern bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *notify_ctx);
 
 static nsgo_nativeext_bytes_v1 str_bytes(const char *s) {
     nsgo_nativeext_bytes_v1 b;
@@ -53,8 +54,29 @@ typedef struct side_chord_plugin {
     atomic_bool active;
 } side_chord_plugin_t;
 
+/*
+ * Strict lock hierarchy (deadlock-free by construction):
+ *   1. g_plugin_lock: serializes plugin lifecycle & engine control (init/activate/deactivate/destroy/apply_config/get_status).
+ *      NEVER acquired by the event tap thread or on_live_action_notify!
+ *   2. eng->lock (inside event_tap.m): never held across pthread_join or dispatch_pending_notifies.
+ *   3. g_notify_lock (LEAF lock): ONLY protects {g_notify_enabled, g_notify_host}; never calls any function while held.
+ */
 static pthread_mutex_t g_plugin_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_notify_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_notify_enabled = false;
+static nsgo_nativeext_host_v1 g_notify_host;
 static side_chord_plugin_t g_plugin;
+
+static void set_notify_state(bool enabled, const nsgo_nativeext_host_v1 *host_opt) {
+    pthread_mutex_lock(&g_notify_lock);
+    g_notify_enabled = enabled;
+    if (host_opt) {
+        g_notify_host = *host_opt;
+    } else if (!enabled) {
+        g_notify_host.invoke_host = NULL;
+    }
+    pthread_mutex_unlock(&g_notify_lock);
+}
 
 static NSString *safe_utf8_string(const char *s, NSString *fallback) {
     if (!s) return fallback;
@@ -67,11 +89,12 @@ static void on_live_action_notify(const char *slot_name, const char *expr, const
     if (!p || !atomic_load(&p->active)) {
         return;
     }
-    pthread_mutex_lock(&g_plugin_lock);
-    nsgo_nativeext_host_v1 host = p->host;
-    bool is_active = atomic_load(&p->active);
-    pthread_mutex_unlock(&g_plugin_lock);
-    if (!is_active || !host.invoke_host) {
+    /* Leaf lock only: NEVER acquire g_plugin_lock here to prevent AB-BA deadlock with stop/join. */
+    pthread_mutex_lock(&g_notify_lock);
+    bool enabled = g_notify_enabled;
+    nsgo_nativeext_host_v1 host = g_notify_host;
+    pthread_mutex_unlock(&g_notify_lock);
+    if (!enabled || !atomic_load(&p->active) || !host.invoke_host) {
         return;
     }
     @autoreleasepool {
@@ -260,6 +283,7 @@ static nsgo_nativeext_status_t side_chord_init(
     }
     @autoreleasepool {
         @try {
+            set_notify_state(false, NULL);
             pthread_mutex_lock(&g_plugin_lock);
             sc_tap_engine_t *old_engine = g_plugin.engine;
             g_plugin.engine = NULL;
@@ -281,6 +305,7 @@ static nsgo_nativeext_status_t side_chord_init(
             g_plugin.live_requested = false;
             atomic_store(&g_plugin.active, false);
             g_plugin.engine = new_engine;
+            set_notify_state(false, host);
             pthread_mutex_unlock(&g_plugin_lock);
 
             *out_instance = 1;
@@ -330,6 +355,7 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
             }
             pthread_mutex_lock(&g_plugin_lock);
             g_plugin.meta_handle = reg.out_handle;
+            set_notify_state(true, &g_plugin.host);
             if (g_plugin.engine) {
                 (void)sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg, g_plugin.live_requested);
             }
@@ -337,6 +363,7 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
             return NSGO_NATIVEEXT_OK;
         } @catch (NSException *ex) {
             (void)ex;
+            set_notify_state(false, NULL);
             atomic_store(&g_plugin.active, false);
             return NSGO_NATIVEEXT_ERR_INTERNAL;
         }
@@ -349,9 +376,11 @@ static nsgo_nativeext_status_t side_chord_deactivate(nsgo_nativeext_handle_t ins
         @try {
             pthread_mutex_lock(&g_plugin_lock);
             atomic_store(&g_plugin.active, false);
+            set_notify_state(false, NULL);
             sc_tap_engine_t *eng = g_plugin.engine;
             g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
             if (eng) {
+                /* Safe: on_live_action_notify only uses leaf g_notify_lock, never g_plugin_lock. */
                 sc_tap_engine_stop(eng);
             }
             pthread_mutex_unlock(&g_plugin_lock);
@@ -369,6 +398,7 @@ static nsgo_nativeext_status_t side_chord_destroy(nsgo_nativeext_handle_t instan
         @try {
             pthread_mutex_lock(&g_plugin_lock);
             atomic_store(&g_plugin.active, false);
+            set_notify_state(false, NULL);
             sc_tap_engine_t *eng = g_plugin.engine;
             g_plugin.engine = NULL;
             g_plugin.host.invoke_host = NULL;
@@ -453,6 +483,22 @@ static nsgo_nativeext_status_t side_chord_invoke(
                     }
                 }
                 NSData *resp = handle_simulate_event(req);
+                return write_nsdata_out(resp, output);
+            }
+
+            if ([m isEqualToString:@"test_lock_order"]) {
+                /*
+                 * Deterministic dry-run AB-BA deadlock regression test (zero CGEventTap / CGEventPost):
+                 * holds g_plugin_lock (exact same lock state as side_chord_deactivate & apply_config)
+                 * while a background worker thread concurrently invokes on_live_action_notify(&g_plugin)
+                 * and is joined before returning.
+                 */
+                pthread_mutex_lock(&g_plugin_lock);
+                bool ok = sc_tap_engine_test_stop_with_notify(on_live_action_notify, &g_plugin);
+                pthread_mutex_unlock(&g_plugin_lock);
+                NSDictionary *res = @{@"ok": [NSNumber numberWithBool:ok ? YES : NO]};
+                NSData *resp = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil]
+                                   ?: [@"{\"ok\":false}" dataUsingEncoding:NSUTF8StringEncoding];
                 return write_nsdata_out(resp, output);
             }
 

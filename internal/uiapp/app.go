@@ -53,6 +53,7 @@ type Controller struct {
 	keepAwakePlugin *keepawake.Plugin
 
 	mu                 sync.Mutex
+	saveMu             sync.Mutex
 	dpiOpMu            sync.Mutex
 	appCfg             config.AppConfig
 	frontmostSnap      plugin.FrontmostSnapshot
@@ -61,6 +62,10 @@ type Controller struct {
 	nativeStartTimer   *time.Timer
 	trayGraceTimer     *time.Timer
 	pendingSaveCfg     *config.AppConfig
+	saveSeq            uint64
+	pendingSaveSeq     uint64
+	lastWrittenSeq     uint64
+	saveWG             sync.WaitGroup
 	pinWindows         map[string]*core.Window
 	nativePinIDs       map[string]bool
 	overlayWin         *core.Window
@@ -526,18 +531,10 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	})
 
 	cx.Cleanup(func() {
-		c.closed.Store(true)
-		c.dpiRestoreGen.Add(1)
-		c.dpiStopOnce.Do(func() { close(c.dpiStopCh) })
-		stopPollOnce.Do(func() { close(stopPoll) })
-		if stopCapturePoll != nil {
-			stopCapturePoll()
-		}
-		if !opts.SkipTray {
-			sysbridge.CaptureOverlayClose()
-			sysbridge.PinCloseAll()
-		}
+		// Mark closed under c.mu BEFORE stopping timers and waiting on saveWG so no
+		// debounced save callback can call saveWG.Add(1) after this critical section.
 		c.mu.Lock()
+		c.closed.Store(true)
 		if c.nativeStartTimer != nil {
 			c.nativeStartTimer.Stop()
 			c.nativeStartTimer = nil
@@ -555,7 +552,9 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			c.saveTimer = nil
 		}
 		pendingCfg := c.pendingSaveCfg
+		pendingSeq := c.pendingSaveSeq
 		c.pendingSaveCfg = nil
+		c.pendingSaveSeq = 0
 		wins := make([]*core.Window, 0, len(c.pinWindows))
 		for _, w := range c.pinWindows {
 			wins = append(wins, w)
@@ -567,8 +566,38 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.tuckBarPanel = nil
 		c.mu.Unlock()
 
+		c.dpiRestoreGen.Add(1)
+		c.dpiStopOnce.Do(func() { close(c.dpiStopCh) })
+		stopPollOnce.Do(func() { close(stopPoll) })
+		if stopCapturePoll != nil {
+			stopCapturePoll()
+		}
+		if !opts.SkipTray {
+			sysbridge.CaptureOverlayClose()
+			sysbridge.PinCloseAll()
+		}
+
+		// Wait for any already-running debounced save goroutine before flushing the
+		// latest pending snapshot so shutdown never drops or reorders config writes.
+		c.saveWG.Wait()
 		if pendingCfg != nil {
-			_ = config.SaveAtomic(c.opts.ConfigPath, *pendingCfg)
+			c.saveMu.Lock()
+			c.mu.Lock()
+			shouldWrite := pendingSeq > c.lastWrittenSeq
+			c.mu.Unlock()
+			if shouldWrite {
+				if err := config.SaveAtomic(c.opts.ConfigPath, *pendingCfg); err == nil {
+					if c.watcher != nil {
+						c.watcher.MarkSaved(*pendingCfg)
+					}
+					c.mu.Lock()
+					if pendingSeq > c.lastWrittenSeq {
+						c.lastWrittenSeq = pendingSeq
+					}
+					c.mu.Unlock()
+				}
+			}
+			c.saveMu.Unlock()
 		}
 		for _, w := range wins {
 			if w != nil {
@@ -1514,10 +1543,7 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 		}
 	}
 	c.KeepAwakeConfig.Set(kc)
-	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfgCopy)
-	}
+	c.saveConfigSync(cfgCopy)
 	c.appendLog(fmt.Sprintf("已开启防休眠（%s）", keepAwakeDurationLabel(minutes)))
 }
 
@@ -1543,10 +1569,7 @@ func (c *Controller) StopKeepAwake() {
 	c.mu.Unlock()
 
 	c.KeepAwakeConfig.Set(kc)
-	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfgCopy)
-	}
+	c.saveConfigSync(cfgCopy)
 	c.appendLog("已停止防休眠并释放 IOKit 电源断言")
 }
 
@@ -1568,10 +1591,7 @@ func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig),
 		_ = c.keepAwakePlugin.ApplyConfig(raw)
 		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
 	}
-	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfgCopy)
-	}
+	c.saveConfigSync(cfgCopy)
 	c.appendLog(note)
 }
 
@@ -2138,6 +2158,9 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 
 // ToggleDPIAutoApply updates whether Tuck reapplies saved DPI preferences on startup.
 func (c *Controller) ToggleDPIAutoApply(enable bool) {
+	if !enable {
+		c.dpiRestoreGen.Add(1)
+	}
 	c.mu.Lock()
 	md := c.appCfg.MouseDPI()
 	md.AutoApplyOnLaunch = enable
@@ -2150,6 +2173,9 @@ func (c *Controller) ToggleDPIAutoApply(enable bool) {
 
 // ToggleDPIAutoRestore updates whether Tuck automatically replays saved DPI on Bluetooth/HID reconnect & wake.
 func (c *Controller) ToggleDPIAutoRestore(enable bool) {
+	if !enable {
+		c.dpiRestoreGen.Add(1)
+	}
 	c.mu.Lock()
 	md := c.appCfg.MouseDPI()
 	md.AutoRestoreOnReconnect = enable
@@ -2556,39 +2582,103 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appendLog("检测到配置文件变更，已自动热更新")
 }
 
-func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
+// saveConfigSync cancels any pending debounced snapshot, invalidates older in-flight timer
+// writes via saveSeq, and atomically persists cfg under saveMu.
+func (c *Controller) saveConfigSync(cfg config.AppConfig) {
 	cfgSnap := cfg.Clone()
-	if c.opts.SkipTray {
-		if err := config.SaveAtomic(c.opts.ConfigPath, cfgSnap); err == nil && c.watcher != nil {
+	c.mu.Lock()
+	c.saveSeq++
+	mySeq := c.saveSeq
+	if c.saveTimer != nil {
+		c.saveTimer.Stop()
+		c.saveTimer = nil
+	}
+	c.pendingSaveCfg = nil
+	c.pendingSaveSeq = 0
+	c.mu.Unlock()
+
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	c.mu.Lock()
+	stale := mySeq < c.saveSeq || mySeq <= c.lastWrittenSeq
+	c.mu.Unlock()
+	if stale {
+		return
+	}
+	if err := config.SaveAtomic(c.opts.ConfigPath, cfgSnap); err == nil {
+		if c.watcher != nil {
 			c.watcher.MarkSaved(cfgSnap)
 		}
+		c.mu.Lock()
+		if mySeq > c.lastWrittenSeq {
+			c.lastWrittenSeq = mySeq
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
+	cfgSnap := cfg.Clone()
+	useDebounce := !c.opts.SkipTray || c.opts.EnableSaveDebounce || c.opts.SaveDebounce > 0
+	if !useDebounce {
+		c.saveConfigSync(cfgSnap)
 		return
+	}
+	delay := 220 * time.Millisecond
+	if c.opts.SaveDebounce > 0 {
+		delay = c.opts.SaveDebounce
 	}
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
 		return
 	}
+	c.saveSeq++
+	mySeq := c.saveSeq
 	c.pendingSaveCfg = &cfgSnap
+	c.pendingSaveSeq = mySeq
 	if c.saveTimer != nil {
 		c.saveTimer.Stop()
 	}
-	c.saveTimer = time.AfterFunc(220*time.Millisecond, func() {
+	c.saveTimer = time.AfterFunc(delay, func() {
 		defer func() {
 			if r := recover(); r != nil {
 				fmt.Fprintf(os.Stderr, "[tuck] config save timer recovered panic: %v\n", r)
 			}
 		}()
 		c.mu.Lock()
-		toSave := c.pendingSaveCfg
-		c.pendingSaveCfg = nil
-		c.saveTimer = nil
-		c.mu.Unlock()
-		if toSave == nil {
+		if c.closed.Load() || c.pendingSaveCfg == nil || c.pendingSaveSeq != mySeq {
+			c.mu.Unlock()
 			return
 		}
-		if err := config.SaveAtomic(c.opts.ConfigPath, *toSave); err == nil && c.watcher != nil {
-			c.watcher.MarkSaved(*toSave)
+		toSave := c.pendingSaveCfg
+		toSeq := c.pendingSaveSeq
+		c.pendingSaveCfg = nil
+		c.pendingSaveSeq = 0
+		c.saveTimer = nil
+		c.saveWG.Add(1)
+		c.mu.Unlock()
+
+		defer c.saveWG.Done()
+		c.saveMu.Lock()
+		defer c.saveMu.Unlock()
+		// Re-check sequence under saveMu so a newer sync save can NEVER be overwritten
+		// by an already-fired older debounced timer snapshot.
+		c.mu.Lock()
+		stale := toSeq < c.saveSeq || toSeq <= c.lastWrittenSeq
+		c.mu.Unlock()
+		if stale {
+			return
+		}
+		if err := config.SaveAtomic(c.opts.ConfigPath, *toSave); err == nil {
+			if c.watcher != nil {
+				c.watcher.MarkSaved(*toSave)
+			}
+			c.mu.Lock()
+			if toSeq > c.lastWrittenSeq {
+				c.lastWrittenSeq = toSeq
+			}
+			c.mu.Unlock()
 		}
 	})
 	c.mu.Unlock()

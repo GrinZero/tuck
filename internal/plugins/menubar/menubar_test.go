@@ -26,6 +26,7 @@ type fakeBackend struct {
 	captureCalls [][]uint32
 	clearCacheN  int
 	onDrag       func(attempt int, call dragCall, snap *menubar.LiveSnapshot) error
+	onProbe      func()
 	mouseInBar   bool
 	userIdleMs   int
 	dragAttempt  int
@@ -97,6 +98,12 @@ func (m *fakeBackend) SetController(state menubar.ControllerState) error {
 }
 
 func (m *fakeBackend) ProbeGeometry() (menubar.LiveSnapshot, error) {
+	m.mu.Lock()
+	cb := m.onProbe
+	m.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.probeErr != nil {
@@ -1060,8 +1067,9 @@ func TestEventPumpConflictReadOnlyNoSelfDeadlock(t *testing.T) {
 	if err := p.Activate(); err != nil {
 		t.Fatalf("Activate: %v", err)
 	}
-	if p.Status().ReadOnlyConflict {
-		t.Fatalf("expected normal running state before conflict starts")
+	if p.Status().ReadOnlyConflict || p.ActiveEventPumpCount() != 1 {
+		t.Fatalf("expected normal running state with 1 active event pump before conflict, readOnly=%v pumps=%d",
+			p.Status().ReadOnlyConflict, p.ActiveEventPumpCount())
 	}
 
 	// Simulate Ice launching while Tuck is running -> native side pushes layout_changed on eventPump goroutine.
@@ -1076,15 +1084,18 @@ func TestEventPumpConflictReadOnlyNoSelfDeadlock(t *testing.T) {
 
 	fb.eventCh <- menubar.NativeEvent{Type: "layout_changed", Source: "app_launch"}
 
+	// Deterministically wait for BOTH ReadOnlyConflict AND actual event pump goroutine exit (ActiveEventPumpCount == 0)!
+	// Under the old self-deadlock bug, ActiveEventPumpCount stayed 1 forever because the pump goroutine hung on <-doneCh.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if p.Status().ReadOnlyConflict {
+		if p.Status().ReadOnlyConflict && p.ActiveEventPumpCount() == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if st := p.Status(); !st.ReadOnlyConflict || st.Health != menubar.HealthManagerConflict {
-		t.Fatalf("expected ReadOnlyConflict via eventPump layout_changed without deadlock, got readOnly=%v health=%q", st.ReadOnlyConflict, st.Health)
+	if st := p.Status(); !st.ReadOnlyConflict || st.Health != menubar.HealthManagerConflict || p.ActiveEventPumpCount() != 0 {
+		t.Fatalf("DEADLOCK REGRESSION: expected ReadOnlyConflict AND event pump exited (pumps=0), got readOnly=%v health=%q pumps=%d",
+			st.ReadOnlyConflict, st.Health, p.ActiveEventPumpCount())
 	}
 
 	// Deactivate + Close MUST drain cleanly within 2s (no hang on old event pump goroutine).
@@ -1098,6 +1109,98 @@ func TestEventPumpConflictReadOnlyNoSelfDeadlock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("DEADLOCK REGRESSION: Close() hung after eventPump-triggered conflict read-only transition")
 	}
+}
+
+func TestSlowProbeCloseNeverResurrectsEventPumpAndNoSliceRace(t *testing.T) {
+	// 1. Slow ProbeGeometry in StartNativeController racing with Close() MUST NOT resurrect a zombie event pump.
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker::Item-0::#0", WindowID: 921, Owner: "Docker", X: 1080, Width: 34, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var probeOnce sync.Once
+	fb.onProbe = func() {
+		probeOnce.Do(func() {
+			close(probeEntered)
+			<-releaseProbe
+		})
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetDeferNativeStart(true)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+
+	startDone := make(chan struct{})
+	go func() {
+		_ = p.Activate()
+		p.StartNativeController()
+		close(startDone)
+	}()
+
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow ProbeGeometry")
+	}
+
+	// Close while slow ProbeGeometry is in-flight, then unblock the probe.
+	_ = p.Close()
+	close(releaseProbe)
+
+	select {
+	case <-startDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StartNativeController to return")
+	}
+	if pumps := p.ActiveEventPumpCount(); pumps != 0 {
+		t.Fatalf("RESURRECTION BUG: event pump resurrected after Close() during slow ProbeGeometry (pumps=%d)", pumps)
+	}
+
+	// 2. Concurrent ExecuteMoveIntent + AX resolution + icon capture + Status() under -race (no aliased slice race).
+	fb2 := newFakeBackend(snap)
+	fb2.axIdentities[921] = menubar.AXIdentity{PID: 123, AppName: "Docker Desktop", BundleID: "com.docker.docker", Title: "2"}
+	fb2.icons[921] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47}, HasRealPixels: true, Source: "live"}
+	p2 := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb2)
+	p2.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p2.Close() }()
+	_ = p2.Activate()
+	p2.SetPreviewVisible(true)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				if (id+i)%2 == 0 {
+					_ = p2.RefreshLiveItems()
+				} else {
+					_, _ = p2.ExecuteMoveIntent(menubar.MoveIntent{
+						ItemKey:       "com.docker::Item-0::#0",
+						WindowID:      921,
+						TargetSection: menubar.SectionHidden,
+					})
+				}
+				_ = p2.Status()
+			}
+		}(g)
+	}
+	wg.Wait()
 }
 
 func TestMenuBarConcurrentStateAndPanickingCallbacksRace(t *testing.T) {

@@ -179,6 +179,17 @@ func TestParseGLBMalformedInputsNeverPanic(t *testing.T) {
 			}`), make([]byte, 64)),
 		},
 		{
+			"mul_overflow_stride_1_shl_62",
+			makeTestGLB([]byte(`{
+				"bufferViews":[{"byteOffset":0,"byteLength":64,"byteStride":4611686018427387904}],
+				"accessors":[
+					{"bufferView":0,"componentType":5126,"count":5,"type":"VEC3"},
+					{"bufferView":0,"componentType":5125,"count":3,"type":"SCALAR"}
+				],
+				"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0},"indices":1}]}]
+			}`), make([]byte, 64)),
+		},
+		{
 			"out_of_bounds_vertex_index",
 			makeTestGLB([]byte(`{
 				"bufferViews":[{"byteOffset":0,"byteLength":36},{"byteOffset":36,"byteLength":12}],

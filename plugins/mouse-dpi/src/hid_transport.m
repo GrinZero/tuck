@@ -848,7 +848,9 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
     pthread_mutex_lock(&g_hid_io_lock);
     IOHIDManagerRef mgr = NULL;
     BOOL mgrOpen = NO;
+    CFSetRef devsSet = NULL;
     IOHIDDeviceRef chosenDev = NULL;
+    IOHIDDeviceRef fallbackDev = NULL;
     BOOL devOpen = NO;
     BOOL sessionAttached = NO;
     @autoreleasepool {
@@ -893,61 +895,78 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             }
             mgrOpen = YES;
 
-            NSSet *devs = (__bridge_transfer NSSet *)IOHIDManagerCopyDevices(mgr);
+            /* Hold explicit CFSetRef lifetime until CFRetain(chosenDev/fallbackDev) completes (immune to ARC -O2 early release). */
+            devsSet = IOHIDManagerCopyDevices(mgr);
             uint8_t chosenIdx = HIDPP_DEV_DIRECT;
 
-            /* Prefer exact device_key match; if empty, prefer ERGO M575 then first HID++ device. */
-            NSMutableArray<NSValue *> *candidates = [NSMutableArray array];
-            for (id obj in devs) {
-                IOHIDDeviceRef dev = (__bridge IOHIDDeviceRef)obj;
-                BOOL isBle = NO;
-                if (!device_has_hidpp_channel(dev, &isBle)) continue;
+            /* Prefer exact device_key match; if empty, prefer ERGO M575 then first retained HID++ device. */
+            if (devsSet) {
+                CFIndex devCount = CFSetGetCount(devsSet);
+                if (devCount > 0) {
+                    const void **devVals = (const void **)calloc((size_t)devCount, sizeof(void *));
+                    if (devVals) {
+                        CFSetGetValues(devsSet, devVals);
+                        for (CFIndex i = 0; i < devCount; i++) {
+                            IOHIDDeviceRef dev = (IOHIDDeviceRef)devVals[i];
+                            if (!dev) continue;
+                            BOOL isBle = NO;
+                            if (!device_has_hidpp_channel(dev, &isBle)) continue;
 
-                int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
-                int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
-                int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
-                NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
-                NSString *devKey = make_device_key(vid, pid, serial, loc);
-                NSString *modelKey = [NSString stringWithFormat:@"%04llX:%04llX",
-                                      (unsigned long long)vid, (unsigned long long)pid];
+                            int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
+                            int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
+                            int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
+                            NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
+                            NSString *devKey = make_device_key(vid, pid, serial, loc);
+                            NSString *modelKey = [NSString stringWithFormat:@"%04llX:%04llX",
+                                                  (unsigned long long)vid, (unsigned long long)pid];
 
-                if (targetDeviceKey.length > 0) {
-                    if ([targetDeviceKey isEqualToString:devKey] || [targetDeviceKey isEqualToString:modelKey]) {
-                        chosenDev = (IOHIDDeviceRef)CFRetain(dev);
-                        chosenIdx = HIDPP_DEV_DIRECT;
-                        break;
-                    }
-                    if ([targetDeviceKey hasPrefix:[devKey stringByAppendingString:@":slot"]]) {
-                        NSString *suffix = [targetDeviceKey substringFromIndex:devKey.length + 5];
-                        int slot = [suffix intValue];
-                        if (slot >= 1 && slot <= 6) {
-                            chosenDev = (IOHIDDeviceRef)CFRetain(dev);
-                            chosenIdx = (uint8_t)slot;
-                            break;
+                            if (targetDeviceKey.length > 0) {
+                                if ([targetDeviceKey isEqualToString:devKey] || [targetDeviceKey isEqualToString:modelKey]) {
+                                    chosenDev = (IOHIDDeviceRef)CFRetain(dev);
+                                    chosenIdx = HIDPP_DEV_DIRECT;
+                                    break;
+                                }
+                                if ([targetDeviceKey hasPrefix:[devKey stringByAppendingString:@":slot"]]) {
+                                    NSString *suffix = [targetDeviceKey substringFromIndex:devKey.length + 5];
+                                    int slot = [suffix intValue];
+                                    if (slot >= 1 && slot <= 6) {
+                                        chosenDev = (IOHIDDeviceRef)CFRetain(dev);
+                                        chosenIdx = (uint8_t)slot;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                NSString *prod = hid_prop_string(dev, CFSTR(kIOHIDProductKey));
+                                BOOL isM575 = (vid == 0x046D && pid == 0xB027) ||
+                                              ([prod rangeOfString:@"M575" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                                if (isM575) {
+                                    chosenDev = (IOHIDDeviceRef)CFRetain(dev);
+                                    chosenIdx = HIDPP_DEV_DIRECT;
+                                    break;
+                                }
+                                if (!fallbackDev) {
+                                    fallbackDev = (IOHIDDeviceRef)CFRetain(dev);
+                                }
+                            }
                         }
+                        free(devVals);
                     }
-                } else {
-                    NSString *prod = hid_prop_string(dev, CFSTR(kIOHIDProductKey));
-                    BOOL isM575 = (vid == 0x046D && pid == 0xB027) ||
-                                  ([prod rangeOfString:@"M575" options:NSCaseInsensitiveSearch].location != NSNotFound);
-                    if (isM575) {
-                        chosenDev = (IOHIDDeviceRef)CFRetain(dev);
-                        chosenIdx = HIDPP_DEV_DIRECT;
-                        break;
-                    }
-                    [candidates addObject:[NSValue valueWithPointer:dev]];
                 }
             }
 
-            if (!chosenDev && targetDeviceKey.length == 0 && candidates.count > 0) {
-                IOHIDDeviceRef firstCand = (IOHIDDeviceRef)candidates[0].pointerValue;
-                if (firstCand) {
-                    chosenDev = (IOHIDDeviceRef)CFRetain(firstCand);
-                    chosenIdx = HIDPP_DEV_DIRECT;
-                }
+            if (!chosenDev && targetDeviceKey.length == 0 && fallbackDev) {
+                chosenDev = fallbackDev;
+                fallbackDev = NULL;
+                chosenIdx = HIDPP_DEV_DIRECT;
             }
-            /* Keep devs alive until CFRetain(chosenDev) completes above under ARC -O2. */
-            (void)devs;
+            if (fallbackDev) {
+                CFRelease(fallbackDev);
+                fallbackDev = NULL;
+            }
+            if (devsSet) {
+                CFRelease(devsSet);
+                devsSet = NULL;
+            }
 
             if (!chosenDev) {
                 BOOL permDenied = (access == kIOHIDAccessTypeDenied);
@@ -1106,6 +1125,14 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
                 @"error": ex.reason ?: @"HID DPI write exception"
             };
         } @finally {
+            if (fallbackDev) {
+                CFRelease(fallbackDev);
+                fallbackDev = NULL;
+            }
+            if (devsSet) {
+                CFRelease(devsSet);
+                devsSet = NULL;
+            }
             if (chosenDev) {
                 if (sessionAttached) {
                     hidpp_session_detach(chosenDev);

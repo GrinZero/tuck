@@ -485,7 +485,28 @@ static NSArray<TuckSnapWinInfo *> *tuckCollectSnapWindowsForScreen(NSScreen *scr
 // Shared CoreGraphics Annotation Renderer (Used for BOTH Live View & Retina Export!)
 // =========================================================================
 
-static void tuckDrawMosaicInContext(
+static CGFloat tuckAdaptiveMosaicStep(CGFloat width, CGFloat height, CGFloat requestedStep) {
+    CGFloat step = isfinite(requestedStep) ? fmax(6.0, round(requestedStep)) : 10.0;
+    if (!isfinite(width) || !isfinite(height) || width <= 0.0 || height <= 0.0) {
+        return step;
+    }
+    const double kMaxBlocks = 65536.0;
+    double cols = ceil((double)width / (double)step);
+    double rows = ceil((double)height / (double)step);
+    if (cols * rows > kMaxBlocks) {
+        double area = (double)width * (double)height;
+        double est = ceil(sqrt(area / 60000.0));
+        if (isfinite(est) && est > (double)step) {
+            step = (CGFloat)est;
+        }
+        while (ceil((double)width / (double)step) * ceil((double)height / (double)step) > kMaxBlocks) {
+            step = ceil(step * 1.05 + 1.0);
+        }
+    }
+    return step;
+}
+
+static size_t tuckDrawMosaicInContext(
     CGContextRef ctx,
     const uint8_t *rgbaPixels,
     size_t pixelW,
@@ -494,23 +515,29 @@ static void tuckDrawMosaicInContext(
     CGFloat backingScale,
     CGRect localRect, // in flipped view coordinates (or offset-adjusted coordinates)
     CGPoint originShift, // 0 for live view, selRect.origin for cropped export
-    CGFloat blockPt
+    CGFloat blockPt,
+    CGFloat *outEffectiveStep
 ) {
-    if (!ctx || !rgbaPixels || pixelW == 0 || pixelH == 0 || bytesPerRow < pixelW * 4) return;
-    if (!isfinite(backingScale) || backingScale <= 0.0) return;
+    if (!ctx || !rgbaPixels || pixelW == 0 || pixelH == 0 || bytesPerRow < pixelW * 4) return 0;
+    if (!isfinite(backingScale) || backingScale <= 0.0) return 0;
     if (!isfinite(localRect.origin.x) || !isfinite(localRect.origin.y) ||
-        !isfinite(localRect.size.width) || !isfinite(localRect.size.height)) return;
+        !isfinite(localRect.size.width) || !isfinite(localRect.size.height)) return 0;
     CGFloat x0 = floor(localRect.origin.x);
     CGFloat y0 = floor(localRect.origin.y);
     CGFloat x1 = ceil(CGRectGetMaxX(localRect));
     CGFloat y1 = ceil(CGRectGetMaxY(localRect));
-    if (x1 <= x0 || y1 <= y0) return;
-    CGFloat step = isfinite(blockPt) ? fmax(6.0, round(blockPt)) : 10.0;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    // Adaptively scale block size for 6K/huge selections so 100% of the rect is always redacted
+    // without ever returning early and leaving unredacted source pixels exposed.
+    CGFloat step = tuckAdaptiveMosaicStep(x1 - x0, y1 - y0, blockPt);
+    if (outEffectiveStep) {
+        *outEffectiveStep = step;
+    }
     size_t blocksDrawn = 0;
 
     for (CGFloat by = y0; by < y1; by += step) {
         for (CGFloat bx = x0; bx < x1; bx += step) {
-            if (++blocksDrawn > 65536) return;
+            blocksDrawn++;
             CGFloat bw = fmin(step, x1 - bx);
             CGFloat bh = fmin(step, y1 - by);
             CGFloat sampleX = (bx + originShift.x + bw * 0.5) * backingScale;
@@ -522,8 +549,10 @@ static void tuckDrawMosaicInContext(
             int py1 = (int)fmax(py0 + 1, fmin((double)pixelH, ceil((by + originShift.y + bh) * backingScale)));
 
             uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
-            int strideX = (px1 - px0 > 12) ? 2 : 1;
-            int strideY = (py1 - py0 > 12) ? 2 : 1;
+            // Use exact full-pixel box averaging up to 64px blocks (covers all 1x/2x 6K adaptive blocks
+            // without 2x aliasing on 1px fine patterns/text), and coprime odd stride 3 for giant brushes.
+            int strideX = (px1 - px0 > 64) ? 3 : 1;
+            int strideY = (py1 - py0 > 64) ? 3 : 1;
             for (int py = py0; py < py1; py += strideY) {
                 const uint8_t *row = rgbaPixels + (size_t)py * bytesPerRow;
                 for (int px = px0; px < px1; px += strideX) {
@@ -546,6 +575,98 @@ static void tuckDrawMosaicInContext(
                 (CGFloat)(sb / cnt) / 255.0,
                 1.0);
             CGContextFillRect(ctx, CGRectMake(bx, by, bw + 0.5, bh + 0.5));
+        }
+    }
+    return blocksDrawn;
+}
+
+// Pure off-screen verification helper used by regression tests to prove 6K / large-selection
+// mosaic redaction covers 100% of pixels (top, middle, and bottom-right) with zero unredacted leaks.
+char *tuck_capture_verify_mosaic_coverage_json(int32_t logical_w, int32_t logical_h, double block_pt) {
+    @autoreleasepool {
+        uint8_t *srcPixels = NULL;
+        uint8_t *dstPixels = NULL;
+        CGColorSpaceRef cs = NULL;
+        CGContextRef ctx = NULL;
+        @try {
+            if (logical_w < 16 || logical_h < 16 || logical_w > 8192 || logical_h > 8192) {
+                return strdup("{\"ok\":false,\"error\":\"invalid dimensions\"}");
+            }
+            size_t w = (size_t)logical_w;
+            size_t h = (size_t)logical_h;
+            size_t bpr = w * 4;
+            srcPixels = (uint8_t *)malloc(h * bpr);
+            dstPixels = (uint8_t *)malloc(h * bpr);
+            if (!srcPixels || !dstPixels) {
+                return strdup("{\"ok\":false,\"error\":\"alloc failed\"}");
+            }
+            // High-contrast 1px black/white checkerboard in srcPixels (0 or 255 grayscale);
+            // initialize dstPixels to vivid magenta sentinel (255,0,255) so ANY untouched pixel
+            // AND any un-averaged 0/255 aliased pixel is immediately flagged as unredacted.
+            for (size_t y = 0; y < h; y++) {
+                uint8_t *srow = srcPixels + y * bpr;
+                uint8_t *drow = dstPixels + y * bpr;
+                for (size_t x = 0; x < w; x++) {
+                    uint8_t v = ((x + y) & 1) ? 255 : 0;
+                    srow[x * 4 + 0] = v; srow[x * 4 + 1] = v; srow[x * 4 + 2] = v; srow[x * 4 + 3] = 255;
+                    drow[x * 4 + 0] = 255; drow[x * 4 + 1] = 0; drow[x * 4 + 2] = 255; drow[x * 4 + 3] = 255;
+                }
+            }
+            cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            ctx = CGBitmapContextCreate(dstPixels, w, h, 8, bpr, cs,
+                                        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            if (!ctx) {
+                return strdup("{\"ok\":false,\"error\":\"CGBitmapContextCreate failed\"}");
+            }
+            CGContextTranslateCTM(ctx, 0, (CGFloat)h);
+            CGContextScaleCTM(ctx, 1.0, -1.0);
+
+            CGFloat effStep = 0;
+            size_t blocks = tuckDrawMosaicInContext(
+                ctx, srcPixels, w, h, bpr, 1.0,
+                CGRectMake(0, 0, (CGFloat)w, (CGFloat)h),
+                CGPointZero, (CGFloat)block_pt, &effStep
+            );
+
+            size_t unredacted = 0;
+            for (size_t y = 0; y < h; y++) {
+                const uint8_t *drow = dstPixels + y * bpr;
+                for (size_t x = 0; x < w; x++) {
+                    uint8_t r = drow[x * 4 + 0];
+                    uint8_t g = drow[x * 4 + 1];
+                    uint8_t b = drow[x * 4 + 2];
+                    BOOL sentinelLeft = (r == 255 && g == 0 && b == 255);
+                    if (sentinelLeft || r == 0 || r == 255) {
+                        unredacted++;
+                    }
+                }
+            }
+            const uint8_t *brPx = dstPixels + (h - 1) * bpr + (w - 1) * 4;
+            BOOL bottomRightRedacted = !(brPx[0] == 255 && brPx[1] == 0 && brPx[2] == 255) &&
+                                       (brPx[0] > 32 && brPx[0] < 224);
+            BOOL ok = (unredacted == 0 && bottomRightRedacted && blocks > 0 && blocks <= 65536);
+            NSDictionary *resp = @{
+                @"ok": [NSNumber numberWithBool:ok],
+                @"width": @(logical_w),
+                @"height": @(logical_h),
+                @"effective_step": @(effStep),
+                @"blocks_drawn": @((unsigned long long)blocks),
+                @"unredacted_pixels": @((unsigned long long)unredacted),
+                @"bottom_right_redacted": [NSNumber numberWithBool:bottomRightRedacted],
+            };
+            NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            if (!json) return strdup("{\"ok\":false,\"error\":\"json encode failed\"}");
+            NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+            const char *cstr = str ? str.UTF8String : NULL;
+            return strdup(cstr ?: "{\"ok\":false}");
+        } @catch (NSException *ex) {
+            (void)ex;
+            return strdup("{\"ok\":false,\"error\":\"exception\"}");
+        } @finally {
+            if (ctx) CGContextRelease(ctx);
+            if (cs) CGColorSpaceRelease(cs);
+            if (dstPixels) free(dstPixels);
+            if (srcPixels) free(srcPixels);
         }
     }
 }
@@ -576,7 +697,7 @@ static void tuckDrawSingleAnnotation(
 
     if ([a.tool isEqualToString:@"mosaic"]) {
         CGRect mr = CGRectMake(fmin(p0.x, p1.x), fmin(p0.y, p1.y), fabs(p1.x - p0.x), fabs(p1.y - p0.y));
-        tuckDrawMosaicInContext(ctx, rgbaPixels, pixelW, pixelH, bytesPerRow, backingScale, mr, originShift, fmax(8.0, sw * 2.8));
+        tuckDrawMosaicInContext(ctx, rgbaPixels, pixelW, pixelH, bytesPerRow, backingScale, mr, originShift, fmax(8.0, sw * 2.8), NULL);
     } else if ([a.tool isEqualToString:@"rect"]) {
         CGRect rr = CGRectMake(fmin(p0.x, p1.x), fmin(p0.y, p1.y), fabs(p1.x - p0.x), fabs(p1.y - p0.y));
         if (rr.size.width >= 1 && rr.size.height >= 1) {
@@ -2507,12 +2628,15 @@ static void tuckDrawSingleAnnotation(
 }
 @end
 
-// Global active overlay state
+// Global active overlay state (main-thread fields + atomic generation/cancellation tokens)
 static TuckCaptureOverlayWindow *gActiveOverlayWin = nil;
 static TuckCaptureOverlayView *gActiveOverlayView = nil;
 static BOOL gCaptureStarting = NO;
+static uint64_t gActiveSessionGen = 0;
+static uint64_t gActiveSessionCancelSnap = 0;
 static atomic_bool gCaptureOverlayActive = false;
-static atomic_uint_fast64_t gCaptureStartGen = 0;
+static atomic_uint_fast64_t gCaptureCancelGen = 0;
+static atomic_uint_fast64_t gCaptureSessionSeq = 0;
 
 int32_t tuck_capture_overlay_start(
     int32_t direct_pin,
@@ -2525,15 +2649,23 @@ int32_t tuck_capture_overlay_start(
     @autoreleasepool {
         NSString *toolStr = (default_tool ? [NSString stringWithUTF8String:default_tool] : nil) ?: @"arrow";
         NSString *colorStr = (default_color ? [NSString stringWithUTF8String:default_color] : nil) ?: @"#FF5C72";
+        // Capture cancel generation synchronously BEFORE dispatching to main queue so an immediate
+        // tuck_capture_overlay_close() always cancels this queued start deterministically.
+        uint64_t cancelSnap = atomic_load(&gCaptureCancelGen);
 
         dispatch_block_t startWork = ^{
             @autoreleasepool {
                 @try {
+                    if (atomic_load(&gCaptureCancelGen) != cancelSnap) {
+                        return;
+                    }
                     if (NSApp == nil || gActiveOverlayWin != nil || gCaptureStarting) {
                         return;
                     }
                     gCaptureStarting = YES;
-                    uint64_t myGen = atomic_fetch_add(&gCaptureStartGen, 1) + 1;
+                    uint64_t sessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
+                    gActiveSessionGen = sessionGen;
+                    gActiveSessionCancelSnap = cancelSnap;
                     atomic_store(&gCaptureOverlayActive, true);
                     NSScreen *screen = tuckScreenUnderMouse();
                     if (!screen) {
@@ -2560,12 +2692,15 @@ int32_t tuck_capture_overlay_start(
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 @autoreleasepool {
                                     @try {
-                                        gCaptureStarting = NO;
-                                        if (atomic_load(&gCaptureStartGen) != myGen || NSApp == nil) {
+                                        // Stale/cancelled callback: release image and return WITHOUT mutating
+                                        // gCaptureStarting or gCaptureOverlayActive of any newer session!
+                                        if (atomic_load(&gCaptureCancelGen) != cancelSnap ||
+                                            gActiveSessionGen != sessionGen ||
+                                            NSApp == nil) {
                                             if (frozen) CGImageRelease(frozen);
-                                            atomic_store(&gCaptureOverlayActive, false);
                                             return;
                                         }
+                                        gCaptureStarting = NO;
                                         if (!frozen) {
                                             atomic_store(&gCaptureOverlayActive, false);
                                             if (@available(macOS 10.15, *)) {
@@ -2622,10 +2757,13 @@ int32_t tuck_capture_overlay_start(
                                         view.preferredTool = toolStr.length > 0 ? toolStr : @"arrow";
                                         view.colorHex = colorStr.length > 0 ? colorStr : @"#FF5C72";
                                         view.strokeIndex = (default_stroke >= 0 && default_stroke <= 2) ? default_stroke : 1;
+                                        __weak TuckCaptureOverlayWindow *weakWin = win;
                                         view.onClosed = ^{
-                                            gActiveOverlayWin = nil;
-                                            gActiveOverlayView = nil;
-                                            atomic_store(&gCaptureOverlayActive, false);
+                                            if (gActiveOverlayWin == weakWin || gActiveSessionGen == sessionGen) {
+                                                gActiveOverlayWin = nil;
+                                                gActiveOverlayView = nil;
+                                                atomic_store(&gCaptureOverlayActive, false);
+                                            }
                                         };
 
                                         win.contentView = view;
@@ -2638,8 +2776,10 @@ int32_t tuck_capture_overlay_start(
                                         [win makeFirstResponder:view];
                                     } @catch (NSException *ex) {
                                         (void)ex;
-                                        gCaptureStarting = NO;
-                                        atomic_store(&gCaptureOverlayActive, false);
+                                        if (gActiveSessionGen == sessionGen) {
+                                            gCaptureStarting = NO;
+                                            atomic_store(&gCaptureOverlayActive, false);
+                                        }
                                     }
                                 }
                             });
@@ -2679,10 +2819,15 @@ void tuck_capture_overlay_set_dark(int32_t is_dark) {
 }
 
 void tuck_capture_overlay_close(void) {
-    atomic_fetch_add(&gCaptureStartGen, 1);
+    uint64_t myCancel = atomic_fetch_add(&gCaptureCancelGen, 1) + 1;
     dispatch_block_t work = ^{
         @autoreleasepool {
             @try {
+                // If a newer start() already ran AFTER this close() was issued, never tear it down.
+                if (gActiveSessionCancelSnap >= myCancel) {
+                    return;
+                }
+                gActiveSessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
                 gCaptureStarting = NO;
                 if (gActiveOverlayView) {
                     [gActiveOverlayView finishWithAction:@"cancel"];

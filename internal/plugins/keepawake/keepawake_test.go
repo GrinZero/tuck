@@ -2,6 +2,7 @@ package keepawake_test
 
 import (
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -231,5 +232,87 @@ func TestKeepAwakeConcurrentLifecycleDoubleCloseAndOrphanRelease(t *testing.T) {
 	}
 	if slow.HeldCount() != 0 {
 		t.Fatalf("orphan assertion leaked when Close raced with Acquire: held=%d", slow.HeldCount())
+	}
+}
+
+type failingOnceAcquireBackend struct {
+	*mockPowerBackend
+	failMu        sync.Mutex
+	failNext      bool
+	failEntered   chan struct{}
+	releaseFailed chan struct{}
+}
+
+func (f *failingOnceAcquireBackend) Acquire(assertionType, reason string) (uint32, error) {
+	f.failMu.Lock()
+	shouldFail := f.failNext
+	if shouldFail {
+		f.failNext = false
+	}
+	f.failMu.Unlock()
+	if shouldFail {
+		close(f.failEntered)
+		<-f.releaseFailed
+		return 0, errors.New("transient IOKit reacquire failure")
+	}
+	return f.mockPowerBackend.Acquire(assertionType, reason)
+}
+
+// TestKeepAwakeStaleReacquireFailureNeverStopsNewAssertion verifies P1 #4: if an older
+// reacquireAssertion() fails after a newer StartDuration() already succeeded, the stale
+// error MUST NOT call Stop() and kill the newer active assertion.
+func TestKeepAwakeStaleReacquireFailureNeverStopsNewAssertion(t *testing.T) {
+	b := &failingOnceAcquireBackend{
+		mockPowerBackend: newMockPowerBackend(90, true),
+		failEntered:      make(chan struct{}),
+		releaseFailed:    make(chan struct{}),
+	}
+	p := keepawake.New(plugin.HostCallbacks{}, b)
+	defer func() { _ = p.Close() }()
+
+	if err := p.StartDuration(15); err != nil {
+		t.Fatalf("initial StartDuration(15): %v", err)
+	}
+
+	// Arm next Acquire (triggered by ApplyConfig -> reacquireAssertion) to block and fail.
+	b.failMu.Lock()
+	b.failNext = true
+	b.failMu.Unlock()
+
+	reacqDone := make(chan error, 1)
+	go func() {
+		cfg := config.DefaultKeepAwakeConfig()
+		cfg.Enabled = true
+		cfg.AllowDisplaySleep = true
+		raw, _ := json.Marshal(cfg)
+		reacqDone <- p.ApplyConfig(raw)
+	}()
+
+	select {
+	case <-b.failEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for reacquireAssertion Acquire to start")
+	}
+
+	// Start a fresh session (advances opGen and acquires a new valid assertion) while old reacquire is in-flight!
+	if err := p.StartDuration(30); err != nil {
+		t.Fatalf("newer StartDuration(30): %v", err)
+	}
+	if !p.Status().Active || b.HeldCount() != 1 {
+		t.Fatalf("expected newer session active with 1 held assertion, got %+v held=%d", p.Status(), b.HeldCount())
+	}
+
+	// Now let the stale reacquire fail; it MUST NOT stop the newer assertion!
+	close(b.releaseFailed)
+	select {
+	case <-reacqDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for stale ApplyConfig to return")
+	}
+
+	st := p.Status()
+	if !st.Active || b.HeldCount() != 1 {
+		t.Fatalf("REGRESSION: stale reacquire failure stopped newer KeepAwake assertion: active=%v held=%d msg=%q",
+			st.Active, b.HeldCount(), st.LastMessage)
 	}
 }

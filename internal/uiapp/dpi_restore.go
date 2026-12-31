@@ -207,15 +207,24 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 				listFailed      bool
 				permBlocked     bool
 				needRetry       bool
+				cancelled       bool
 				restoredSummary []string
 				lastPermResp    *DPISetResponse
 			)
 			func() {
 				c.dpiOpMu.Lock()
 				defer c.dpiOpMu.Unlock()
+				if c.closed.Load() || c.dpiRestoreGen.Load() != gen {
+					cancelled = true
+					return
+				}
 				out, listErr := c.invokeMouseDPI("list_devices", nil)
 				if listErr != nil {
 					listFailed = true
+					return
+				}
+				if c.closed.Load() || c.dpiRestoreGen.Load() != gen {
+					cancelled = true
 					return
 				}
 				if uerr := json.Unmarshal(out, &listResp); uerr != nil {
@@ -229,8 +238,32 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 
 				matchedAnyConfigured := false
 				for i := range listResp.Devices {
+					// Re-check cancellation, generation, and latest saved MouseDPI config
+					// immediately before EVERY hardware write so cancelled or superseded
+					// restores can never overwrite newer user choices.
+					if c.closed.Load() || c.dpiRestoreGen.Load() != gen {
+						cancelled = true
+						return
+					}
+					c.mu.Lock()
+					latestMD := c.appCfg.MouseDPI()
+					c.mu.Unlock()
+					stillAllowed := false
+					switch reason {
+					case "launch":
+						stillAllowed = latestMD.AutoApplyOnLaunch
+					case "reconnect", "wake":
+						stillAllowed = latestMD.AutoRestoreOnReconnect
+					case "permission_granted":
+						stillAllowed = latestMD.AutoApplyOnLaunch || latestMD.AutoRestoreOnReconnect
+					}
+					if !stillAllowed || len(latestMD.PreferredDPI) == 0 {
+						cancelled = true
+						return
+					}
+
 					d := listResp.Devices[i]
-					pref, hasPref := md.PreferredDPIFor(d.DeviceKey, d.ModelKey)
+					pref, hasPref := latestMD.PreferredDPIFor(d.DeviceKey, d.ModelKey)
 					if !hasPref {
 						continue
 					}
@@ -280,6 +313,10 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 					needRetry = true
 				}
 			}()
+
+			if cancelled {
+				return
+			}
 
 			if listFailed {
 				continue

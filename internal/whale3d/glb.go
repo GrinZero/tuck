@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/bits"
 )
 
 // Material holds linear PBR material parameters extracted from glTF 2.0.
@@ -233,8 +234,8 @@ func ParseGLB(data []byte) (*Scene, error) {
 			return 0, 0, fmt.Errorf("accessor %d bufferView %d out of range", accIdx, acc.BufferView)
 		}
 		bv := doc.BufferViews[acc.BufferView]
-		if bv.ByteOffset < 0 || acc.ByteOffset < 0 || bv.ByteStride < 0 {
-			return 0, 0, fmt.Errorf("accessor %d negative offset or stride", accIdx)
+		if bv.ByteOffset < 0 || bv.ByteLength < 0 || acc.ByteOffset < 0 || bv.ByteStride < 0 {
+			return 0, 0, fmt.Errorf("accessor %d negative offset, length, or stride", accIdx)
 		}
 		stride = bv.ByteStride
 		if stride == 0 {
@@ -243,23 +244,32 @@ func ParseGLB(data []byte) (*Scene, error) {
 		if stride < elemSize {
 			return 0, 0, fmt.Errorf("accessor %d stride %d smaller than element size %d", accIdx, stride, elemSize)
 		}
-		base64 := int64(bv.ByteOffset) + int64(acc.ByteOffset)
-		if base64 < 0 || base64 > int64(len(bin)) {
+		binLenU := uint64(len(bin))
+		baseU, c0 := bits.Add64(uint64(bv.ByteOffset), uint64(acc.ByteOffset), 0)
+		if c0 != 0 || baseU > binLenU {
 			return 0, 0, fmt.Errorf("accessor %d base offset out of BIN bounds", accIdx)
 		}
 		if acc.Count > 0 {
-			lastEnd := base64 + int64(acc.Count-1)*int64(stride) + int64(elemSize)
-			if lastEnd < base64 || lastEnd > int64(len(bin)) {
+			hi, span := bits.Mul64(uint64(acc.Count-1), uint64(stride))
+			if hi != 0 || span > binLenU {
+				return 0, 0, fmt.Errorf("accessor %d byte span overflow", accIdx)
+			}
+			end1, c1 := bits.Add64(baseU, span, 0)
+			if c1 != 0 {
+				return 0, 0, fmt.Errorf("accessor %d end offset overflow", accIdx)
+			}
+			lastEnd, c2 := bits.Add64(end1, uint64(elemSize), 0)
+			if c2 != 0 || lastEnd > binLenU {
 				return 0, 0, fmt.Errorf("accessor %d out of BIN bounds", accIdx)
 			}
 			if bv.ByteLength > 0 {
-				bvEnd := int64(bv.ByteOffset) + int64(bv.ByteLength)
-				if lastEnd > bvEnd {
+				bvEnd, c3 := bits.Add64(uint64(bv.ByteOffset), uint64(bv.ByteLength), 0)
+				if c3 != 0 || lastEnd > bvEnd {
 					return 0, 0, fmt.Errorf("accessor %d exceeds bufferView length", accIdx)
 				}
 			}
 		}
-		return int(base64), stride, nil
+		return int(baseU), stride, nil
 	}
 
 	readVec3 := func(accIdx int) ([][3]float32, error) {

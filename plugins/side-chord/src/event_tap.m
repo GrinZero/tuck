@@ -6,6 +6,7 @@
 #include "chord_fsm.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <time.h>
@@ -145,9 +146,17 @@ static void synth_key_tap(sc_tap_engine_t *eng, const sc_slot_binding_t *binding
 }
 
 static void synth_hold_state(sc_tap_engine_t *eng, const sc_slot_binding_t *binding, bool is_down) {
+    if (!eng || !binding) {
+        return;
+    }
     CGKeyCode code = 0;
     bool is_fn = false;
     if (!lookup_keycode(binding->key_name, &code, &is_fn)) {
+        return;
+    }
+    /* Safety invariant: never broadcast a bare ESC (keyCode 53 with no modifiers) to the system,
+       including via hold:escape or sc_fsm_reset release_active_holds. */
+    if (code == 53 && binding->modifiers == 0) {
         return;
     }
     CGEventRef ev = CGEventCreateKeyboardEvent(eng->event_source, code, is_down);
@@ -553,6 +562,45 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
         eng->thread_started = true;
     }
     pthread_mutex_unlock(&eng->lock);
+    return true;
+}
+
+typedef struct sc_lock_test_ctx {
+    sc_action_notify_fn notify_fn;
+    void *notify_ctx;
+    atomic_bool stop;
+    atomic_int fires;
+} sc_lock_test_ctx_t;
+
+static void *sc_lock_test_worker(void *arg) {
+    sc_lock_test_ctx_t *tctx = (sc_lock_test_ctx_t *)arg;
+    for (int i = 0; i < 64 && !atomic_load(&tctx->stop); i++) {
+        if (tctx->notify_fn) {
+            tctx->notify_fn("up_tap", "return", "tap", tctx->notify_ctx);
+        }
+        atomic_fetch_add(&tctx->fires, 1);
+    }
+    return NULL;
+}
+
+bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *notify_ctx) {
+    for (int iter = 0; iter < 8; iter++) {
+        sc_lock_test_ctx_t tctx;
+        tctx.notify_fn = notify_fn;
+        tctx.notify_ctx = notify_ctx;
+        atomic_init(&tctx.stop, false);
+        atomic_init(&tctx.fires, 0);
+        pthread_t th;
+        if (pthread_create(&th, NULL, sc_lock_test_worker, &tctx) != 0) {
+            return false;
+        }
+        /* Wait briefly until worker enters notify_fn or completes, then join while caller holds g_plugin_lock. */
+        while (atomic_load(&tctx.fires) == 0) {
+            sched_yield();
+        }
+        atomic_store(&tctx.stop, true);
+        pthread_join(th, NULL);
+    }
     return true;
 }
 

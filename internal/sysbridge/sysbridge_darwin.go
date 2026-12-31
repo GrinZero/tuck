@@ -89,6 +89,7 @@ var (
 	fnProbeFileURLPBJSON   func(path string) uintptr
 	fnInstallAppDragSource func() int32
 	fnVerifyLiveCapsuleDrg func(testID string, dx, dy float64) uintptr
+	fnVerifyMosaicCoverage func(logicalW, logicalH int32, blockPt float64) uintptr
 )
 
 func candidatePaths() []string {
@@ -197,6 +198,7 @@ func ensureLoaded() error {
 			{&fnProbeFileURLPBJSON, "tuck_probe_file_url_pasteboard_json", false},
 			{&fnInstallAppDragSource, "tuck_drag_install_app_source_support", false},
 			{&fnVerifyLiveCapsuleDrg, "tuck_verify_live_capsule_drag_json", false},
+			{&fnVerifyMosaicCoverage, "tuck_capture_verify_mosaic_coverage_json", false},
 		}
 		for _, s := range symbols {
 			if err := registerSymbol(s.fptr, lib, s.name); err != nil && s.required && loadErr == nil {
@@ -735,4 +737,19 @@ func VerifyLiveCapsuleDragJSON(testID string, dragDx, dragDy float64) (string, e
 		dragDy = 0
 	}
 	return cstrToGoAndFree(fnVerifyLiveCapsuleDrg(testID, dragDx, dragDy)), nil
+}
+
+// CaptureVerifyMosaicCoverageJSON runs the production CoreGraphics mosaic renderer off-screen
+// on a high-contrast checkerboard of logicalW x logicalH and reports unredacted pixel count.
+func CaptureVerifyMosaicCoverageJSON(logicalW, logicalH int32, blockPt float64) (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	if fnVerifyMosaicCoverage == nil {
+		return "", fmt.Errorf("tuck_capture_verify_mosaic_coverage_json symbol unavailable")
+	}
+	if math.IsNaN(blockPt) || math.IsInf(blockPt, 0) {
+		blockPt = 10
+	}
+	return cstrToGoAndFree(fnVerifyMosaicCoverage(logicalW, logicalH, blockPt)), nil
 }

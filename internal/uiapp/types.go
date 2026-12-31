@@ -57,6 +57,8 @@ type LaunchOptions struct {
 	ShowTrayPanel     bool
 	EnableLiveHook    bool
 	SkipTray          bool
+	EnableSaveDebounce bool          // Run real debounced async config save even when SkipTray=true (for tests)
+	SaveDebounce       time.Duration // Optional debounce duration override (defaults to 220ms)
 	InitialAppearance core.Appearance // core.AppearanceSystem / Dark / Light
 	InitialPage       PageID          // Optional initial rail destination
 	InitialExpand     GroupID         // Optional initial expanded side-chord drawer group

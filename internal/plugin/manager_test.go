@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nativeext"
@@ -372,7 +373,35 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
-	// 12. Deactivate -> Reactivate -> Close resident lifecycle
+	// 12. SideChord AB-BA lock-order regression test (P0 #1: g_plugin_lock + stop/join vs on_live_action_notify).
+	t.Run("SideChordLockOrderNoABBADeadlock", func(t *testing.T) {
+		done := make(chan error, 1)
+		var raw []byte
+		go func() {
+			var err error
+			app.PostTest(func() {
+				raw, err = mgr.Invoke(brand.SideChordPluginID, "test_lock_order", nil)
+			})
+			app.Settle()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("side-chord test_lock_order failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("DEADLOCK REGRESSION: side-chord test_lock_order hung (AB-BA lock inversion)")
+		}
+		var res struct {
+			OK bool `json:"ok"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil || !res.OK {
+			t.Fatalf("expected test_lock_order ok=true, err=%v raw=%s", err, string(raw))
+		}
+	})
+
+	// 13. Deactivate -> Reactivate -> Close resident lifecycle
 	t.Run("PluginLifecycle", func(t *testing.T) {
 		var err error
 		app.PostTest(func() { err = mgr.SetEnabled(brand.SideChordPluginID, false, nil) })
@@ -493,9 +522,11 @@ func TestManagerPerPluginDiffDispatchZeroUnchangedApply(t *testing.T) {
 }
 
 type threadSafeStubPlugin struct {
-	mu    sync.Mutex
-	meta  plugin.PluginMeta
-	state plugin.PluginState
+	mu          sync.Mutex
+	meta        plugin.PluginMeta
+	state       plugin.PluginState
+	onInvoke    func()
+	closeCalled bool
 }
 
 func (s *threadSafeStubPlugin) ID() string                 { return s.meta.ID }
@@ -518,18 +549,99 @@ func (s *threadSafeStubPlugin) Deactivate() error {
 	s.mu.Unlock()
 	return nil
 }
-func (s *threadSafeStubPlugin) ApplyConfig(json.RawMessage) error     { return nil }
-func (s *threadSafeStubPlugin) Invoke(string, []byte) ([]byte, error) { return []byte(`{"ok":true}`), nil }
-func (s *threadSafeStubPlugin) Resident() bool                        { return false }
-func (s *threadSafeStubPlugin) RestartRequired() bool                 { return false }
-func (s *threadSafeStubPlugin) Close() error                          { return s.Deactivate() }
+func (s *threadSafeStubPlugin) ApplyConfig(json.RawMessage) error { return nil }
+func (s *threadSafeStubPlugin) Invoke(string, []byte) ([]byte, error) {
+	if s.onInvoke != nil {
+		s.onInvoke()
+	}
+	return []byte(`{"ok":true}`), nil
+}
+func (s *threadSafeStubPlugin) Resident() bool        { return false }
+func (s *threadSafeStubPlugin) RestartRequired() bool { return false }
+func (s *threadSafeStubPlugin) Close() error {
+	s.mu.Lock()
+	s.closeCalled = true
+	s.state = plugin.StateDeactivated
+	s.mu.Unlock()
+	return nil
+}
 
 func TestManagerConcurrentInvokeApplyAndCloseRace(t *testing.T) {
-	bb := plugin.NewBuiltinBackend()
-	stub := &threadSafeStubPlugin{meta: plugin.PluginMeta{ID: brand.MenuBarPluginID, Name: "MB", Track: plugin.TrackBuiltin}}
-	bb.Register(stub.meta, func(plugin.HostCallbacks) plugin.PluginInstance { return stub })
+	// 1. Deterministic barrier test proving Invoke and Close truly overlap in time and
+	//    Close waits for in-flight Invoke to finish before tearing down the plugin instance.
+	invokeEntered := make(chan struct{})
+	releaseInvoke := make(chan struct{})
+	var enterOnce sync.Once
+	blockingStub := &threadSafeStubPlugin{
+		meta: plugin.PluginMeta{ID: brand.MenuBarPluginID, Name: "MB", Track: plugin.TrackBuiltin},
+		onInvoke: func() {
+			enterOnce.Do(func() { close(invokeEntered) })
+			<-releaseInvoke
+		},
+	}
+	bb1 := plugin.NewBuiltinBackend()
+	bb1.Register(blockingStub.meta, func(plugin.HostCallbacks) plugin.PluginInstance { return blockingStub })
+	mgr1 := plugin.NewManager(nil, plugin.HostCallbacks{}, bb1)
+	if err := mgr1.DiscoverAndLoad(context.Background(), config.DefaultAppConfig()); err != nil {
+		t.Fatalf("DiscoverAndLoad: %v", err)
+	}
 
-	mgr := plugin.NewManager(nil, plugin.HostCallbacks{}, bb)
+	invokeDone := make(chan error, 1)
+	go func() {
+		_, err := mgr1.Invoke(brand.MenuBarPluginID, "slow_ping", nil)
+		invokeDone <- err
+	}()
+	select {
+	case <-invokeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Invoke to enter plugin")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- mgr1.Close()
+	}()
+
+	// Close MUST wait while Invoke holds opMu.RLock (must NOT race-close plugin under Invoke).
+	select {
+	case <-closeDone:
+		t.Fatal("Close() returned before in-flight Invoke() finished (opMu isolation broken)")
+	case <-time.After(40 * time.Millisecond):
+	}
+	blockingStub.mu.Lock()
+	closedPrematurely := blockingStub.closeCalled
+	blockingStub.mu.Unlock()
+	if closedPrematurely {
+		t.Fatal("plugin Close() executed while Invoke() was still in flight")
+	}
+
+	// Release Invoke; both Invoke and Close must complete promptly and subsequent Invoke must fail.
+	close(releaseInvoke)
+	select {
+	case err := <-invokeDone:
+		if err != nil {
+			t.Fatalf("in-flight Invoke failed unexpectedly: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for in-flight Invoke to finish")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Close to finish")
+	}
+	if _, err := mgr1.Invoke(brand.MenuBarPluginID, "ping", nil); err == nil {
+		t.Fatalf("expected error when invoking plugin after Manager.Close()")
+	}
+
+	// 2. High-concurrency Invoke + ApplyAppConfig + Snapshots + SetEnabled + overlapping Close stress under -race.
+	bb2 := plugin.NewBuiltinBackend()
+	stub := &threadSafeStubPlugin{meta: plugin.PluginMeta{ID: brand.MenuBarPluginID, Name: "MB", Track: plugin.TrackBuiltin}}
+	bb2.Register(stub.meta, func(plugin.HostCallbacks) plugin.PluginInstance { return stub })
+	mgr := plugin.NewManager(nil, plugin.HostCallbacks{}, bb2)
 	mgr.SetRefreshHook(func() {
 		panic("simulated refresh hook panic")
 	})
@@ -544,7 +656,7 @@ func TestManagerConcurrentInvokeApplyAndCloseRace(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < 25; i++ {
+			for i := 0; i < 30; i++ {
 				switch (id + i) % 4 {
 				case 0:
 					_, _ = mgr.Invoke(brand.MenuBarPluginID, "ping", nil)
@@ -562,19 +674,18 @@ func TestManagerConcurrentInvokeApplyAndCloseRace(t *testing.T) {
 			}
 		}(g)
 	}
-	wg.Wait()
-
-	// Concurrent repeated Close must be idempotent and reject subsequent Invokes cleanly.
+	// Fire Close CONCURRENTLY while worker goroutines are still hammering Invoke/Apply/SetEnabled!
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			time.Sleep(2 * time.Millisecond)
 			_ = mgr.Close()
 		}()
 	}
 	wg.Wait()
 
 	if _, err := mgr.Invoke(brand.MenuBarPluginID, "ping", nil); err == nil {
-		t.Fatalf("expected error when invoking plugin after Manager.Close()")
+		t.Fatalf("expected error when invoking plugin after concurrent Manager.Close()")
 	}
 }
