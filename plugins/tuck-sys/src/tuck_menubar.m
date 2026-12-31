@@ -20,6 +20,9 @@
 // =========================================================================
 
 typedef CGImageRef (*tuck_CGWindowListCreateImageFn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+typedef uint32_t TuckCGSConnectionID;
+typedef TuckCGSConnectionID (*tuck_CGSMainConnectionIDFn)(void);
+typedef CGError (*tuck_CGSGetScreenRectForWindowFn)(TuckCGSConnectionID cid, CGWindowID wid, CGRect *outRect);
 
 static tuck_CGWindowListCreateImageFn tuckGetCGWindowListCreateImage(void) {
     static tuck_CGWindowListCreateImageFn fn = NULL;
@@ -31,6 +34,50 @@ static tuck_CGWindowListCreateImageFn tuckGetCGWindowListCreateImage(void) {
         }
     });
     return fn;
+}
+
+static BOOL tuckGetWindowFrameCGS(CGWindowID wid, CGRect *outRect) {
+    if (wid == 0 || !outRect) return NO;
+    static tuck_CGSMainConnectionIDFn mainConnFn = NULL;
+    static tuck_CGSGetScreenRectForWindowFn getRectFn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        if (handle) {
+            mainConnFn = (tuck_CGSMainConnectionIDFn)dlsym(handle, "CGSMainConnectionID");
+            getRectFn = (tuck_CGSGetScreenRectForWindowFn)dlsym(handle, "CGSGetScreenRectForWindow");
+        }
+    });
+    if (mainConnFn && getRectFn) {
+        CGRect rect = CGRectZero;
+        if (getRectFn(mainConnFn(), wid, &rect) == kCGErrorSuccess &&
+            !CGRectIsNull(rect) &&
+            isfinite(rect.origin.x) && isfinite(rect.origin.y) &&
+            isfinite(rect.size.width) && isfinite(rect.size.height) &&
+            rect.size.height > 0.0) {
+            *outRect = rect;
+            return YES;
+        }
+    }
+    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+    if (!arr) return NO;
+    BOOL found = NO;
+    NSArray *list = (__bridge NSArray *)arr;
+    if (list.count > 0 && [list[0] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *win = (NSDictionary *)list[0];
+        id boundsObj = win[(id)kCGWindowBounds];
+        CGRect rect = CGRectZero;
+        if ([boundsObj isKindOfClass:[NSDictionary class]] &&
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &rect) &&
+            isfinite(rect.origin.x) && isfinite(rect.origin.y) &&
+            isfinite(rect.size.width) && isfinite(rect.size.height) &&
+            rect.size.height > 0.0) {
+            *outRect = rect;
+            found = YES;
+        }
+    }
+    CFRelease(arr);
+    return found;
 }
 
 static atomic_uint_fast64_t gTuckMenuBarTriggerSeq = 0;
@@ -105,6 +152,12 @@ static NSStatusItem *gTuckSeparatorItem = nil;
 static NSStatusItem *gTuckSpacerItem = nil;
 static NSStatusItem *gTuckAHSeparatorItem = nil;
 static NSStatusItem *gTuckAHSpacerItem = nil;
+
+static BOOL gTuckMoveOverrideActive = NO;
+static BOOL gTuckMoveOverrideCompactSep = NO;
+static BOOL gTuckMoveOverrideAnchorSpacer = NO;
+static BOOL gTuckMoveOverrideAnchorAHSpacer = NO;
+static atomic_int_fast64_t gTuckScrombleSeq = 1;
 
 static NSString *gTuckInstalledTrigger = nil;
 static NSString *gTuckAppliedStyle = nil;
@@ -1208,6 +1261,55 @@ char *tuck_menubar_wait_event_json(int32_t timeout_ms) {
     }
 }
 
+void tuck_menubar_set_move_override(
+    int32_t active,
+    int32_t compact_sep,
+    int32_t anchor_spacer,
+    int32_t anchor_ah_spacer
+) {
+    tuckRunOnMainSyncIfAppRunning(^{
+        @autoreleasepool {
+            @try {
+                if (!atomic_load(&gTuckMenuBarEnabled)) {
+                    gTuckMoveOverrideActive = NO;
+                    gTuckMoveOverrideCompactSep = NO;
+                    gTuckMoveOverrideAnchorSpacer = NO;
+                    gTuckMoveOverrideAnchorAHSpacer = NO;
+                    return;
+                }
+                gTuckMoveOverrideActive = (active != 0);
+                gTuckMoveOverrideCompactSep = (active != 0 && compact_sep != 0);
+                gTuckMoveOverrideAnchorSpacer = (active != 0 && anchor_spacer != 0);
+                gTuckMoveOverrideAnchorAHSpacer = (active != 0 && anchor_ah_spacer != 0);
+
+                if (gTuckSeparatorItem) {
+                    CGFloat sepLen = gTuckMoveOverrideCompactSep ? 16.0 : NSVariableStatusItemLength;
+                    if (fabs(gTuckSeparatorItem.length - sepLen) > 0.5) {
+                        gTuckSeparatorItem.length = sepLen;
+                    }
+                }
+                if (gTuckSpacerItem) {
+                    BOOL collapsed = atomic_load(&gTuckHiddenCollapsed) && !gTuckLastShowDragMarkers;
+                    CGFloat spLen = collapsed ? 10000.0 : (gTuckMoveOverrideAnchorSpacer ? 12.0 : 0.0);
+                    if (fabs(gTuckSpacerItem.length - spLen) > 0.5) {
+                        gTuckSpacerItem.length = spLen;
+                    }
+                }
+                if (gTuckAHSpacerItem && atomic_load(&gTuckAlwaysHiddenEnabled)) {
+                    BOOL ahCollapsed = atomic_load(&gTuckAlwaysHiddenCollapsed) && !gTuckLastShowDragMarkers;
+                    CGFloat ahSpLen = ahCollapsed ? 10000.0 : (gTuckMoveOverrideAnchorAHSpacer ? 12.0 : 0.0);
+                    if (fabs(gTuckAHSpacerItem.length - ahSpLen) > 0.5) {
+                        gTuckAHSpacerItem.length = ahSpLen;
+                    }
+                }
+                tuckUpdateStatusItemWindowNumbers();
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+    });
+}
+
 void tuck_menubar_set_controller_v2(
     int32_t enabled,
     int32_t hidden_collapsed,
@@ -1271,6 +1373,10 @@ void tuck_menubar_set_controller_v2(
                         atomic_store(&gTuckSpacerWindowNumber, 0);
                         atomic_store(&gTuckAHSepWindowNumber, 0);
                         atomic_store(&gTuckAHSpacerWindowNumber, 0);
+                        gTuckMoveOverrideActive = NO;
+                        gTuckMoveOverrideCompactSep = NO;
+                        gTuckMoveOverrideAnchorSpacer = NO;
+                        gTuckMoveOverrideAnchorAHSpacer = NO;
                         gTuckAppliedStyle = nil;
                         gTuckHasAppliedSeparatorOnce = NO;
                         gTuckTuckBarExpanded = NO;
@@ -1299,7 +1405,14 @@ void tuck_menubar_set_controller_v2(
                         );
                     }
 
-                    CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
+                    CGFloat wantSepLen = (gTuckMoveOverrideActive && gTuckMoveOverrideCompactSep) ? 16.0 : NSVariableStatusItemLength;
+                    if (gTuckSeparatorItem && fabs(gTuckSeparatorItem.length - wantSepLen) > 0.5) {
+                        gTuckSeparatorItem.length = wantSepLen;
+                    }
+
+                    CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers)
+                        ? 10000.0
+                        : ((gTuckMoveOverrideActive && gTuckMoveOverrideAnchorSpacer) ? 12.0 : 0.0);
                     if (gTuckSpacerItem && fabs(gTuckSpacerItem.length - wantSpacerLen) > 0.5) {
                         gTuckSpacerItem.length = wantSpacerLen;
                     }
@@ -1307,7 +1420,9 @@ void tuck_menubar_set_controller_v2(
                     if (always_hidden_enabled && gTuckAHSeparatorItem && gTuckAHSpacerItem) {
                         NSString *ahTitle = show_drag_markers ? @"⫴" : (always_hidden_collapsed ? @"" : @"·");
                         CGFloat ahSepLen = show_drag_markers ? 20.0 : (always_hidden_collapsed ? 0.0 : 14.0);
-                        CGFloat ahSpacerLen = (always_hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
+                        CGFloat ahSpacerLen = (always_hidden_collapsed && !show_drag_markers)
+                            ? 10000.0
+                            : ((gTuckMoveOverrideActive && gTuckMoveOverrideAnchorAHSpacer) ? 12.0 : 0.0);
                         if (gTuckAHSeparatorItem.button && ![gTuckAHSeparatorItem.button.title isEqualToString:ahTitle]) {
                             gTuckAHSeparatorItem.button.title = ahTitle;
                             gTuckAHSeparatorItem.button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
@@ -2077,14 +2192,21 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
 
     NSMutableArray<NSDictionary *> *rawWins = [NSMutableArray array];
     BOOL sepFound = NO;
+    CGWindowID sepWID = 0;
     int sepX = 0, sepY = 0, sepW = 0, sepH = 0;
     BOOL sepOnScreen = NO;
     BOOL spacerFound = NO;
-    int spacerX = 0, spacerW = 0;
+    CGWindowID spacerWID = 0;
+    int spacerX = 0, spacerY = 0, spacerW = 0, spacerH = 0;
+    BOOL spacerOnScreen = NO;
     BOOL ahSepFound = NO;
-    int ahSepX = 0, ahSepW = 0;
+    CGWindowID ahSepWID = 0;
+    int ahSepX = 0, ahSepY = 0, ahSepW = 0, ahSepH = 0;
+    BOOL ahSepOnScreen = NO;
     BOOL ahSpacerFound = NO;
-    int ahSpacerX = 0, ahSpacerW = 0;
+    CGWindowID ahSpacerWID = 0;
+    int ahSpacerX = 0, ahSpacerY = 0, ahSpacerW = 0, ahSpacerH = 0;
+    BOOL ahSpacerOnScreen = NO;
     BOOL anyOnScreenStatusWin = NO;
     int externalSpacerCount = [conflictInfo[@"external_spacer_count"] intValue];
 
@@ -2108,30 +2230,43 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
                           [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_spacer"];
         if (isAHSpacer) {
             ahSpacerFound = YES;
+            ahSpacerWID = wid;
             ahSpacerX = x;
+            ahSpacerY = y;
             ahSpacerW = width;
+            ahSpacerH = height;
+            ahSpacerOnScreen = winOnScreen && x >= screenOriginX;
             continue;
         }
         BOOL isAHSep = (ahSepWinNum != 0 && wid == ahSepWinNum) ||
                        [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_sep"];
         if (isAHSep) {
             ahSepFound = YES;
+            ahSepWID = wid;
             ahSepX = x;
+            ahSepY = y;
             ahSepW = width;
+            ahSepH = height;
+            ahSepOnScreen = winOnScreen && x >= screenOriginX;
             continue;
         }
         BOOL isSpacer = (spacerWinNum != 0 && wid == spacerWinNum) ||
                         [title isEqualToString:@"dev.pocketlake.tuck.menubar.spacer"];
         if (isSpacer) {
             spacerFound = YES;
+            spacerWID = wid;
             spacerX = x;
+            spacerY = y;
             spacerW = width;
+            spacerH = height;
+            spacerOnScreen = winOnScreen && x >= screenOriginX;
             continue;
         }
         BOOL isSeparator = (sepWinNum != 0 && wid == sepWinNum) ||
                            [title isEqualToString:@"dev.pocketlake.tuck.menubar.separator"];
         if (isSeparator) {
             sepFound = YES;
+            sepWID = wid;
             sepX = x;
             sepY = y;
             sepW = width;
@@ -2181,7 +2316,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             if (sepFound && sepOnScreen && x >= sepX - 2) {
                 continue;
             }
-            if (x >= screenOriginX && !(notchRightX > 0 && x < notchRightX)) {
+            if (x >= screenOriginX && !(notchRightX > 0 && x < notchRightX) && (!sepFound || x >= sepX)) {
                 continue;
             }
         }
@@ -2278,7 +2413,8 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         NSString *axBundle = ax ? (ax[@"bundle_id"] ?: @"") : @"";
         NSString *axTitle = ax ? (ax[@"title"] ?: @"") : @"";
         NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
-        pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : (pid_t)[w[@"pid"] intValue];
+        pid_t cgOwnerPID = (pid_t)[w[@"pid"] intValue];
+        pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : cgOwnerPID;
 
         if (axPID == myPID ||
             [axBundle isEqualToString:@"dev.pocketlake.tuck"] ||
@@ -2358,6 +2494,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             @"window_id": @(wid),
             @"display_id": @((uint32_t)scanDispID),
             @"source_pid": @(axPID),
+            @"owner_pid": @(cgOwnerPID),
             @"owner": displayName,
             @"app_name": axApp,
             @"bundle_id": axBundle,
@@ -2387,21 +2524,34 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         @"conflict_managers": conflictInfo[@"conflict_managers"],
         @"external_spacer_count": conflictInfo[@"external_spacer_count"],
         @"separator_found": tuckJSONBool(sepFound),
+        @"separator_window_id": @(sepWID),
         @"separator_x": @(sepX),
         @"separator_y": @(sepY),
         @"separator_width": @(sepW),
         @"separator_height": @(sepH),
         @"separator_on_screen": tuckJSONBool(sepOnScreen),
         @"spacer_found": tuckJSONBool(spacerFound),
+        @"spacer_window_id": @(spacerWID),
         @"spacer_x": @(spacerX),
+        @"spacer_y": @(spacerY),
         @"spacer_width": @(spacerW),
+        @"spacer_height": @(spacerH),
+        @"spacer_on_screen": tuckJSONBool(spacerOnScreen),
         @"spacer_order_valid": tuckJSONBool(spacerOrderValid),
         @"always_hidden_sep_found": tuckJSONBool(ahSepFound),
+        @"always_hidden_sep_window_id": @(ahSepWID),
         @"always_hidden_sep_x": @(ahSepX),
+        @"always_hidden_sep_y": @(ahSepY),
         @"always_hidden_sep_width": @(ahSepW),
+        @"always_hidden_sep_height": @(ahSepH),
+        @"always_hidden_sep_on_screen": tuckJSONBool(ahSepOnScreen),
         @"always_hidden_spacer_found": tuckJSONBool(ahSpacerFound),
+        @"always_hidden_spacer_window_id": @(ahSpacerWID),
         @"always_hidden_spacer_x": @(ahSpacerX),
+        @"always_hidden_spacer_y": @(ahSpacerY),
         @"always_hidden_spacer_width": @(ahSpacerW),
+        @"always_hidden_spacer_height": @(ahSpacerH),
+        @"always_hidden_spacer_on_screen": tuckJSONBool(ahSpacerOnScreen),
         @"screen_origin_x": @(screenOriginX),
         @"screen_width": @(screenW),
         @"notch_left_x": @(notchLeftX),
@@ -3420,6 +3570,543 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
 
 int32_t tuck_menubar_cmd_drag(int32_t from_x, int32_t to_x) {
     return tuck_menubar_cmd_drag_ex(from_x, 16, to_x, 16, 8);
+}
+
+// =========================================================================
+// Ice-Aligned Window-Anchored Move Engine (CGEventField 0x33 + scrombleEvent)
+// =========================================================================
+
+static const CGEventField kTuckCGEventFieldWindowID = (CGEventField)0x33;
+
+static BOOL tuckRectsNearlyEqual(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) <= 0.5 &&
+           fabs(a.origin.y - b.origin.y) <= 0.5 &&
+           fabs(a.size.width - b.size.width) <= 0.5 &&
+           fabs(a.size.height - b.size.height) <= 0.5;
+}
+
+static BOOL tuckWindowHasCorrectPosition(CGWindowID srcWID, CGWindowID targetWID, BOOL placeLeft) {
+    CGRect sf = CGRectZero;
+    CGRect tf = CGRectZero;
+    if (!tuckGetWindowFrameCGS(srcWID, &sf) || !tuckGetWindowFrameCGS(targetWID, &tf)) {
+        return NO;
+    }
+    if (placeLeft) {
+        return fabs(CGRectGetMaxX(sf) - CGRectGetMinX(tf)) <= 2.0;
+    }
+    return fabs(CGRectGetMinX(sf) - CGRectGetMaxX(tf)) <= 2.0;
+}
+
+static BOOL tuckWindowIsOnRequestedSide(CGWindowID srcWID, CGWindowID targetWID, BOOL placeLeft) {
+    CGRect sf = CGRectZero;
+    CGRect tf = CGRectZero;
+    if (!tuckGetWindowFrameCGS(srcWID, &sf) || !tuckGetWindowFrameCGS(targetWID, &tf)) {
+        return NO;
+    }
+    if (placeLeft) {
+        return CGRectGetMaxX(sf) <= CGRectGetMinX(tf) + 2.0;
+    }
+    return CGRectGetMinX(sf) >= CGRectGetMaxX(tf) - 2.0;
+}
+
+static int64_t tuckNextEventUserData(void) {
+    int64_t seq = (int64_t)atomic_fetch_add(&gTuckScrombleSeq, 1);
+    return (int64_t)0x5455434B00000000LL | (seq & 0xFFFFFFFFLL);
+}
+
+static CGEventRef tuckCreateMenuBarItemEvent(
+    CGEventType mouseType,
+    CGEventFlags flags,
+    CGPoint location,
+    CGWindowID windowID,
+    pid_t targetPID,
+    CGEventSourceRef source,
+    int64_t userData
+) {
+    CGEventRef ev = CGEventCreateMouseEvent(source, mouseType, location, kCGMouseButtonLeft);
+    if (!ev) return NULL;
+    CGEventSetFlags(ev, flags);
+    CGEventSetIntegerValueField(ev, kCGEventTargetUnixProcessID, (int64_t)targetPID);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, userData);
+    CGEventSetIntegerValueField(ev, kCGMouseEventWindowUnderMousePointer, (int64_t)windowID);
+    CGEventSetIntegerValueField(ev, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, (int64_t)windowID);
+    CGEventSetIntegerValueField(ev, kTuckCGEventFieldWindowID, (int64_t)windowID);
+    return ev;
+}
+
+typedef struct {
+    CFMachPortRef tap1;
+    CFMachPortRef tap2;
+    CFRunLoopRef rl;
+    CGEventRef realEvent;
+    pid_t ownerPID;
+    int64_t nullUserData;
+    int64_t expectedUserData;
+    int64_t expectedWID;
+    BOOL step1Done;
+    BOOL completed;
+} TuckScrombleCtx;
+
+static CGEventRef tuckScrombleTap1CB(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    TuckScrombleCtx *ctx = (TuckScrombleCtx *)refcon;
+    if (!ctx) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (ctx->tap1 && !ctx->step1Done) {
+            CGEventTapEnable(ctx->tap1, true);
+        }
+        return event;
+    }
+    if (!event) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) != ctx->nullUserData) {
+        return event;
+    }
+    if (!ctx->step1Done) {
+        ctx->step1Done = YES;
+        if (ctx->tap1) {
+            CGEventTapEnable(ctx->tap1, false);
+        }
+        if (ctx->realEvent) {
+            CGEventPost(kCGSessionEventTap, ctx->realEvent);
+        }
+    }
+    return NULL; // Discard the synthetic null marker event.
+}
+
+static CGEventRef tuckScrombleTap2CB(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    TuckScrombleCtx *ctx = (TuckScrombleCtx *)refcon;
+    if (!ctx) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (ctx->tap2 && !ctx->completed) {
+            CGEventTapEnable(ctx->tap2, true);
+        }
+        return event;
+    }
+    if (!event || ctx->completed) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) != ctx->expectedUserData ||
+        CGEventGetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer) != ctx->expectedWID ||
+        CGEventGetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent) != ctx->expectedWID ||
+        CGEventGetIntegerValueField(event, kTuckCGEventFieldWindowID) != ctx->expectedWID) {
+        return event;
+    }
+    ctx->completed = YES;
+    if (ctx->tap2) {
+        CGEventTapEnable(ctx->tap2, false);
+    }
+    if (ctx->realEvent) {
+        CGEventPostToPid(ctx->ownerPID, ctx->realEvent);
+    }
+    if (ctx->rl) {
+        CFRunLoopStop(ctx->rl);
+    }
+    return event;
+}
+
+static int32_t tuckScrombleEventToPidAndSession(
+    CGEventRef ev,
+    pid_t ownerPID,
+    int64_t expectedUserData,
+    CGWindowID expectedWID,
+    int timeoutMs
+) {
+    if (!ev || ownerPID <= 0) return -4;
+    CGEventRef nullEv = CGEventCreate(NULL);
+    if (!nullEv) return -4;
+    int64_t nullUD = tuckNextEventUserData();
+    CGEventSetIntegerValueField(nullEv, kCGEventSourceUserData, nullUD);
+
+    TuckScrombleCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rl = CFRunLoopGetCurrent();
+    ctx.realEvent = ev;
+    ctx.ownerPID = ownerPID;
+    ctx.nullUserData = nullUD;
+    ctx.expectedUserData = expectedUserData;
+    ctx.expectedWID = (int64_t)expectedWID;
+
+    CGEventType evType = CGEventGetType(ev);
+    ctx.tap1 = CGEventTapCreateForPid(
+        ownerPID,
+        kCGTailAppendEventTap,
+        kCGEventTapOptionDefault,
+        CGEventMaskBit(kCGEventNull),
+        tuckScrombleTap1CB,
+        &ctx
+    );
+    ctx.tap2 = CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGTailAppendEventTap,
+        kCGEventTapOptionListenOnly,
+        CGEventMaskBit(evType),
+        tuckScrombleTap2CB,
+        &ctx
+    );
+    if (!ctx.tap1 || !ctx.tap2) {
+        if (ctx.tap1) {
+            CGEventTapEnable(ctx.tap1, false);
+            CFMachPortInvalidate(ctx.tap1);
+            CFRelease(ctx.tap1);
+        }
+        if (ctx.tap2) {
+            CGEventTapEnable(ctx.tap2, false);
+            CFMachPortInvalidate(ctx.tap2);
+            CFRelease(ctx.tap2);
+        }
+        CFRelease(nullEv);
+        return -20; // Event tap unsupported or denied on this macOS version / process.
+    }
+
+    CFRunLoopSourceRef src1 = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, ctx.tap1, 0);
+    CFRunLoopSourceRef src2 = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, ctx.tap2, 0);
+    if (!src1 || !src2) {
+        if (src1) CFRelease(src1);
+        if (src2) CFRelease(src2);
+        CGEventTapEnable(ctx.tap1, false);
+        CGEventTapEnable(ctx.tap2, false);
+        CFMachPortInvalidate(ctx.tap1);
+        CFMachPortInvalidate(ctx.tap2);
+        CFRelease(ctx.tap1);
+        CFRelease(ctx.tap2);
+        CFRelease(nullEv);
+        return -20;
+    }
+
+    CFRunLoopAddSource(ctx.rl, src1, kCFRunLoopDefaultMode);
+    CFRunLoopAddSource(ctx.rl, src2, kCFRunLoopDefaultMode);
+    CGEventTapEnable(ctx.tap1, true);
+    CGEventTapEnable(ctx.tap2, true);
+
+    CGEventPostToPid(ownerPID, nullEv);
+
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + (double)timeoutMs / 1000.0;
+    while (!ctx.completed) {
+        double rem = deadline - CFAbsoluteTimeGetCurrent();
+        if (rem <= 0.0) break;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, rem, true);
+    }
+
+    CFRunLoopRemoveSource(ctx.rl, src1, kCFRunLoopDefaultMode);
+    CFRunLoopRemoveSource(ctx.rl, src2, kCFRunLoopDefaultMode);
+    CGEventTapEnable(ctx.tap1, false);
+    CGEventTapEnable(ctx.tap2, false);
+    CFMachPortInvalidate(ctx.tap1);
+    CFMachPortInvalidate(ctx.tap2);
+    CFRelease(src1);
+    CFRelease(src2);
+    CFRelease(ctx.tap1);
+    CFRelease(ctx.tap2);
+    CFRelease(nullEv);
+
+    return ctx.completed ? 0 : -22;
+}
+
+typedef struct {
+    CFMachPortRef tap;
+    CFRunLoopRef rl;
+    int64_t expectedUserData;
+    int64_t expectedWID;
+    BOOL received;
+} TuckWaitRecvCtx;
+
+static CGEventRef tuckWaitRecvTapCB(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    TuckWaitRecvCtx *ctx = (TuckWaitRecvCtx *)refcon;
+    if (!ctx) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (ctx->tap && !ctx->received) {
+            CGEventTapEnable(ctx->tap, true);
+        }
+        return event;
+    }
+    if (!event || ctx->received) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) != ctx->expectedUserData ||
+        CGEventGetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer) != ctx->expectedWID ||
+        CGEventGetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent) != ctx->expectedWID ||
+        CGEventGetIntegerValueField(event, kTuckCGEventFieldWindowID) != ctx->expectedWID) {
+        return event;
+    }
+    ctx->received = YES;
+    if (ctx->tap) {
+        CGEventTapEnable(ctx->tap, false);
+    }
+    if (ctx->rl) {
+        CFRunLoopStop(ctx->rl);
+    }
+    return event;
+}
+
+static void tuckPostFallbackEventToSession(
+    CGEventRef fallbackEv,
+    int64_t expectedUserData,
+    CGWindowID expectedWID,
+    int timeoutMs
+) {
+    if (!fallbackEv) return;
+    TuckWaitRecvCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.rl = CFRunLoopGetCurrent();
+    ctx.expectedUserData = expectedUserData;
+    ctx.expectedWID = (int64_t)expectedWID;
+    ctx.tap = CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGTailAppendEventTap,
+        kCGEventTapOptionListenOnly,
+        CGEventMaskBit(CGEventGetType(fallbackEv)),
+        tuckWaitRecvTapCB,
+        &ctx
+    );
+    if (!ctx.tap) {
+        CGEventPost(kCGSessionEventTap, fallbackEv);
+        usleep(12000);
+        return;
+    }
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, ctx.tap, 0);
+    if (!src) {
+        CGEventTapEnable(ctx.tap, false);
+        CFMachPortInvalidate(ctx.tap);
+        CFRelease(ctx.tap);
+        CGEventPost(kCGSessionEventTap, fallbackEv);
+        usleep(12000);
+        return;
+    }
+    CFRunLoopAddSource(ctx.rl, src, kCFRunLoopDefaultMode);
+    CGEventTapEnable(ctx.tap, true);
+
+    CGEventPost(kCGSessionEventTap, fallbackEv);
+
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + (double)timeoutMs / 1000.0;
+    while (!ctx.received) {
+        double rem = deadline - CFAbsoluteTimeGetCurrent();
+        if (rem <= 0.0) break;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, rem, true);
+    }
+
+    CFRunLoopRemoveSource(ctx.rl, src, kCFRunLoopDefaultMode);
+    CGEventTapEnable(ctx.tap, false);
+    CFMachPortInvalidate(ctx.tap);
+    CFRelease(src);
+    CFRelease(ctx.tap);
+}
+
+static BOOL tuckWaitForWindowFrameChange(CGWindowID wid, CGRect beforeFrame, int timeoutMs) {
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + (double)timeoutMs / 1000.0;
+    while (CFAbsoluteTimeGetCurrent() < deadline) {
+        CGRect cur = CGRectZero;
+        if (tuckGetWindowFrameCGS(wid, &cur) && !tuckRectsNearlyEqual(cur, beforeFrame)) {
+            return YES;
+        }
+        usleep(4000);
+    }
+    return NO;
+}
+
+static void tuckWakeUpMenuBarItem(CGWindowID srcWID, pid_t ownerPID, CGEventSourceRef src) {
+    CGRect frame = CGRectZero;
+    if (!tuckGetWindowFrameCGS(srcWID, &frame)) return;
+    CGPoint mid = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    int64_t downUD = tuckNextEventUserData();
+    int64_t upUD = tuckNextEventUserData();
+    CGEventRef downEv = tuckCreateMenuBarItemEvent(kCGEventLeftMouseDown, kCGEventFlagMaskCommand, mid, srcWID, ownerPID, src, downUD);
+    CGEventRef upEv = tuckCreateMenuBarItemEvent(kCGEventLeftMouseUp, 0, mid, srcWID, ownerPID, src, upUD);
+    if (downEv && upEv) {
+        if (tuckScrombleEventToPidAndSession(downEv, ownerPID, downUD, srcWID, 80) == 0) {
+            (void)tuckScrombleEventToPidAndSession(upEv, ownerPID, upUD, srcWID, 80);
+        } else {
+            tuckPostFallbackEventToSession(upEv, upUD, srcWID, 60);
+        }
+    }
+    if (downEv) CFRelease(downEv);
+    if (upEv) CFRelease(upEv);
+}
+
+// Moves a menu bar status item window relative to a target anchor window (left or right)
+// following Ice's window-anchored Cmd-down/up scromble protocol so moves succeed even when
+// the target separator/spacer or source sits behind the hardware notch or off-screen.
+// Return codes:
+//   0   = moved and positioned cleanly
+//  -1   = Accessibility not granted
+//  -2   = invalid arguments
+//  -3   = event source creation failed
+//  -4   = event creation failed
+//  -10  = user actively holding mouse button or modifier
+//  -20  = CGEventTap creation denied/unsupported (caller may degrade safely)
+//  -21  = source or target window frame unavailable
+//  -22  = event tap handshake timed out
+//  -23  = window frame did not change after move attempts
+//  -24  = frame changed but did not settle on requested target side
+int32_t tuck_menubar_move_window_anchored(
+    uint32_t src_wid,
+    int32_t owner_pid,
+    uint32_t target_wid,
+    int32_t place_left
+) {
+    if (!AXIsProcessTrusted()) {
+        return -1;
+    }
+    if (src_wid == 0 || target_wid == 0 || src_wid == target_wid || owner_pid <= 0) {
+        return -2;
+    }
+    if (tuckAnyUserMouseButtonOrModifierActive()) {
+        return -10;
+    }
+
+    @autoreleasepool {
+        BOOL wantLeft = (place_left != 0);
+        CGRect initialFrame = CGRectZero;
+        CGRect targetCheckFrame = CGRectZero;
+        if (!tuckGetWindowFrameCGS((CGWindowID)src_wid, &initialFrame) ||
+            !tuckGetWindowFrameCGS((CGWindowID)target_wid, &targetCheckFrame)) {
+            return -21;
+        }
+        if (tuckWindowHasCorrectPosition((CGWindowID)src_wid, (CGWindowID)target_wid, wantLeft)) {
+            return 0;
+        }
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) {
+            return -3;
+        }
+        tuckPermitLocalEvents(src);
+
+        atomic_store(&gTuckSyntheticDragActive, true);
+        CGPoint origPt = CGPointMake(400, 400);
+        BOOL hasOrig = tuckReadCurrentCursor(&origPt);
+        BOOL cursorHidden = (CGDisplayHideCursor(CGMainDisplayID()) == kCGErrorSuccess);
+
+        int32_t result = -23;
+        const int maxAttempts = 3;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (tuckAnyUserMouseButtonOrModifierActive()) {
+                result = -10;
+                break;
+            }
+            CGRect srcFrame = CGRectZero;
+            CGRect dstFrame = CGRectZero;
+            if (!tuckGetWindowFrameCGS((CGWindowID)src_wid, &srcFrame) ||
+                !tuckGetWindowFrameCGS((CGWindowID)target_wid, &dstFrame)) {
+                result = -21;
+                break;
+            }
+
+            CGPoint startPt = CGPointMake(20000.0, 20000.0);
+            CGPoint endPt = wantLeft
+                ? CGPointMake(CGRectGetMinX(dstFrame), CGRectGetMidY(dstFrame))
+                : CGPointMake(CGRectGetMaxX(dstFrame), CGRectGetMidY(dstFrame));
+            CGPoint fallbackPt = CGPointMake(CGRectGetMidX(srcFrame), CGRectGetMidY(srcFrame));
+
+            int64_t downUD = tuckNextEventUserData();
+            int64_t upUD = tuckNextEventUserData();
+            int64_t fbUD = tuckNextEventUserData();
+
+            CGEventRef downEv = tuckCreateMenuBarItemEvent(
+                kCGEventLeftMouseDown, kCGEventFlagMaskCommand, startPt, (CGWindowID)src_wid, (pid_t)owner_pid, src, downUD);
+            CGEventRef upEv = tuckCreateMenuBarItemEvent(
+                kCGEventLeftMouseUp, 0, endPt, (CGWindowID)target_wid, (pid_t)owner_pid, src, upUD);
+            CGEventRef fbEv = tuckCreateMenuBarItemEvent(
+                kCGEventLeftMouseUp, 0, fallbackPt, (CGWindowID)src_wid, (pid_t)owner_pid, src, fbUD);
+
+            if (!downEv || !upEv || !fbEv) {
+                if (downEv) CFRelease(downEv);
+                if (upEv) CFRelease(upEv);
+                if (fbEv) CFRelease(fbEv);
+                result = -4;
+                break;
+            }
+
+            tuckPermitLocalEvents(src);
+
+            int32_t rc = tuckScrombleEventToPidAndSession(downEv, (pid_t)owner_pid, downUD, (CGWindowID)src_wid, 120);
+            if (rc == 0) {
+                (void)tuckWaitForWindowFrameChange((CGWindowID)src_wid, srcFrame, 90);
+                CGRect midFrame = srcFrame;
+                (void)tuckGetWindowFrameCGS((CGWindowID)src_wid, &midFrame);
+                rc = tuckScrombleEventToPidAndSession(upEv, (pid_t)owner_pid, upUD, (CGWindowID)target_wid, 120);
+                if (rc == 0) {
+                    (void)tuckWaitForWindowFrameChange((CGWindowID)src_wid, midFrame, 120);
+                }
+            }
+
+            if (rc != 0) {
+                tuckPostFallbackEventToSession(fbEv, fbUD, (CGWindowID)src_wid, 80);
+                CFRelease(downEv);
+                CFRelease(upEv);
+                CFRelease(fbEv);
+                result = rc;
+                if (rc == -20) {
+                    break; // Event tap unsupported/denied; do not retry.
+                }
+                if (attempt < maxAttempts) {
+                    tuckWakeUpMenuBarItem((CGWindowID)src_wid, (pid_t)owner_pid, src);
+                    usleep(25000);
+                }
+                continue;
+            }
+
+            CFRelease(downEv);
+            CFRelease(upEv);
+            CFRelease(fbEv);
+
+            // Wait up to 700ms for macOS to finish animating/settling the moved status item.
+            BOOL positioned = NO;
+            CFAbsoluteTime settleDeadline = CFAbsoluteTimeGetCurrent() + 0.70;
+            while (CFAbsoluteTimeGetCurrent() < settleDeadline) {
+                if (tuckWindowHasCorrectPosition((CGWindowID)src_wid, (CGWindowID)target_wid, wantLeft)) {
+                    positioned = YES;
+                    break;
+                }
+                usleep(15000);
+            }
+            if (positioned) {
+                result = 0;
+                break;
+            }
+
+            CGRect afterFrame = CGRectZero;
+            if (tuckGetWindowFrameCGS((CGWindowID)src_wid, &afterFrame) &&
+                !tuckRectsNearlyEqual(afterFrame, initialFrame)) {
+                if (tuckWindowIsOnRequestedSide((CGWindowID)src_wid, (CGWindowID)target_wid, wantLeft)) {
+                    result = 0;
+                    break;
+                }
+                result = -24;
+            } else {
+                result = -23;
+            }
+
+            if (attempt < maxAttempts) {
+                tuckWakeUpMenuBarItem((CGWindowID)src_wid, (pid_t)owner_pid, src);
+                usleep(25000);
+            }
+        }
+
+        if (hasOrig) {
+            CGWarpMouseCursorPosition(origPt);
+        }
+        if (cursorHidden) {
+            CGDisplayShowCursor(CGMainDisplayID());
+        }
+        tuckPermitLocalEvents(src);
+        CFRelease(src);
+        atomic_store(&gTuckSyntheticDragActive, false);
+        return result;
+    }
 }
 
 int32_t tuck_menubar_click_at(int32_t x, int32_t y) {

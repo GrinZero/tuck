@@ -36,6 +36,14 @@ func (darwinNativeBackend) SetSeparatorExpanded(expanded bool) {
 	sysbridge.MenuBarSetSeparatorExpanded(expanded)
 }
 
+func (darwinNativeBackend) SetMoveOverride(active, compactSep, anchorSpacer, anchorAHSpacer bool) {
+	sysbridge.MenuBarSetMoveOverride(active, compactSep, anchorSpacer, anchorAHSpacer)
+}
+
+func (darwinNativeBackend) MoveWindowAnchored(srcWID uint32, ownerPID int32, targetWID uint32, placeLeft bool) error {
+	return sysbridge.MenuBarMoveWindowAnchored(srcWID, ownerPID, targetWID, placeLeft)
+}
+
 func (darwinNativeBackend) ProbeGeometry() (LiveSnapshot, error) {
 	raw, err := sysbridge.MenuBarProbeGeometryJSON()
 	if err != nil {

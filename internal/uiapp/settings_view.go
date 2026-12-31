@@ -1364,13 +1364,16 @@ func renderRightWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 							}
 						},
 						core.Text{
+							TestID:      "banner-notice-text",
 							ContentFunc: ctrl.BannerNotice.Get,
 							StyleFunc: func() core.Style {
-								return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1}
+								return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}
 							},
 						},
 						core.View{
-							OnPress: func(core.PressEvent) { ctrl.BannerNotice.Set("") },
+							TestID:  "btn-dismiss-banner",
+							Style:   core.Style{FlexShrink: core.Shrink(0)},
+							OnPress: func(core.PressEvent) { ctrl.DismissBannerNotice() },
 							Children: []core.Node{
 								lucideIcon(lucide.X(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
 							},

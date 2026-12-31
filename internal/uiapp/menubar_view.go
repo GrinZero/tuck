@@ -481,9 +481,9 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 		return vstack(
 			core.Style{Width: core.Pct(100), Gap: 6},
 			hstack(
-				core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
+				core.Style{Width: core.Pct(100), Gap: 12, AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween, Overflow: core.Hidden},
 				hstack(
-					core.Style{Gap: 7, AlignItems: core.AlignCenter},
+					core.Style{Gap: 7, AlignItems: core.AlignCenter, FlexShrink: core.Shrink(0)},
 					core.Text{
 						Content: title,
 						StyleFunc: func() core.Style {
@@ -497,10 +497,31 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 						},
 					},
 				),
-				core.Text{
-					TestID:      countTestID,
-					ContentFunc: subtitleFn,
-					StyleFunc:   func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Hint} },
+				core.View{
+					Style: core.Style{
+						Direction:      core.Row,
+						FlexShrink:     core.Shrink(1),
+						MinWidth:       core.Pt(0),
+						Overflow:       core.Hidden,
+						JustifyContent: core.JustifyEnd,
+						AlignItems:     core.AlignCenter,
+					},
+					Children: []core.Node{
+						core.Text{
+							TestID:        countTestID,
+							ContentFunc:   subtitleFn,
+							MaxLines:      1,
+							EllipsizeMode: core.EllipsizeTail,
+							StyleFunc: func() core.Style {
+								return core.Style{
+									FontSize:   11,
+									Color:      paletteFor(ctrl.IsDark.Get()).Hint,
+									FlexShrink: core.Shrink(1),
+									MinWidth:   core.Pt(0),
+								}
+							},
+						},
+					},
 				},
 			),
 			core.View{
@@ -1002,9 +1023,6 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 			"menubar-hidden-count",
 			func() []menubar.LiveMenuItem { return ctrl.MenuBarStatus.Get().HiddenLiveItems() },
 			func() string {
-				if note := ctrl.MenuBarStatus.Get().LastActionNote; note != "" {
-					return note
-				}
 				return fmt.Sprintf("%d 个真实图标 · 收纳隐藏", ctrl.MenuBarHiddenCount())
 			},
 			core.View{

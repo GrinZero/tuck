@@ -97,6 +97,7 @@ type Plugin struct {
 
 	onStatusChange func(Status)
 	onConfigChange func(config.MenuBarConfig)
+	trayCompactor  func(compact bool)
 }
 
 // Meta returns declarative metadata for the MenuBar organizer plugin.
@@ -227,6 +228,28 @@ func (p *Plugin) SetConfigSyncListener(fn func(config.MenuBarConfig)) {
 	p.mu.Lock()
 	p.onConfigChange = fn
 	p.mu.Unlock()
+}
+
+// SetTrayCompactor registers an optional host callback that temporarily strips Tuck's own tray
+// title text during off-screen move recovery (and restores it unconditionally when done).
+func (p *Plugin) SetTrayCompactor(fn func(compact bool)) {
+	p.mu.Lock()
+	p.trayCompactor = fn
+	p.mu.Unlock()
+}
+
+// ClearError clears the last move/bridge error and transient action note (e.g. when the user
+// dismisses the top notice banner).
+func (p *Plugin) ClearError() {
+	p.mu.Lock()
+	changed := p.lastError != "" || p.lastActionNote != ""
+	p.lastError = ""
+	p.lastActionNote = ""
+	listener := p.onStatusChange
+	p.mu.Unlock()
+	if changed {
+		p.notifyStatus(listener)
+	}
 }
 
 // SetPreviewVisible controls on-demand pixel capture: when false (and Tuck Bar is closed),
@@ -1811,7 +1834,6 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	fail := func(msg string, userCancel bool) (string, error) {
 		p.mu.Lock()
 		p.lastError = msg
-		p.lastActionNote = msg
 		if userCancel {
 			p.metrics.MoveUserCancelled++
 		} else {
@@ -1894,10 +1916,24 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 
 	needAHExpand := intent.TargetSection == SectionAlwaysHidden || Section(it.Zone) == SectionAlwaysHidden
 	expandedTemporarily := false
+	trayCompacted := false
+	moveOverrideActive := false
+	ovrBackend, hasOvrBackend := p.backend.(MoveOverrideBackend)
 
-	// Unified guaranteed cleanup path: restores latest desired state (never resurrects spacer if deactivated!).
+	p.mu.Lock()
+	trayCompactor := p.trayCompactor
+	p.mu.Unlock()
+
+	// Unified guaranteed cleanup path: restores temporary tray compaction, control-item overrides,
+	// and latest desired spacer state on every exit (success, failure, cancellation, or deactivation).
 	defer func() {
 		cancel()
+		if moveOverrideActive && hasOvrBackend {
+			ovrBackend.SetMoveOverride(false, false, false, false)
+		}
+		if trayCompacted && trayCompactor != nil {
+			trayCompactor(false)
+		}
 		p.mu.Lock()
 		p.moveInFlight = false
 		p.moveCancel = nil
@@ -2002,19 +2038,94 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		return fail("检测到您正在操作鼠标或按键，已中止后台自动移动", true)
 	}
 
-	// Execute ONE single atomic hidden-cursor Cmd+Drag (never retry-thrash the user's pointer).
 	if ctx.Err() != nil {
 		return fail("移动途中模块已停用，已安全中止", false)
 	}
-	plan, planErr := ComputeMoveIntentPlan(liveItem, intent, snap, false)
-	if planErr != nil {
-		return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, planErr.Error()), false)
-	}
-	if err := p.backend.CmdDrag(plan.FromX, plan.FromY, plan.ToX, plan.ToY, plan.Steps); err != nil {
-		if strings.Contains(err.Error(), "user_intervened") {
-			return fail("检测到您手动移动了鼠标，已立即中止自动拖拽且未抢回光标", true)
+
+	// Off-screen recovery chain: when the separator, spacer, or target icon is currently off-screen
+	// (e.g. crowded notch-right menu bar), temporarily strip Tuck's own tray title text and narrow
+	// Tuck's control items, then re-probe geometry to recover space before moving.
+	needOffScreenRelief := !snap.SeparatorOnScreen || !liveItem.OnScreen ||
+		(snap.SpacerFound && !snap.SpacerOnScreen && intent.TargetSection == SectionHidden)
+	if needOffScreenRelief {
+		relieved := false
+		if trayCompactor != nil {
+			trayCompactor(true)
+			trayCompacted = true
+			relieved = true
 		}
-		return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, err.Error()), false)
+		if hasOvrBackend {
+			ovrBackend.SetMoveOverride(true, true, false, false)
+			moveOverrideActive = true
+			relieved = true
+		}
+		if relieved {
+			if _, waitErr := p.waitStableGeometry(ctx, true); waitErr == nil {
+				if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil && reSnap.SeparatorFound {
+					snap = reSnap
+					if reItem, reOK, reAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator); reOK && !reAmbig {
+						liveItem = reItem
+					}
+				}
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		return fail("移动途中模块已停用，已安全中止", false)
+	}
+
+	// Primary path: Ice-aligned window-anchored Cmd-down/up move (works even when the menu bar
+	// right of the notch stays full or control anchors sit behind the notch / off-screen).
+	executedMove := false
+	var winMoveErr error
+	if winBackend, hasWinMove := p.backend.(WindowMoveBackend); hasWinMove {
+		winPlan, wpErr := ComputeWindowMovePlan(liveItem, intent, snap)
+		if wpErr == nil && (winPlan.NeedsSpacerAnchor || winPlan.NeedsAHSpacerAnchor) && hasOvrBackend {
+			ovrBackend.SetMoveOverride(true, !snap.SeparatorOnScreen || moveOverrideActive, winPlan.NeedsSpacerAnchor, winPlan.NeedsAHSpacerAnchor)
+			moveOverrideActive = true
+			if _, waitErr := p.waitStableGeometry(ctx, true); waitErr == nil {
+				if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil && reSnap.SeparatorFound {
+					snap = reSnap
+					if reItem, reOK, reAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator); reOK && !reAmbig {
+						liveItem = reItem
+					}
+					winPlan, wpErr = ComputeWindowMovePlan(liveItem, intent, snap)
+				}
+			}
+		}
+		if wpErr == nil && winPlan.TargetWindowID != 0 && !winPlan.NeedsSpacerAnchor && !winPlan.NeedsAHSpacerAnchor {
+			winMoveErr = winBackend.MoveWindowAnchored(winPlan.SrcWindowID, winPlan.OwnerPID, winPlan.TargetWindowID, winPlan.PlaceLeft)
+			if winMoveErr == nil {
+				executedMove = true
+			} else if strings.Contains(winMoveErr.Error(), "user_intervened") {
+				return fail("检测到您正在操作鼠标或按键，已立即中止自动移动且未抢回光标", true)
+			} else if strings.Contains(winMoveErr.Error(), "accessibility_denied") {
+				return fail("需要授予「辅助功能」权限才能物理移动顶栏图标", false)
+			}
+		} else if wpErr != nil {
+			winMoveErr = wpErr
+		} else {
+			winMoveErr = fmt.Errorf("未找到可用的控制锚点窗口")
+		}
+	}
+
+	// Safe version/environment fallback: when window-anchored move is unavailable or rejected by
+	// this macOS build/process, fall back to physical on-screen Cmd+Drag ONLY if reachable.
+	if !executedMove {
+		plan, planErr := ComputeMoveIntentPlan(liveItem, intent, snap, false)
+		if planErr != nil {
+			if winMoveErr != nil {
+				return fail(fmt.Sprintf("移动「%s」至%s失败：%s（%s）", liveItem.Owner, zoneLabel, planErr.Error(), winMoveErr.Error()), false)
+			}
+			return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, planErr.Error()), false)
+		}
+		if err := p.backend.CmdDrag(plan.FromX, plan.FromY, plan.ToX, plan.ToY, plan.Steps); err != nil {
+			if strings.Contains(err.Error(), "user_intervened") {
+				return fail("检测到您手动移动了鼠标，已立即中止自动拖拽且未抢回光标", true)
+			}
+			return fail(fmt.Sprintf("移动「%s」至%s失败：%s", liveItem.Owner, zoneLabel, err.Error()), false)
+		}
 	}
 	if ctx.Err() != nil {
 		return fail("移动途中模块已停用，已安全中止", false)
@@ -2241,10 +2352,7 @@ func (p *Plugin) computeHealthLocked(pendingCount int) (HealthState, string) {
 	}
 	if p.hasGeometry && !p.fullScreen && !p.lastSnap.MenuBarAutoHide {
 		if !p.trayVisible || (p.lastSnap.SeparatorFound && !p.lastSnap.SeparatorOnScreen) {
-			if p.lastSnap.NotchRightX > 0 {
-				return HealthEntryOffScreen, "顶栏入口当前离屏（刘海右侧空间已满），可收窄右侧图标或按住 ⌘ 调整位置"
-			}
-			return HealthEntryOffScreen, "顶栏入口当前离屏（可能被过多图标挤出屏幕）"
+			return HealthEntryOffScreen, DescribeEntryOffScreenHealth(p.lastSnap, p.trayVisible)
 		}
 	}
 	if !p.hasGeometry || len(p.liveItems) == 0 {

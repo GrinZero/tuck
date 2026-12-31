@@ -374,6 +374,226 @@ func IsMoveIntentAlreadySatisfied(item LiveMenuItem, intent MoveIntent, snap Liv
 	return itemIdx == anchorIdx+1
 }
 
+// DescribeSeparatorOffScreenReason returns an accurate description of why the separator is
+// currently off-screen based on measured display and hardware notch coordinates (never
+// blindly claiming "left of notch" when the separator is actually occluded inside the notch).
+func DescribeSeparatorOffScreenReason(snap LiveSnapshot) string {
+	if !snap.SeparatorFound {
+		return "未定位到顶栏分隔符，请确认顶栏收纳已开启"
+	}
+	if snap.SeparatorOnScreen {
+		return ""
+	}
+	sepW := snap.SeparatorWidth
+	if sepW <= 0 {
+		sepW = 1
+	}
+	sepRight := snap.SeparatorX + sepW
+	if snap.NotchRightX > 0 {
+		if snap.NotchLeftX > 0 && sepRight <= snap.NotchLeftX {
+			return "分隔符当前位于刘海左侧"
+		}
+		if snap.NotchLeftX > 0 && snap.SeparatorX < snap.NotchRightX && sepRight > snap.NotchLeftX {
+			return "分隔符当前被刘海遮挡"
+		}
+		if snap.SeparatorX < snap.ScreenOriginX {
+			return "分隔符当前已被挤出屏幕左侧"
+		}
+		return "分隔符当前未在刘海右侧可视区显示"
+	}
+	if snap.SeparatorX < snap.ScreenOriginX {
+		return "分隔符当前已被挤出屏幕左侧"
+	}
+	return "分隔符当前未在可视顶栏区域显示"
+}
+
+// DescribeEntryOffScreenHealth builds truthful health banner copy based on measured
+// separator coordinates and tray visibility instead of assuming the separator sits left of the notch.
+func DescribeEntryOffScreenHealth(snap LiveSnapshot, trayVisible bool) string {
+	if snap.SeparatorFound && !snap.SeparatorOnScreen {
+		reason := DescribeSeparatorOffScreenReason(snap)
+		if snap.NotchRightX > 0 {
+			return fmt.Sprintf("顶栏%s（刘海右侧图标较满），可直接将图标拖入隐藏区腾出空间", reason)
+		}
+		return fmt.Sprintf("顶栏%s，可直接将图标拖入隐藏区腾出空间", reason)
+	}
+	if !trayVisible {
+		if snap.NotchRightX > 0 {
+			return "Tuck 顶栏托盘当前被刘海遮挡，可关闭托盘文字或将图标拖入隐藏区腾出空间"
+		}
+		return "Tuck 顶栏托盘当前离屏（可能被过多图标挤出屏幕），可将图标拖入隐藏区腾出空间"
+	}
+	return "顶栏入口当前离屏"
+}
+
+// ComputeWindowMovePlan builds an Ice-aligned window-anchored move plan:
+//   - Explicit neighbor anchor -> leftOfItem / rightOfItem that anchor window.
+//   - Non-empty target section -> adjacent to the target section's boundary neighbor
+//     (right of rightmost item for Hidden/Always-Hidden; left of leftmost item for Visible).
+//   - Empty Hidden / Always-Hidden -> left of the real spacer window (if spacer exists with
+//     zero width / missing WID, signals NeedsSpacerAnchor / NeedsAHSpacerAnchor so caller
+//     temporarily materializes a narrow anchor; falls back to separator ONLY when no spacer exists).
+//   - Empty Visible -> right of separator window.
+func ComputeWindowMovePlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapshot) (WindowMovePlan, error) {
+	if !snap.SeparatorFound {
+		return WindowMovePlan{}, fmt.Errorf("未定位到顶栏分隔符，请确认顶栏收纳已开启")
+	}
+	if item.WindowID == 0 {
+		return WindowMovePlan{}, fmt.Errorf("目标图标缺少有效窗口标识，无法执行窗口锚定移动")
+	}
+	ownerPID := item.OwnerPID
+	if ownerPID <= 0 {
+		ownerPID = item.SourcePID
+	}
+	if ownerPID <= 0 {
+		return WindowMovePlan{}, fmt.Errorf("目标图标缺少有效窗口属主进程标识，无法执行窗口锚定移动")
+	}
+
+	// 1. Explicit anchor item requested (e.g., drag-and-drop insertion before/after a neighbor).
+	if intent.AnchorKey != "" || intent.AnchorWindowID != 0 {
+		if anchor, ok, ambig := ResolveTargetIdentity(snap.Items, intent.AnchorKey, intent.AnchorWindowID, "", "", ""); ok && !ambig && anchor.WindowID != 0 && anchor.WindowID != item.WindowID {
+			anchorZone := Section(ClassifyZone(anchor.X+anchor.Width/2, snap, anchor.OnScreen))
+			if anchorZone == intent.TargetSection {
+				placeLeft := intent.InsertBefore
+				// macOS refuses dropping to the right of immovable system widgets (Clock/BentoBox/Siri).
+				if !placeLeft && anchor.Immovable {
+					placeLeft = true
+				}
+				return WindowMovePlan{
+					SrcWindowID:    item.WindowID,
+					OwnerPID:       ownerPID,
+					TargetWindowID: anchor.WindowID,
+					PlaceLeft:      placeLeft,
+					TargetLabel:    anchor.Owner,
+				}, nil
+			}
+		}
+	}
+
+	// Collect current items in the target section (excluding the moving item itself), sorted left-to-right.
+	secItems := make([]LiveMenuItem, 0, len(snap.Items))
+	for _, it := range snap.Items {
+		if it.WindowID == item.WindowID || it.WindowID == 0 {
+			continue
+		}
+		z := Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen))
+		if z == intent.TargetSection {
+			secItems = append(secItems, it)
+		}
+	}
+	slices.SortFunc(secItems, func(a, b LiveMenuItem) int {
+		if c := cmp.Compare(a.X, b.X); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.WindowID, b.WindowID)
+	})
+
+	// 2. Non-empty target section: anchor relative to a real neighbor inside that section.
+	if len(secItems) > 0 {
+		switch intent.TargetSection {
+		case SectionVisible:
+			// Anchor left of the leftmost visible item (safely left of Clock/BentoBox/Siri).
+			anchor := secItems[0]
+			return WindowMovePlan{
+				SrcWindowID:    item.WindowID,
+				OwnerPID:       ownerPID,
+				TargetWindowID: anchor.WindowID,
+				PlaceLeft:      true,
+				TargetLabel:    anchor.Owner,
+			}, nil
+		default: // SectionHidden, SectionAlwaysHidden
+			// Anchor right of the rightmost item in the hidden section (appends at section end, matching Ice).
+			anchor := secItems[len(secItems)-1]
+			return WindowMovePlan{
+				SrcWindowID:    item.WindowID,
+				OwnerPID:       ownerPID,
+				TargetWindowID: anchor.WindowID,
+				PlaceLeft:      false,
+				TargetLabel:    anchor.Owner,
+			}, nil
+		}
+	}
+
+	// 3. Empty target section: anchor against the real control item boundary.
+	switch intent.TargetSection {
+	case SectionHidden:
+		if snap.SpacerFound {
+			if !snap.SpacerOrderValid {
+				return WindowMovePlan{}, fmt.Errorf("顶栏分隔符与撑开条顺序异常，请关闭后重新开启顶栏收纳")
+			}
+			if snap.SpacerWindowID != 0 && snap.SpacerWidth > 0 {
+				return WindowMovePlan{
+					SrcWindowID:    item.WindowID,
+					OwnerPID:       ownerPID,
+					TargetWindowID: snap.SpacerWindowID,
+					PlaceLeft:      true,
+					TargetLabel:    "spacer",
+				}, nil
+			}
+			return WindowMovePlan{
+				SrcWindowID:       item.WindowID,
+				OwnerPID:          ownerPID,
+				PlaceLeft:         true,
+				TargetLabel:       "spacer",
+				NeedsSpacerAnchor: true,
+			}, nil
+		}
+		// Only when confirmed there is no spacer at all, fall back to separator.
+		if snap.SeparatorWindowID != 0 {
+			return WindowMovePlan{
+				SrcWindowID:    item.WindowID,
+				OwnerPID:       ownerPID,
+				TargetWindowID: snap.SeparatorWindowID,
+				PlaceLeft:      true,
+				TargetLabel:    "separator",
+			}, nil
+		}
+		return WindowMovePlan{}, fmt.Errorf("未找到隐藏区控制锚点窗口，无法执行跨区移动")
+
+	case SectionAlwaysHidden:
+		if snap.AlwaysHiddenSpacerFound {
+			if snap.AlwaysHiddenSpacerWindowID != 0 && snap.AlwaysHiddenSpacerWidth > 0 {
+				return WindowMovePlan{
+					SrcWindowID:    item.WindowID,
+					OwnerPID:       ownerPID,
+					TargetWindowID: snap.AlwaysHiddenSpacerWindowID,
+					PlaceLeft:      true,
+					TargetLabel:    "always_hidden_spacer",
+				}, nil
+			}
+			return WindowMovePlan{
+				SrcWindowID:         item.WindowID,
+				OwnerPID:            ownerPID,
+				PlaceLeft:           true,
+				TargetLabel:         "always_hidden_spacer",
+				NeedsAHSpacerAnchor: true,
+			}, nil
+		}
+		if snap.AlwaysHiddenSepFound && snap.AlwaysHiddenSepWindowID != 0 {
+			return WindowMovePlan{
+				SrcWindowID:    item.WindowID,
+				OwnerPID:       ownerPID,
+				TargetWindowID: snap.AlwaysHiddenSepWindowID,
+				PlaceLeft:      true,
+				TargetLabel:    "always_hidden_sep",
+			}, nil
+		}
+		return WindowMovePlan{}, fmt.Errorf("未找到始终隐藏区控制锚点窗口，无法执行跨区移动")
+
+	default: // SectionVisible
+		if snap.SeparatorWindowID != 0 {
+			return WindowMovePlan{
+				SrcWindowID:    item.WindowID,
+				OwnerPID:       ownerPID,
+				TargetWindowID: snap.SeparatorWindowID,
+				PlaceLeft:      false,
+				TargetLabel:    "separator",
+			}, nil
+		}
+		return WindowMovePlan{}, fmt.Errorf("未找到顶栏分隔符窗口，无法移回常显区")
+	}
+}
+
 // ComputeMoveIntentPlan computes exact physical Cmd+Drag coordinates for a unified MoveIntent:
 // supports three-zone boundaries, intra-section reordering before/after an anchor item,
 // empty-section control-item anchors, NotchLeftX..NotchRightX dead-zone avoidance, negative-origin
@@ -551,8 +771,8 @@ func ComputeMoveIntentPlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 		}, nil
 	}
 
-	if !snap.SeparatorOnScreen && snap.NotchRightX > 0 {
-		return DragPlan{}, fmt.Errorf("分隔符 ‹ 当前位于刘海区域左侧，无法自动跨区；请先按住 ⌘ 将 ‹ 拖到刘海右侧，或收窄右侧图标后再试")
+	if !snap.SeparatorOnScreen {
+		return DragPlan{}, fmt.Errorf("%s，当前无法执行在屏坐标拖拽", DescribeSeparatorOffScreenReason(snap))
 	}
 	return DragPlan{}, fmt.Errorf("图标「%s」当前未在可点击的顶栏区域显示，无法执行物理拖拽", item.Owner)
 }
@@ -566,6 +786,9 @@ func ComputeMoveIntentPlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 func VerifyMoveResult(orig LiveMenuItem, intent MoveIntent, beforeSnap, afterSnap LiveSnapshot) (LiveMenuItem, bool, string) {
 	if !afterSnap.SeparatorFound {
 		return LiveMenuItem{}, false, "回读快照缺失分隔符边界，拒绝按在屏状态猜测结果"
+	}
+	if afterSnap.SpacerFound && !afterSnap.SpacerOrderValid {
+		return LiveMenuItem{}, false, "回读快照检测到分隔符与撑开条顺序异常"
 	}
 	if beforeSnap.DisplayID != 0 && afterSnap.DisplayID != 0 && beforeSnap.DisplayID != afterSnap.DisplayID {
 		return LiveMenuItem{}, false, "拖拽期间活跃显示器发生变化，已中止校验"

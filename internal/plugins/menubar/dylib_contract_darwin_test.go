@@ -47,9 +47,12 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 		"separator_found",
 		"separator_on_screen",
 		"spacer_found",
+		"spacer_on_screen",
 		"spacer_order_valid",
 		"always_hidden_sep_found",
+		"always_hidden_sep_on_screen",
 		"always_hidden_spacer_found",
+		"always_hidden_spacer_on_screen",
 		"alt_drag_available",
 		"alt_spacer_found",
 	})
@@ -80,6 +83,9 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 		}
 		if menubar.IsTuckOwnItem(it) {
 			t.Errorf("live geometry probe leaked Tuck own status item: %+v", it)
+		}
+		if it.OwnerPID <= 0 {
+			t.Errorf("live geometry probe item missing real CG owner_pid: %+v", it)
 		}
 	}
 

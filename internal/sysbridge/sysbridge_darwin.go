@@ -48,6 +48,7 @@ var (
 
 	fnMenuBarSetCtrl       func(enabled, collapsed int32, style, trigger string)
 	fnMenuBarSetCtrlV2     func(enabled, hiddenCollapsed, alwaysHiddenEnabled, alwaysHiddenCollapsed, showDragMarkers int32, style, trigger string, hoverDelayMs int32, generation uint64)
+	fnMenuBarSetMoveOvr    func(active, compactSep, anchorSpacer, anchorAHSpacer int32)
 	fnMenuBarSetSepExp     func(expanded int32)
 	fnMenuBarSanitizePos   func()
 	fnMenuBarListJSON      func() uintptr
@@ -65,6 +66,7 @@ var (
 	fnMenuBarUserIdleMs    func() int32
 	fnMenuBarCmdDrag       func(fromX, toX int32) int32
 	fnMenuBarCmdDragEx     func(fromX, fromY, toX, toY, steps int32) int32
+	fnMenuBarMoveAnchored  func(srcWID uint32, ownerPID int32, targetWID uint32, placeLeft int32) int32
 	fnMenuBarClickAt       func(x, y int32) int32
 	fnCapturePreflight    func() int32
 	fnCaptureRequest      func() int32
@@ -164,6 +166,7 @@ func ensureLoaded() error {
 			{&fnIOPSReadPower, "tuck_iops_read_power", true},
 			{&fnMenuBarSetCtrl, "tuck_menubar_set_controller", true},
 			{&fnMenuBarSetCtrlV2, "tuck_menubar_set_controller_v2", true},
+			{&fnMenuBarSetMoveOvr, "tuck_menubar_set_move_override", false},
 			{&fnMenuBarSetSepExp, "tuck_menubar_set_separator_expanded", false},
 			{&fnMenuBarSanitizePos, "tuck_menubar_sanitize_positions", false},
 			{&fnMenuBarListJSON, "tuck_menubar_list_items_json", true},
@@ -181,6 +184,7 @@ func ensureLoaded() error {
 			{&fnMenuBarUserIdleMs, "tuck_menubar_user_idle_ms", false},
 			{&fnMenuBarCmdDrag, "tuck_menubar_cmd_drag", true},
 			{&fnMenuBarCmdDragEx, "tuck_menubar_cmd_drag_ex", false},
+			{&fnMenuBarMoveAnchored, "tuck_menubar_move_window_anchored", false},
 			{&fnMenuBarClickAt, "tuck_menubar_click_at", true},
 			{&fnCapturePreflight, "tuck_capture_preflight_access", true},
 			{&fnCaptureRequest, "tuck_capture_request_access", true},
@@ -338,6 +342,18 @@ func MenuBarSetSeparatorExpanded(expanded bool) {
 	fnMenuBarSetSepExp(boolToInt32(expanded))
 }
 
+func MenuBarSetMoveOverride(active, compactSep, anchorSpacer, anchorAHSpacer bool) {
+	if err := ensureLoaded(); err != nil || fnMenuBarSetMoveOvr == nil {
+		return
+	}
+	fnMenuBarSetMoveOvr(
+		boolToInt32(active),
+		boolToInt32(compactSep),
+		boolToInt32(anchorSpacer),
+		boolToInt32(anchorAHSpacer),
+	)
+}
+
 func MenuBarSanitizePositions() {
 	if err := ensureLoaded(); err != nil || fnMenuBarSanitizePos == nil {
 		return
@@ -481,6 +497,36 @@ func MenuBarCmdDragEx(fromX, fromY, toX, toY, steps int) error {
 		return fmt.Errorf("cmd-drag returned %d", rc)
 	}
 	return nil
+}
+
+func MenuBarMoveWindowAnchored(srcWID uint32, ownerPID int32, targetWID uint32, placeLeft bool) error {
+	if err := ensureLoaded(); err != nil {
+		return err
+	}
+	if fnMenuBarMoveAnchored == nil {
+		return fmt.Errorf("window_move_unsupported")
+	}
+	rc := fnMenuBarMoveAnchored(srcWID, ownerPID, targetWID, boolToInt32(placeLeft))
+	switch rc {
+	case 0:
+		return nil
+	case -1:
+		return fmt.Errorf("accessibility_denied")
+	case -10:
+		return fmt.Errorf("user_intervened")
+	case -20:
+		return fmt.Errorf("window_move_unsupported")
+	case -21:
+		return fmt.Errorf("window_frame_unavailable")
+	case -22:
+		return fmt.Errorf("event_tap_timeout")
+	case -23:
+		return fmt.Errorf("frame_unchanged")
+	case -24:
+		return fmt.Errorf("position_mismatch")
+	default:
+		return fmt.Errorf("window-anchored move returned %d", rc)
+	}
 }
 
 func MenuBarClickAt(x, y int) error {

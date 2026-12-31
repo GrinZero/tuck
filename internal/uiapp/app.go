@@ -398,6 +398,33 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 				c.scheduleSaveConfig(cfgCopy)
 			})
 		})
+		p.SetTrayCompactor(func(compact bool) {
+			if c.closed.Load() || c.opts.SkipTray {
+				return
+			}
+			done := make(chan struct{})
+			c.safePost(func() {
+				defer close(done)
+				if c.tray == nil {
+					return
+				}
+				if compact {
+					if c.ShowTrayTitle.Get() {
+						c.tray.SetTitle("")
+					}
+					return
+				}
+				if c.ShowTrayTitle.Get() {
+					c.tray.SetTitle(brand.AppName)
+				} else {
+					c.tray.SetTitle("")
+				}
+			})
+			select {
+			case <-done:
+			case <-time.After(180 * time.Millisecond):
+			}
+		})
 		c.menuBarPlugin = p
 		return p
 	})
@@ -1368,6 +1395,15 @@ func (c *Controller) IsMenuBarMoveInFlight() bool {
 		return false
 	}
 	return c.menuBarPlugin.IsMoveInFlight()
+}
+
+// DismissBannerNotice closes the top notice banner and clears any lingering menu bar error/note.
+func (c *Controller) DismissBannerNotice() {
+	c.BannerNotice.Set("")
+	if c.menuBarPlugin != nil {
+		c.menuBarPlugin.ClearError()
+		c.MenuBarStatus.Set(c.menuBarPlugin.Status())
+	}
 }
 
 func (c *Controller) ExecuteMenuBarMoveIntent(intent menubar.MoveIntent) {

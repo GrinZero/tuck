@@ -59,7 +59,8 @@ type LiveMenuItem struct {
 	Disambiguator string `json:"disambiguator,omitempty"`
 	WindowID      uint32 `json:"window_id"`
 	DisplayID     uint32 `json:"display_id,omitempty"`
-	SourcePID     int32  `json:"source_pid,omitempty"`
+	SourcePID     int32  `json:"source_pid,omitempty"` // AX-resolved app PID (or CG owner PID when AX unavailable)
+	OwnerPID      int32  `json:"owner_pid,omitempty"`  // Real CoreGraphics kCGWindowOwnerPID (e.g. Control Center on macOS 26)
 	Owner         string `json:"owner"`
 	AppName       string `json:"app_name,omitempty"`
 	BundleID      string `json:"bundle_id,omitempty"`
@@ -104,22 +105,35 @@ type LiveSnapshot struct {
 	ConflictDetected        bool           `json:"conflict_detected"`
 	ConflictManagers        []string       `json:"conflict_managers,omitempty"`
 	ExternalSpacerCount     int            `json:"external_spacer_count"`
-	SeparatorFound          bool           `json:"separator_found"`
-	SeparatorX              int            `json:"separator_x"`
-	SeparatorY              int            `json:"separator_y"`
-	SeparatorWidth          int            `json:"separator_width"`
-	SeparatorHeight         int            `json:"separator_height"`
-	SeparatorOnScreen       bool           `json:"separator_on_screen"`
-	SpacerFound             bool           `json:"spacer_found"`
-	SpacerX                 int            `json:"spacer_x"`
-	SpacerWidth             int            `json:"spacer_width"`
-	SpacerOrderValid        bool           `json:"spacer_order_valid"`
-	AlwaysHiddenSepFound    bool           `json:"always_hidden_sep_found"`
-	AlwaysHiddenSepX        int            `json:"always_hidden_sep_x"`
-	AlwaysHiddenSepWidth    int            `json:"always_hidden_sep_width"`
-	AlwaysHiddenSpacerFound bool           `json:"always_hidden_spacer_found"`
-	AlwaysHiddenSpacerX     int            `json:"always_hidden_spacer_x"`
-	AlwaysHiddenSpacerWidth int            `json:"always_hidden_spacer_width"`
+	SeparatorFound             bool           `json:"separator_found"`
+	SeparatorWindowID          uint32         `json:"separator_window_id,omitempty"`
+	SeparatorX                 int            `json:"separator_x"`
+	SeparatorY                 int            `json:"separator_y"`
+	SeparatorWidth             int            `json:"separator_width"`
+	SeparatorHeight            int            `json:"separator_height"`
+	SeparatorOnScreen          bool           `json:"separator_on_screen"`
+	SpacerFound                bool           `json:"spacer_found"`
+	SpacerWindowID             uint32         `json:"spacer_window_id,omitempty"`
+	SpacerX                    int            `json:"spacer_x"`
+	SpacerY                    int            `json:"spacer_y,omitempty"`
+	SpacerWidth                int            `json:"spacer_width"`
+	SpacerHeight               int            `json:"spacer_height,omitempty"`
+	SpacerOnScreen             bool           `json:"spacer_on_screen,omitempty"`
+	SpacerOrderValid           bool           `json:"spacer_order_valid"`
+	AlwaysHiddenSepFound       bool           `json:"always_hidden_sep_found"`
+	AlwaysHiddenSepWindowID    uint32         `json:"always_hidden_sep_window_id,omitempty"`
+	AlwaysHiddenSepX           int            `json:"always_hidden_sep_x"`
+	AlwaysHiddenSepY           int            `json:"always_hidden_sep_y,omitempty"`
+	AlwaysHiddenSepWidth       int            `json:"always_hidden_sep_width"`
+	AlwaysHiddenSepHeight      int            `json:"always_hidden_sep_height,omitempty"`
+	AlwaysHiddenSepOnScreen    bool           `json:"always_hidden_sep_on_screen,omitempty"`
+	AlwaysHiddenSpacerFound    bool           `json:"always_hidden_spacer_found"`
+	AlwaysHiddenSpacerWindowID uint32         `json:"always_hidden_spacer_window_id,omitempty"`
+	AlwaysHiddenSpacerX        int            `json:"always_hidden_spacer_x"`
+	AlwaysHiddenSpacerY        int            `json:"always_hidden_spacer_y,omitempty"`
+	AlwaysHiddenSpacerWidth    int            `json:"always_hidden_spacer_width"`
+	AlwaysHiddenSpacerHeight   int            `json:"always_hidden_spacer_height,omitempty"`
+	AlwaysHiddenSpacerOnScreen bool           `json:"always_hidden_spacer_on_screen,omitempty"`
 	ScreenOriginX           int            `json:"screen_origin_x"`
 	ScreenWidth             int            `json:"screen_width"`
 	NotchLeftX              int            `json:"notch_left_x"`
@@ -320,6 +334,29 @@ type NativeBackend interface {
 	UserIdleMs() int
 	WaitEvent(timeoutMs int) (NativeEvent, bool)
 	WakeEvents()
+}
+
+// WindowMovePlan describes an Ice-style window-anchored move relative to a target anchor window.
+type WindowMovePlan struct {
+	SrcWindowID         uint32
+	OwnerPID            int32
+	TargetWindowID      uint32
+	PlaceLeft           bool // true = leftOfItem, false = rightOfItem
+	TargetLabel         string
+	NeedsSpacerAnchor   bool // spacer exists but is 0-width / lacks a usable window anchor
+	NeedsAHSpacerAnchor bool // always-hidden spacer exists but is 0-width / lacks a usable window anchor
+}
+
+// WindowMoveBackend is an optional capability implemented by backends that support
+// Ice-style window-anchored Cmd-down/up moves (works even when off-screen or behind a notch).
+type WindowMoveBackend interface {
+	MoveWindowAnchored(srcWID uint32, ownerPID int32, targetWID uint32, placeLeft bool) error
+}
+
+// MoveOverrideBackend is an optional capability for temporarily narrowing Tuck's own control
+// items and materializing a recognizable non-zero spacer anchor during a move transaction.
+type MoveOverrideBackend interface {
+	SetMoveOverride(active, compactSep, anchorSpacer, anchorAHSpacer bool)
 }
 
 // DragPlan describes one verified physical Cmd+Drag gesture.
