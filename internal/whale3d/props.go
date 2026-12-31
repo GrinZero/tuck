@@ -36,20 +36,27 @@ func srgb(r, g, b float32) [3]float32 {
 
 // buildSphere generates a UV sphere with interleaved [px,py,pz,nx,ny,nz].
 func buildSphere(radius float32, latSegs, lonSegs int) Primitive {
-	var verts []float32
-	var indices []uint32
+	verts := make([]float32, 0, (latSegs+1)*(lonSegs+1)*6)
+	indices := make([]uint32, 0, latSegs*lonSegs*6)
+	cosPhi := make([]float64, lonSegs+1)
+	sinPhi := make([]float64, lonSegs+1)
+	invLon := 2.0 * math.Pi / float64(lonSegs)
+	for x := 0; x <= lonSegs; x++ {
+		phi := float64(x) * invLon
+		cosPhi[x] = math.Cos(phi)
+		sinPhi[x] = math.Sin(phi)
+	}
+	invLat := math.Pi / float64(latSegs)
 	for y := 0; y <= latSegs; y++ {
-		v := float64(y) / float64(latSegs)
-		theta := v * math.Pi
+		theta := float64(y) * invLat
 		sinT := math.Sin(theta)
 		cosT := math.Cos(theta)
+		ny := float32(cosT)
+		py := ny * radius
 		for x := 0; x <= lonSegs; x++ {
-			u := float64(x) / float64(lonSegs)
-			phi := u * 2.0 * math.Pi
-			nx := float32(math.Cos(phi) * sinT)
-			ny := float32(cosT)
-			nz := float32(math.Sin(phi) * sinT)
-			verts = append(verts, nx*radius, ny*radius, nz*radius, nx, ny, nz)
+			nx := float32(cosPhi[x] * sinT)
+			nz := float32(sinPhi[x] * sinT)
+			verts = append(verts, nx*radius, py, nz*radius, nx, ny, nz)
 		}
 	}
 	stride := uint32(lonSegs + 1)
@@ -71,37 +78,54 @@ func buildRoundedBox(hx, hy, hz float32, p float64, latSegs, lonSegs int) Primit
 		if v == 0 {
 			return 0
 		}
-		s := 1.0
 		if v < 0 {
-			s = -1.0
-			v = -v
+			return -math.Pow(-v, exp)
 		}
-		return s * math.Pow(v, exp)
+		return math.Pow(v, exp)
 	}
-	var verts []float32
-	var indices []uint32
+	verts := make([]float32, 0, (latSegs+1)*(lonSegs+1)*6)
+	indices := make([]uint32, 0, latSegs*lonSegs*6)
+	// Hoist all longitude trig & pow calls out of the nested loop (~15x fewer pow/trig calls).
+	cuP := make([]float64, lonSegs+1)
+	suP := make([]float64, lonSegs+1)
+	cuN := make([]float64, lonSegs+1)
+	suN := make([]float64, lonSegs+1)
+	invLon := 2.0 * math.Pi / float64(lonSegs)
+	expN := 2.0 - p
+	for x := 0; x <= lonSegs; x++ {
+		u := -math.Pi + float64(x)*invLon
+		cu := math.Cos(u)
+		su := math.Sin(u)
+		cuP[x] = signPow(cu, p)
+		suP[x] = signPow(su, p)
+		cuN[x] = signPow(cu, expN)
+		suN[x] = signPow(su, expN)
+	}
+	invHx := 1.0 / maxFloat32(hx, 0.05)
+	invHy := 1.0 / maxFloat32(hy, 0.05)
+	invHz := 1.0 / maxFloat32(hz, 0.05)
+	invLat := math.Pi / float64(latSegs)
 	for y := 0; y <= latSegs; y++ {
-		v := -math.Pi/2 + (float64(y)/float64(latSegs))*math.Pi
+		v := -math.Pi/2 + float64(y)*invLat
 		cv := math.Cos(v)
 		sv := math.Sin(v)
+		cvP := signPow(cv, p)
+		py := float32(signPow(sv, p)) * hy
+		cvN := signPow(cv, expN)
+		nyBase := float32(signPow(sv, expN)) * invHy
 		for x := 0; x <= lonSegs; x++ {
-			u := -math.Pi + (float64(x)/float64(lonSegs))*2.0*math.Pi
-			cu := math.Cos(u)
-			su := math.Sin(u)
+			px := float32(cvP*cuP[x]) * hx
+			pz := float32(cvP*suP[x]) * hz
 
-			px := float32(signPow(cv, p)*signPow(cu, p)) * hx
-			py := float32(signPow(sv, p)) * hy
-			pz := float32(signPow(cv, p)*signPow(su, p)) * hz
-
-			// Smooth outward normal approximation via gradient
-			nx := float32(signPow(cv, 2-p)*signPow(cu, 2-p)) / maxFloat32(hx, 0.05)
-			ny := float32(signPow(sv, 2-p)) / maxFloat32(hy, 0.05)
-			nz := float32(signPow(cv, 2-p)*signPow(su, 2-p)) / maxFloat32(hz, 0.05)
+			nx := float32(cvN*cuN[x]) * invHx
+			ny := nyBase
+			nz := float32(cvN*suN[x]) * invHz
 			nlen := float32(math.Sqrt(float64(nx*nx + ny*ny + nz*nz)))
 			if nlen > 1e-5 {
-				nx /= nlen
-				ny /= nlen
-				nz /= nlen
+				invL := 1.0 / nlen
+				nx *= invL
+				ny *= invL
+				nz *= invL
 			} else {
 				ny = 1
 			}
@@ -123,14 +147,22 @@ func buildRoundedBox(hx, hy, hz float32, p float64, latSegs, lonSegs int) Primit
 
 // buildTorus generates a smooth torus (used for saucer rings, coffee cup handle, and Pin ring).
 func buildTorus(majorR, minorR float32, majSegs, minSegs int, arc float64) Primitive {
-	var verts []float32
-	var indices []uint32
+	verts := make([]float32, 0, (majSegs+1)*(minSegs+1)*6)
+	indices := make([]uint32, 0, majSegs*minSegs*6)
+	cvTab := make([]float64, minSegs+1)
+	svTab := make([]float64, minSegs+1)
+	invMin := 2.0 * math.Pi / float64(minSegs)
+	for j := 0; j <= minSegs; j++ {
+		v := float64(j) * invMin
+		cvTab[j] = math.Cos(v)
+		svTab[j] = math.Sin(v)
+	}
+	invMaj := arc / float64(majSegs)
 	for i := 0; i <= majSegs; i++ {
-		u := (float64(i) / float64(majSegs)) * arc
+		u := float64(i) * invMaj
 		cu, su := math.Cos(u), math.Sin(u)
 		for j := 0; j <= minSegs; j++ {
-			v := (float64(j) / float64(minSegs)) * 2.0 * math.Pi
-			cv, sv := math.Cos(v), math.Sin(v)
+			cv, sv := cvTab[j], svTab[j]
 			rr := float64(majorR) + float64(minorR)*cv
 			px := float32(rr * cu)
 			py := float32(float64(minorR) * sv)
@@ -156,12 +188,23 @@ func buildTorus(majorR, minorR float32, majSegs, minSegs int, arc float64) Primi
 
 // buildCylinder generates a tapered cylinder with top and bottom caps (for coffee cup body, crema, saucer).
 func buildCylinder(rBottom, rTop, height float32, segs int) Primitive {
-	var verts []float32
-	var indices []uint32
+	verts := make([]float32, 0, (4*(segs+1)+2)*6)
+	indices := make([]uint32, 0, segs*12)
 	halfH := height * 0.5
+
+	cosA := make([]float32, segs+1)
+	sinA := make([]float32, segs+1)
+	invSegs := 2.0 * math.Pi / float64(segs)
+	for i := 0; i <= segs; i++ {
+		ang := float64(i) * invSegs
+		cosA[i] = float32(math.Cos(ang))
+		sinA[i] = float32(math.Sin(ang))
+	}
 
 	// Side wall
 	slope := (rBottom - rTop) / maxFloat32(height, 0.01)
+	invSlopeNorm := float32(1.0 / math.Sqrt(float64(1.0+slope*slope)))
+	nySide := slope * invSlopeNorm
 	for y := 0; y <= 1; y++ {
 		py := -halfH
 		r := rBottom
@@ -170,16 +213,8 @@ func buildCylinder(rBottom, rTop, height float32, segs int) Primitive {
 			r = rTop
 		}
 		for i := 0; i <= segs; i++ {
-			ang := (float64(i) / float64(segs)) * 2.0 * math.Pi
-			ca, sa := float32(math.Cos(ang)), float32(math.Sin(ang))
-			nx, ny, nz := ca, slope, sa
-			nlen := float32(math.Sqrt(float64(nx*nx + ny*ny + nz*nz)))
-			if nlen > 1e-5 {
-				nx /= nlen
-				ny /= nlen
-				nz /= nlen
-			}
-			verts = append(verts, ca*r, py, sa*r, nx, ny, nz)
+			ca, sa := cosA[i], sinA[i]
+			verts = append(verts, ca*r, py, sa*r, ca*invSlopeNorm, nySide, sa*invSlopeNorm)
 		}
 	}
 	stride := uint32(segs + 1)
@@ -195,8 +230,7 @@ func buildCylinder(rBottom, rTop, height float32, segs int) Primitive {
 	topCenter := uint32(len(verts) / 6)
 	verts = append(verts, 0, halfH, 0, 0, 1, 0)
 	for i := 0; i <= segs; i++ {
-		ang := (float64(i) / float64(segs)) * 2.0 * math.Pi
-		verts = append(verts, float32(math.Cos(ang))*rTop, halfH, float32(math.Sin(ang))*rTop, 0, 1, 0)
+		verts = append(verts, cosA[i]*rTop, halfH, sinA[i]*rTop, 0, 1, 0)
 	}
 	for i := 0; i < segs; i++ {
 		indices = append(indices, topCenter, topCenter+1+uint32(i+1), topCenter+1+uint32(i))
@@ -206,8 +240,7 @@ func buildCylinder(rBottom, rTop, height float32, segs int) Primitive {
 	botCenter := uint32(len(verts) / 6)
 	verts = append(verts, 0, -halfH, 0, 0, -1, 0)
 	for i := 0; i <= segs; i++ {
-		ang := (float64(i) / float64(segs)) * 2.0 * math.Pi
-		verts = append(verts, float32(math.Cos(ang))*rBottom, -halfH, float32(math.Sin(ang))*rBottom, 0, -1, 0)
+		verts = append(verts, cosA[i]*rBottom, -halfH, sinA[i]*rBottom, 0, -1, 0)
 	}
 	for i := 0; i < segs; i++ {
 		indices = append(indices, botCenter, botCenter+1+uint32(i), botCenter+1+uint32(i+1))

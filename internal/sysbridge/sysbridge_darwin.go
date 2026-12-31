@@ -3,11 +3,13 @@
 package sysbridge
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -51,6 +53,7 @@ var (
 	fnMenuBarListJSONEx    func(includeIcons int32) uintptr
 	fnMenuBarProbeGeomJSON func() uintptr
 	fnMenuBarResolveAXJSON func(timeoutMs int32) uintptr
+	fnMenuBarClearAXCache  func()
 	fnMenuBarCaptureIcons  func(widsCSV string) uintptr
 	fnMenuBarClearIcons    func()
 	fnMenuBarWaitEventJSON func(timeoutMs int32) uintptr
@@ -80,6 +83,8 @@ var (
 	fnPinClose            func(pinID string)
 	fnPinCloseAll         func()
 	fnPinPollEvent        func() uintptr
+	fnCaptureWaitEvents   func(timeoutMs int32) int32
+	fnCaptureWakeEvents   func()
 
 	fnPermAXTrusted      func() int32
 	fnPermAXRequest      func() int32
@@ -161,6 +166,7 @@ func ensureLoaded() error {
 			{&fnMenuBarListJSONEx, "tuck_menubar_list_items_json_ex", false},
 			{&fnMenuBarProbeGeomJSON, "tuck_menubar_probe_geometry_json", true},
 			{&fnMenuBarResolveAXJSON, "tuck_menubar_resolve_ax_json", true},
+			{&fnMenuBarClearAXCache, "tuck_menubar_clear_ax_cache", false},
 			{&fnMenuBarCaptureIcons, "tuck_menubar_capture_icons_json", true},
 			{&fnMenuBarClearIcons, "tuck_menubar_clear_icon_cache", false},
 			{&fnMenuBarWaitEventJSON, "tuck_menubar_wait_event_json", true},
@@ -190,6 +196,8 @@ func ensureLoaded() error {
 			{&fnPinClose, "tuck_pin_close", true},
 			{&fnPinCloseAll, "tuck_pin_close_all", true},
 			{&fnPinPollEvent, "tuck_pin_poll_event_json", true},
+			{&fnCaptureWaitEvents, "tuck_capture_wait_events", true},
+			{&fnCaptureWakeEvents, "tuck_capture_wake_events", false},
 			{&fnPermAXTrusted, "tuck_permission_accessibility_trusted", false},
 			{&fnPermAXRequest, "tuck_permission_request_accessibility", false},
 			{&fnPermIMStatus, "tuck_permission_input_monitoring_status", false},
@@ -219,21 +227,28 @@ func cstrToGoAndFree(ptr uintptr) string {
 		}
 	}()
 	// Cap at 8MB so base64-encoded real menu bar PNG icons are never truncated.
-	// Measure C-string length first so we do a single allocation instead of ~20 append reallocations.
-	const maxLen = uintptr(8 << 20)
-	var n uintptr
-	for n < maxLen {
-		if *(*byte)(unsafe.Pointer(ptr + n)) == 0 {
+	// Scan strictly within 4KB page boundaries via SIMD-accelerated bytes.IndexByte
+	// and copy once directly into a single strings.Builder allocation.
+	const maxLen = 8 << 20
+	var total int
+	for total < maxLen {
+		cur := ptr + uintptr(total)
+		pageRem := 4096 - int(cur&4095)
+		chunk := min(pageRem, maxLen-total)
+		slice := unsafe.Slice((*byte)(unsafe.Pointer(cur)), chunk)
+		if idx := bytes.IndexByte(slice, 0); idx >= 0 {
+			total += idx
 			break
 		}
-		n++
+		total += chunk
 	}
-	if n == 0 {
+	if total == 0 {
 		return ""
 	}
-	buf := make([]byte, n)
-	copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n))
-	return string(buf)
+	var b strings.Builder
+	b.Grow(total)
+	b.Write(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), total))
+	return b.String()
 }
 
 func IOPMAcquire(assertionType, reason string) (uint32, error) {
@@ -335,6 +350,13 @@ func MenuBarResolveAXJSON(timeoutMs int) (string, error) {
 		return "", fmt.Errorf("tuck_menubar_resolve_ax_json symbol unavailable")
 	}
 	return cstrToGoAndFree(fnMenuBarResolveAXJSON(int32(timeoutMs))), nil
+}
+
+func MenuBarClearAXCache() {
+	if err := ensureLoaded(); err != nil || fnMenuBarClearAXCache == nil {
+		return
+	}
+	fnMenuBarClearAXCache()
 }
 
 func MenuBarCaptureIconsJSON(widsCSV string) (string, error) {
@@ -654,6 +676,27 @@ func PinPollEventJSON() string {
 		return ""
 	}
 	return cstrToGoAndFree(fnPinPollEvent())
+}
+
+// CaptureWaitEvents blocks until a capture overlay or pin event arrives (or CaptureWakeEvents is called).
+// timeoutMs < 0 waits indefinitely with zero idle polling. Returns a non-nil error if libtuck_sys
+// failed to load so callers exit cleanly instead of busy-spinning.
+func CaptureWaitEvents(timeoutMs int) (bool, error) {
+	if err := ensureLoaded(); err != nil {
+		return false, err
+	}
+	if fnCaptureWaitEvents == nil {
+		return false, fmt.Errorf("tuck_capture_wait_events symbol unavailable")
+	}
+	return fnCaptureWaitEvents(int32(timeoutMs)) != 0, nil
+}
+
+// CaptureWakeEvents wakes any goroutine blocked in CaptureWaitEvents.
+func CaptureWakeEvents() {
+	if err := ensureLoaded(); err != nil || fnCaptureWakeEvents == nil {
+		return
+	}
+	fnCaptureWakeEvents()
 }
 
 // AccessibilityTrusted returns true if macOS Accessibility (AXIsProcessTrusted) is granted.

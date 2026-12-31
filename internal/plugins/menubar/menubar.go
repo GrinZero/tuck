@@ -273,18 +273,27 @@ func (p *Plugin) Activate() error {
 	p.generation++
 	gen := p.generation
 	enableNative := p.enableNativeItems && !p.deferNativeStart
+	cfg := p.cfg.Clone()
 	p.mu.Unlock()
 
 	// Fast geometry-only probe FIRST so we detect external menu bar manager conflict
 	// BEFORE ever mounting Tuck's own spacers!
 	snap, err := p.probeGeometryAndApply(gen, false)
+	readOnly := false
 	if err == nil && enableNative {
 		if snap.ConflictLevel == "confirmed" {
 			p.enterReadOnlyConflictLocked(snap)
+			readOnly = true
 		} else {
 			p.startEventPump(lifeGen)
 			p.syncNativeControllerForLifecycle(lifeGen, false)
 		}
+	}
+	p.mu.Lock()
+	stillValid := !p.closed && p.state == plugin.StateActive && p.cfg.Enabled && p.lifecycleGen == lifeGen && !p.readOnlyConflict
+	p.mu.Unlock()
+	if stillValid && !readOnly && !cfg.Collapsed && cfg.AutoCollapse && cfg.ExpandMode == "inline" {
+		p.scheduleAutoCollapse(cfg.AutoCollapseSec)
 	}
 	p.resolveAXAsync(gen)
 	p.maybeCaptureIconsAsync(gen)
@@ -388,12 +397,16 @@ func (p *Plugin) StartNativeController() {
 	// notifications during the slow probe NEVER abort one-shot native controller startup.
 	p.mu.Lock()
 	stillValid := !p.closed && p.state == plugin.StateActive && p.cfg.Enabled && p.lifecycleGen == lifeGen && !p.readOnlyConflict
+	cfg := p.cfg.Clone()
 	p.mu.Unlock()
 	if !stillValid {
 		return
 	}
 	p.startEventPump(lifeGen)
 	p.syncNativeControllerForLifecycle(lifeGen, false)
+	if !cfg.Collapsed && cfg.AutoCollapse && cfg.ExpandMode == "inline" {
+		p.scheduleAutoCollapse(cfg.AutoCollapseSec)
+	}
 
 	p.spawnSafe("startup-refresh", func() {
 		if settleInterval > 0 {
@@ -582,7 +595,8 @@ func (p *Plugin) startEventPump(lifeGen uint64) {
 				return
 			default:
 			}
-			ev, ok := p.backend.WaitEvent(1000)
+			// Block without idle polling; stopEventPump() wakes WaitEvent immediately via WakeEvents().
+			ev, ok := p.backend.WaitEvent(3600000)
 			select {
 			case <-stopCh:
 				return
@@ -2063,7 +2077,7 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 // Truthful Health Computation & Status Snapshot
 // =========================================================================
 
-func (p *Plugin) computeHealthLocked() (HealthState, string) {
+func (p *Plugin) computeHealthLocked(pendingCount int) (HealthState, string) {
 	if p.bridgeError != "" {
 		return HealthBridgeError, "原生桥接加载失败：" + p.bridgeError
 	}
@@ -2078,9 +2092,8 @@ func (p *Plugin) computeHealthLocked() (HealthState, string) {
 		return HealthManagerConflict, fmt.Sprintf("检测到外部菜单栏管理器冲突（%s）· 只读保护中，Tuck 已撤回占位条以防顶栏入口离屏", mgrs)
 	}
 	if p.hasGeometry && !p.lastSnap.AccessibilityTrusted {
-		pending := len(p.pendingReconcileIntentsLocked())
-		if pending > 0 {
-			return HealthNoPermission, fmt.Sprintf("未授予「辅助功能」权限，已配置的 %d 个隐藏项暂无法自动收纳，授权后将自动对账", pending)
+		if pendingCount > 0 {
+			return HealthNoPermission, fmt.Sprintf("未授予「辅助功能」权限，已配置的 %d 个隐藏项暂无法自动收纳，授权后将自动对账", pendingCount)
 		}
 		return HealthNoPermission, "未授予「辅助功能」权限，无法识别托管应用或执行物理排序"
 	}
@@ -2102,10 +2115,10 @@ func (p *Plugin) computeHealthLocked() (HealthState, string) {
 func (p *Plugin) Status() Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	health, healthMsg := p.computeHealthLocked()
+	pendingIntents := p.pendingReconcileIntentsLocked()
+	health, healthMsg := p.computeHealthLocked(len(pendingIntents))
 	tb := p.tuckBar
 	tb.Items = cloneLiveItems(p.tuckBar.Items)
-	pendingIntents := p.pendingReconcileIntentsLocked()
 	var pendingNames []string
 	if len(pendingIntents) > 0 {
 		pendingNames = make([]string, 0, len(pendingIntents))

@@ -11,7 +11,7 @@
 #include <string.h>
 #include <time.h>
 
-typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, void *ctx);
+typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, uint64_t activation_epoch, void *ctx);
 
 #define SC_MAX_PENDING_NOTIFIES 8
 
@@ -19,6 +19,7 @@ typedef struct sc_pending_notify {
     char slot_name[32];
     char expr[64];
     char action_kind[24];
+    uint64_t activation_epoch;
 } sc_pending_notify_t;
 
 typedef struct sc_tap_engine {
@@ -32,6 +33,7 @@ typedef struct sc_tap_engine {
     bool stop_requested;
     pthread_t thread;
     CFRunLoopRef runloop;
+    CFRunLoopSourceRef stop_source;
     CFMachPortRef tap;
     CFRunLoopSourceRef tap_source;
     CFRunLoopTimerRef deadline_timer;
@@ -40,6 +42,7 @@ typedef struct sc_tap_engine {
     atomic_uint_fast64_t middle_passthrough_count;
     atomic_uint_fast64_t intercepted_count;
     atomic_uint_fast64_t action_count;
+    atomic_uint_fast64_t activation_epoch;
 
     char last_action[128];
     char last_error[160];
@@ -51,6 +54,15 @@ typedef struct sc_tap_engine {
     void *notify_ctx;
 } sc_tap_engine_t;
 
+static dispatch_queue_t sc_notify_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("dev.pocketlake.tuck.sidechord.notify", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 static uint64_t monotonic_ms(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
 }
@@ -59,7 +71,7 @@ static bool lookup_keycode(const char *key, CGKeyCode *out_code, bool *out_is_fn
     *out_is_fn_key = false;
     if (!key || !*key) return false;
 
-    struct { const char *name; CGKeyCode code; bool fn; } table[] = {
+    static const struct { const char *name; CGKeyCode code; bool fn; } table[] = {
         {"return", 36, false}, {"enter", 36, false},
         {"tab", 48, false}, {"space", 49, false},
         {"delete", 51, false}, {"backspace", 51, false},
@@ -242,12 +254,14 @@ static void engine_fsm_action_cb(const sc_action_event_t *ev, void *user_data) {
     const char *slot = ev->slot_name ? ev->slot_name : "slot";
     snprintf(eng->last_action, sizeof(eng->last_action), "%s -> %s (%s)",
              slot, ev->binding.expr, kind_str);
-    /* Queue notification to fire AFTER eng->lock is released to avoid re-entrancy deadlocks. */
+    /* Queue notification to dispatch asynchronously AFTER eng->lock is released:
+     * keeps CGEventTap real-time critical path allocation-free and guarantees zero lock inversion. */
     if (eng->notify_fn && eng->pending_notify_count < SC_MAX_PENDING_NOTIFIES) {
         sc_pending_notify_t *pn = &eng->pending_notifies[eng->pending_notify_count++];
         snprintf(pn->slot_name, sizeof(pn->slot_name), "%s", slot);
         snprintf(pn->expr, sizeof(pn->expr), "%s", ev->binding.expr);
         snprintf(pn->action_kind, sizeof(pn->action_kind), "%s", kind_str);
+        pn->activation_epoch = (uint64_t)atomic_load(&eng->activation_epoch);
     }
 }
 
@@ -280,7 +294,13 @@ static void dispatch_pending_notifies(
         return;
     }
     for (size_t i = 0; i < count; i++) {
-        fn(items[i].slot_name, items[i].expr, items[i].action_kind, ctx);
+        NSString *slotCopy = [NSString stringWithUTF8String:items[i].slot_name] ?: @"slot";
+        NSString *exprCopy = [NSString stringWithUTF8String:items[i].expr] ?: @"";
+        NSString *kindCopy = [NSString stringWithUTF8String:items[i].action_kind] ?: @"tap";
+        uint64_t epoch = items[i].activation_epoch;
+        dispatch_async(sc_notify_queue(), ^{
+            fn(slotCopy.UTF8String, exprCopy.UTF8String, kindCopy.UTF8String, epoch, ctx);
+        });
     }
 }
 
@@ -395,6 +415,11 @@ static CGEventRef event_tap_callback(CGEventTapProxy proxy, CGEventType type, CG
     }
 }
 
+static void sc_tap_stop_source_perform(void *info) {
+    (void)info;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
 static void *tap_thread_main(void *arg) {
     sc_tap_engine_t *eng = (sc_tap_engine_t *)arg;
     @autoreleasepool {
@@ -430,7 +455,15 @@ static void *tap_thread_main(void *arg) {
                 deadline_timer_cb,
                 &tctx
             );
-            if (!src || !timer) {
+            CFRunLoopSourceContext stopCtx;
+            memset(&stopCtx, 0, sizeof(stopCtx));
+            stopCtx.perform = sc_tap_stop_source_perform;
+            CFRunLoopSourceRef stopSrc = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &stopCtx);
+            if (!src || !timer || !stopSrc) {
+                if (stopSrc) {
+                    CFRunLoopSourceInvalidate(stopSrc);
+                    CFRelease(stopSrc);
+                }
                 if (timer) {
                     CFRunLoopTimerInvalidate(timer);
                     CFRelease(timer);
@@ -448,8 +481,13 @@ static void *tap_thread_main(void *arg) {
                 return NULL;
             }
 
+            CFRunLoopAddSource(rl, stopSrc, kCFRunLoopCommonModes);
+            CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+            CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
+
             pthread_mutex_lock(&eng->lock);
             eng->runloop = (CFRunLoopRef)CFRetain(rl);
+            eng->stop_source = (CFRunLoopSourceRef)CFRetain(stopSrc);
             eng->tap = tap;
             eng->tap_source = src;
             eng->deadline_timer = timer;
@@ -457,8 +495,6 @@ static void *tap_thread_main(void *arg) {
             bool already_stopped = eng->stop_requested;
             pthread_mutex_unlock(&eng->lock);
 
-            CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-            CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
             if (!already_stopped) {
                 CGEventTapEnable(tap, true);
                 for (;;) {
@@ -468,7 +504,8 @@ static void *tap_thread_main(void *arg) {
                     if (should_stop) {
                         break;
                     }
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+                    /* Zero idle wakeups/sec; latched v0 stop_source guarantees immediate stop. */
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, false);
                 }
             }
 
@@ -478,8 +515,15 @@ static void *tap_thread_main(void *arg) {
             CGEventTapEnable(tap, false);
             CFRunLoopRemoveTimer(rl, timer, kCFRunLoopCommonModes);
             CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
+            CFRunLoopRemoveSource(rl, stopSrc, kCFRunLoopCommonModes);
             CFRunLoopTimerInvalidate(timer);
+            CFRunLoopSourceInvalidate(stopSrc);
             CFMachPortInvalidate(tap);
+            if (eng->stop_source) {
+                CFRelease(eng->stop_source);
+                eng->stop_source = NULL;
+            }
+            CFRelease(stopSrc);
             CFRelease(timer);
             CFRelease(src);
             CFRelease(tap);
@@ -514,6 +558,17 @@ sc_tap_engine_t *sc_tap_engine_create(sc_action_notify_fn notify_fn, void *notif
     return eng;
 }
 
+void sc_tap_engine_set_epoch(sc_tap_engine_t *eng, uint64_t epoch) {
+    if (!eng) return;
+    atomic_store(&eng->activation_epoch, epoch);
+}
+
+void sc_tap_engine_drain_notifications(void) {
+    // Synchronize with serial notify queue so all in-flight async callbacks complete
+    // before deactivate/destroy returns (deadlock-free: notify queue never takes eng->lock).
+    dispatch_sync(sc_notify_queue(), ^{});
+}
+
 void sc_tap_engine_stop(sc_tap_engine_t *eng) {
     if (!eng) return;
     pthread_mutex_lock(&eng->lock);
@@ -524,16 +579,26 @@ void sc_tap_engine_stop(sc_tap_engine_t *eng) {
     if (rl) {
         CFRetain(rl);
     }
+    CFRunLoopSourceRef stopSrc = eng->stop_source;
+    if (stopSrc) {
+        CFRetain(stopSrc);
+    }
     pthread_t th = eng->thread;
     pthread_mutex_unlock(&eng->lock);
 
+    if (stopSrc) {
+        CFRunLoopSourceSignal(stopSrc);
+        CFRelease(stopSrc);
+    }
     if (rl) {
+        CFRunLoopWakeUp(rl);
         CFRunLoopStop(rl);
         CFRelease(rl);
     }
     if (should_join) {
         pthread_join(th, NULL);
     }
+    sc_tap_engine_drain_notifications();
 }
 
 void sc_tap_engine_destroy(sc_tap_engine_t *eng) {
@@ -605,6 +670,7 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
 typedef struct sc_lock_test_ctx {
     sc_action_notify_fn notify_fn;
     void *notify_ctx;
+    uint64_t epoch;
     atomic_bool stop;
     atomic_int fires;
 } sc_lock_test_ctx_t;
@@ -613,18 +679,19 @@ static void *sc_lock_test_worker(void *arg) {
     sc_lock_test_ctx_t *tctx = (sc_lock_test_ctx_t *)arg;
     for (int i = 0; i < 64 && !atomic_load(&tctx->stop); i++) {
         if (tctx->notify_fn) {
-            tctx->notify_fn("up_tap", "return", "tap", tctx->notify_ctx);
+            tctx->notify_fn("up_tap", "return", "tap", tctx->epoch, tctx->notify_ctx);
         }
         atomic_fetch_add(&tctx->fires, 1);
     }
     return NULL;
 }
 
-bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *notify_ctx) {
+bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, uint64_t epoch, void *notify_ctx) {
     for (int iter = 0; iter < 8; iter++) {
         sc_lock_test_ctx_t tctx;
         tctx.notify_fn = notify_fn;
         tctx.notify_ctx = notify_ctx;
+        tctx.epoch = epoch;
         atomic_init(&tctx.stop, false);
         atomic_init(&tctx.fires, 0);
         pthread_t th;
@@ -638,6 +705,7 @@ bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *no
         atomic_store(&tctx.stop, true);
         pthread_join(th, NULL);
     }
+    sc_tap_engine_drain_notifications();
     return true;
 }
 

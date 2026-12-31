@@ -12,15 +12,17 @@
 
 /* Forward declarations from hid_probe.m & event_tap.m */
 typedef struct sc_tap_engine sc_tap_engine_t;
-typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, void *ctx);
+typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, uint64_t activation_epoch, void *ctx);
 
 extern NSData *sc_probe_hid_devices_json(void);
 extern sc_tap_engine_t *sc_tap_engine_create(sc_action_notify_fn notify_fn, void *notify_ctx);
+extern void sc_tap_engine_set_epoch(sc_tap_engine_t *eng, uint64_t epoch);
+extern void sc_tap_engine_drain_notifications(void);
 extern void sc_tap_engine_stop(sc_tap_engine_t *eng);
 extern void sc_tap_engine_destroy(sc_tap_engine_t *eng);
 extern bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bool enable_live);
 extern NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active);
-extern bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *notify_ctx);
+extern bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, uint64_t epoch, void *notify_ctx);
 extern NSDictionary *sc_tap_engine_eval_esc_guard(const char *expr, bool is_down, uint64_t user_mods);
 
 static nsgo_nativeext_bytes_v1 str_bytes(const char *s) {
@@ -53,6 +55,7 @@ typedef struct side_chord_plugin {
     sc_config_t current_cfg;
     bool live_requested;
     atomic_bool active;
+    atomic_uint_fast64_t activation_epoch;
 } side_chord_plugin_t;
 
 /*
@@ -85,17 +88,17 @@ static NSString *safe_utf8_string(const char *s, NSString *fallback) {
     return str ?: fallback;
 }
 
-static void on_live_action_notify(const char *slot_name, const char *expr, const char *action_kind, void *ctx) {
+static void on_live_action_notify(const char *slot_name, const char *expr, const char *action_kind, uint64_t ev_epoch, void *ctx) {
     side_chord_plugin_t *p = (side_chord_plugin_t *)ctx;
-    if (!p || !atomic_load(&p->active)) {
+    if (!p || !atomic_load(&p->active) || atomic_load(&p->activation_epoch) != ev_epoch) {
         return;
     }
-    /* Leaf lock only: NEVER acquire g_plugin_lock here to prevent AB-BA deadlock with stop/join. */
+    /* Leaf lock only: NEVER acquire g_plugin_lock here to prevent AB-BA deadlock with stop/join/drain. */
     pthread_mutex_lock(&g_notify_lock);
     bool enabled = g_notify_enabled;
     nsgo_nativeext_host_v1 host = g_notify_host;
     pthread_mutex_unlock(&g_notify_lock);
-    if (!enabled || !atomic_load(&p->active) || !host.invoke_host) {
+    if (!enabled || !atomic_load(&p->active) || atomic_load(&p->activation_epoch) != ev_epoch || !host.invoke_host) {
         return;
     }
     @autoreleasepool {
@@ -289,6 +292,10 @@ static nsgo_nativeext_status_t side_chord_init(
             sc_tap_engine_t *old_engine = g_plugin.engine;
             g_plugin.engine = NULL;
             atomic_store(&g_plugin.active, false);
+            uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+            if (old_engine) {
+                sc_tap_engine_set_epoch(old_engine, nextEpoch);
+            }
             pthread_mutex_unlock(&g_plugin_lock);
             if (old_engine) {
                 sc_tap_engine_destroy(old_engine);
@@ -300,11 +307,13 @@ static nsgo_nativeext_status_t side_chord_init(
             }
 
             pthread_mutex_lock(&g_plugin_lock);
-            memset(&g_plugin, 0, sizeof(g_plugin));
             g_plugin.host = *host;
+            g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
             sc_config_default(&g_plugin.current_cfg);
             g_plugin.live_requested = false;
             atomic_store(&g_plugin.active, false);
+            uint64_t initEpoch = (uint64_t)atomic_load(&g_plugin.activation_epoch);
+            sc_tap_engine_set_epoch(new_engine, initEpoch);
             g_plugin.engine = new_engine;
             set_notify_state(false, host);
             pthread_mutex_unlock(&g_plugin_lock);
@@ -324,11 +333,21 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
         @try {
             pthread_mutex_lock(&g_plugin_lock);
             nsgo_nativeext_host_v1 host = g_plugin.host;
+            uint64_t epoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+            if (g_plugin.engine) {
+                sc_tap_engine_set_epoch(g_plugin.engine, epoch);
+            }
             atomic_store(&g_plugin.active, true);
             pthread_mutex_unlock(&g_plugin_lock);
 
             if (!host.invoke_host) {
                 atomic_store(&g_plugin.active, false);
+                uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+                pthread_mutex_lock(&g_plugin_lock);
+                if (g_plugin.engine) {
+                    sc_tap_engine_set_epoch(g_plugin.engine, nextEpoch);
+                }
+                pthread_mutex_unlock(&g_plugin_lock);
                 return NSGO_NATIVEEXT_ERR_INVALID_ARG;
             }
 
@@ -352,6 +371,12 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
             nsgo_nativeext_status_t st = host.invoke_host(host.host_handle, &reg);
             if (st != NSGO_NATIVEEXT_OK) {
                 atomic_store(&g_plugin.active, false);
+                uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+                pthread_mutex_lock(&g_plugin_lock);
+                if (g_plugin.engine) {
+                    sc_tap_engine_set_epoch(g_plugin.engine, nextEpoch);
+                }
+                pthread_mutex_unlock(&g_plugin_lock);
                 return st;
             }
             pthread_mutex_lock(&g_plugin_lock);
@@ -377,10 +402,12 @@ static nsgo_nativeext_status_t side_chord_deactivate(nsgo_nativeext_handle_t ins
         @try {
             pthread_mutex_lock(&g_plugin_lock);
             atomic_store(&g_plugin.active, false);
+            uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
             set_notify_state(false, NULL);
             sc_tap_engine_t *eng = g_plugin.engine;
             g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
             if (eng) {
+                sc_tap_engine_set_epoch(eng, nextEpoch);
                 /* Safe: on_live_action_notify only uses leaf g_notify_lock, never g_plugin_lock. */
                 sc_tap_engine_stop(eng);
             }
@@ -399,10 +426,14 @@ static nsgo_nativeext_status_t side_chord_destroy(nsgo_nativeext_handle_t instan
         @try {
             pthread_mutex_lock(&g_plugin_lock);
             atomic_store(&g_plugin.active, false);
+            uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
             set_notify_state(false, NULL);
             sc_tap_engine_t *eng = g_plugin.engine;
             g_plugin.engine = NULL;
             g_plugin.host.invoke_host = NULL;
+            if (eng) {
+                sc_tap_engine_set_epoch(eng, nextEpoch);
+            }
             pthread_mutex_unlock(&g_plugin_lock);
             if (eng) {
                 sc_tap_engine_destroy(eng);
@@ -495,7 +526,8 @@ static nsgo_nativeext_status_t side_chord_invoke(
                  * and is joined before returning.
                  */
                 pthread_mutex_lock(&g_plugin_lock);
-                bool ok = sc_tap_engine_test_stop_with_notify(on_live_action_notify, &g_plugin);
+                uint64_t curEpoch = (uint64_t)atomic_load(&g_plugin.activation_epoch);
+                bool ok = sc_tap_engine_test_stop_with_notify(on_live_action_notify, curEpoch, &g_plugin);
                 pthread_mutex_unlock(&g_plugin_lock);
                 NSDictionary *res = @{@"ok": [NSNumber numberWithBool:ok ? YES : NO]};
                 NSData *resp = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil]

@@ -819,21 +819,22 @@ func migrateBuiltInPluginKeys(plugins map[string]PluginRecord) {
 	}
 }
 
-// SaveAtomic writes pretty-printed JSON via unique temp file + sync + rename.
-func SaveAtomic(path string, cfg AppConfig) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir config dir: %w", err)
-	}
-	// Marshal from a defensive snapshot so callers sharing cfg cannot race on Plugins map.
+// MarshalAtomic encodes a defensive deep copy of cfg into the exact canonical pretty-printed bytes written by SaveAtomic.
+func MarshalAtomic(cfg AppConfig) ([]byte, error) {
 	data, err := json.MarshalIndent(cfg.Clone(), "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
+		return nil, fmt.Errorf("marshal config: %w", err)
 	}
-	data = append(data, '\n')
+	return append(data, '\n'), nil
+}
+
+func writeTempConfig(dir string, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("mkdir config dir: %w", err)
+	}
 	tmpFile, err := os.CreateTemp(dir, ".tuck-config-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
+		return "", fmt.Errorf("create temp config: %w", err)
 	}
 	tmp := tmpFile.Name()
 	cleanupTmp := true
@@ -844,41 +845,107 @@ func SaveAtomic(path string, cfg AppConfig) error {
 	}()
 	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()
-		return fmt.Errorf("chmod temp config: %w", err)
+		return "", fmt.Errorf("chmod temp config: %w", err)
 	}
 	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()
-		return fmt.Errorf("write temp config: %w", err)
+		return "", fmt.Errorf("write temp config: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
-		return fmt.Errorf("sync temp config: %w", err)
+		return "", fmt.Errorf("sync temp config: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("rename config: %w", err)
+		return "", fmt.Errorf("close temp config: %w", err)
 	}
 	cleanupTmp = false
+	return tmp, nil
+}
+
+// SaveAtomicBytes writes pre-serialized config bytes via unique temp file + sync + atomic rename.
+func SaveAtomicBytes(path string, data []byte) error {
+	tmp, err := writeTempConfig(filepath.Dir(path), data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename config: %w", err)
+	}
 	return nil
 }
 
-// Watcher polls config.json content hash so external edits hot-reload cleanly
-// without platform-specific kqueue edge cases on atomic renames.
+// SaveAtomic writes pretty-printed JSON via unique temp file + sync + rename.
+func SaveAtomic(path string, cfg AppConfig) error {
+	data, err := MarshalAtomic(cfg)
+	if err != nil {
+		return err
+	}
+	return SaveAtomicBytes(path, data)
+}
+
+// SaveAtomicAndMark serializes cfg once, writes it atomically via unique temp file + sync, and marks watcher
+// with the exact written bytes under Watcher.ioMu so host self-saves never race Watcher.checkOnce
+// while keeping only the single latest saved hash (external reverts to older content always reload).
+func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
+	data, err := MarshalAtomic(cfg)
+	if err != nil {
+		return err
+	}
+	tmp, err := writeTempConfig(filepath.Dir(path), data)
+	if err != nil {
+		return err
+	}
+	if w != nil {
+		w.ioMu.Lock()
+		defer w.ioMu.Unlock()
+		w.markSavedBytesLocked(data)
+		w.hasPendingSave = false
+		if err := os.Rename(tmp, path); err != nil {
+			_ = os.Remove(tmp)
+			w.resyncFromDiskLocked()
+			return fmt.Errorf("rename config: %w", err)
+		}
+		w.recordStatFromDiskLocked()
+		return nil
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename config: %w", err)
+	}
+	return nil
+}
+
+// Watcher observes config.json changes using OS file-system events (kqueue on macOS)
+// with SHA-256 deduplication so external edits hot-reload in ~milliseconds with zero idle disk I/O.
 type Watcher struct {
 	path     string
 	interval time.Duration
 	onChange func(AppConfig)
 	onError  func(error)
 
-	mu       sync.Mutex
-	lastHash [32]byte
-	hasHash  bool
-	started  bool
-	stopped  bool
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	mu      sync.Mutex
+	started bool
+	stopped bool
+
+	// ioMu serializes host SaveAtomicAndMark rename + hash/stat updates against checkOnce reads
+	// so only the single latest hash is needed for self-save deduplication.
+	// pendingSaveHash supports callers that invoke MarkSaved before SaveAtomic (which fsyncs a
+	// temp file before rename): it suppresses the upcoming self-save without clobbering lastHash
+	// for the still-on-disk file while the temp file is syncing.
+	ioMu            sync.Mutex
+	lastHash        [32]byte
+	hasHash         bool
+	pendingSaveHash [32]byte
+	hasPendingSave  bool
+	lastSize        int64
+	lastMtime       int64
+	hasStat         bool
+
+	wakeMu sync.Mutex
+	wakeFn func()
+	stopCh chan struct{}
+	doneCh chan struct{}
 }
 
 // NewWatcher creates a hot-reload watcher for path.
@@ -894,6 +961,11 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
+	if info, err := os.Stat(path); err == nil {
+		w.lastSize = info.Size()
+		w.lastMtime = info.ModTime().UnixNano()
+		w.hasStat = true
+	}
 	if raw, err := os.ReadFile(path); err == nil {
 		w.lastHash = sha256.Sum256(raw)
 		w.hasHash = true
@@ -901,17 +973,57 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 	return w
 }
 
+func (w *Watcher) markSavedBytesLocked(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	w.lastHash = sha256.Sum256(raw)
+	w.hasHash = true
+}
+
+// MarkSavedBytes records the single latest hash of host-serialized bytes without re-marshaling or disk reads.
+func (w *Watcher) MarkSavedBytes(raw []byte) {
+	if w == nil || len(raw) == 0 {
+		return
+	}
+	w.ioMu.Lock()
+	w.pendingSaveHash = sha256.Sum256(raw)
+	w.hasPendingSave = true
+	w.ioMu.Unlock()
+}
+
+func (w *Watcher) recordStatFromDiskLocked() {
+	if info, err := os.Stat(w.path); err == nil {
+		w.lastSize = info.Size()
+		w.lastMtime = info.ModTime().UnixNano()
+		w.hasStat = true
+	}
+}
+
+func (w *Watcher) resyncFromDiskLocked() {
+	if raw, err := os.ReadFile(w.path); err == nil {
+		w.lastHash = sha256.Sum256(raw)
+		w.hasHash = true
+		w.hasPendingSave = false
+		w.recordStatFromDiskLocked()
+	}
+}
+
 // MarkSaved records the hash of a host-initiated save so we do not double-reload.
+// Prefer SaveAtomicAndMark when persisting from concurrent callers to avoid re-marshaling.
 func (w *Watcher) MarkSaved(cfg AppConfig) {
 	if w == nil {
 		return
 	}
-	if raw, err := os.ReadFile(w.path); err == nil {
-		w.mu.Lock()
-		w.lastHash = sha256.Sum256(raw)
-		w.hasHash = true
-		w.mu.Unlock()
+	data, err := MarshalAtomic(cfg)
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
+	if err == nil {
+		w.pendingSaveHash = sha256.Sum256(data)
+		w.hasPendingSave = true
+		return
 	}
+	w.resyncFromDiskLocked()
 }
 
 // Start begins watching in a background goroutine. Calling Start multiple times
@@ -935,54 +1047,96 @@ func (w *Watcher) Start() {
 				fmt.Fprintf(os.Stderr, "[tuck] config watcher recovered panic: %v\n", r)
 			}
 		}()
-		ticker := time.NewTicker(w.interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-w.stopCh:
-				return
-			case <-ticker.C:
-				w.checkOnceSafe()
-			}
-		}
+		w.watchLoop()
 	}()
 }
 
-func (w *Watcher) checkOnceSafe() {
+func (w *Watcher) watchLoopPoll() {
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.checkOnce(false)
+		}
+	}
+}
+
+func (w *Watcher) callOnErrorSafe(err error) {
+	if w.onError == nil {
+		return
+	}
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "[tuck] config watcher callback recovered panic: %v\n", r)
+			fmt.Fprintf(os.Stderr, "[tuck] config watcher onError callback recovered panic: %v\n", r)
 		}
 	}()
-	w.checkOnce()
+	w.onError(err)
 }
 
-func (w *Watcher) checkOnce() {
+func (w *Watcher) callOnChangeSafe(cfg AppConfig) {
+	if w.onChange == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] config watcher onChange callback recovered panic: %v\n", r)
+		}
+	}()
+	w.onChange(cfg)
+}
+
+func (w *Watcher) checkOnce(forceRead bool) {
+	w.ioMu.Lock()
+	info, err := os.Stat(w.path)
+	if err != nil {
+		w.ioMu.Unlock()
+		return
+	}
+	size := info.Size()
+	mtime := info.ModTime().UnixNano()
+	if !forceRead && w.hasStat && size == w.lastSize && mtime == w.lastMtime {
+		w.ioMu.Unlock()
+		return
+	}
 	raw, err := os.ReadFile(w.path)
 	if err != nil {
+		w.ioMu.Unlock()
 		return
 	}
 	sum := sha256.Sum256(raw)
-	w.mu.Lock()
-	unchanged := w.hasHash && sum == w.lastHash
-	if !unchanged {
+	unchanged := false
+	if w.hasPendingSave && sum == w.pendingSaveHash {
+		// Expected upcoming self-save landed on disk: promote it to lastHash and clear pending.
 		w.lastHash = sum
 		w.hasHash = true
+		w.hasPendingSave = false
+		unchanged = true
+	} else if w.hasHash && sum == w.lastHash {
+		// File on disk still matches the previously observed version (e.g. directory event fired
+		// while a temp file is still syncing before atomic rename); keep pendingSaveHash intact.
+		unchanged = true
+	} else {
+		// Genuine external modification: adopt new on-disk hash and clear any stale pending self-save.
+		w.lastHash = sum
+		w.hasHash = true
+		w.hasPendingSave = false
 	}
-	w.mu.Unlock()
+	w.lastSize = size
+	w.lastMtime = mtime
+	w.hasStat = true
+	w.ioMu.Unlock()
 	if unchanged {
 		return
 	}
 	cfg, err := EnsureAndLoad(w.path)
 	if err != nil {
-		if w.onError != nil {
-			w.onError(err)
-		}
+		w.callOnErrorSafe(err)
 		return
 	}
-	if w.onChange != nil {
-		w.onChange(cfg.Clone())
-	}
+	w.callOnChangeSafe(cfg.Clone())
 }
 
 // Stop terminates the background watcher. Safe to call concurrently, multiple
@@ -998,7 +1152,14 @@ func (w *Watcher) Stop() {
 	}
 	started := w.started
 	w.mu.Unlock()
-	if started {
-		<-w.doneCh
+	if !started {
+		return
 	}
+	w.wakeMu.Lock()
+	wake := w.wakeFn
+	w.wakeMu.Unlock()
+	if wake != nil {
+		wake()
+	}
+	<-w.doneCh
 }

@@ -272,26 +272,19 @@ func ParseGLB(data []byte) (*Scene, error) {
 		return int(baseU), stride, nil
 	}
 
-	readVec3 := func(accIdx int) ([][3]float32, error) {
+	readVec3Layout := func(accIdx int) (base, stride, count int, err error) {
 		if accIdx < 0 || accIdx >= len(doc.Accessors) {
-			return nil, fmt.Errorf("accessor %d out of range", accIdx)
+			return 0, 0, 0, fmt.Errorf("accessor %d out of range", accIdx)
 		}
 		acc := doc.Accessors[accIdx]
 		if acc.ComponentType != 5126 || acc.Type != "VEC3" {
-			return nil, fmt.Errorf("accessor %d expected float32 VEC3, got comp=%d type=%s", accIdx, acc.ComponentType, acc.Type)
+			return 0, 0, 0, fmt.Errorf("accessor %d expected float32 VEC3, got comp=%d type=%s", accIdx, acc.ComponentType, acc.Type)
 		}
-		base, stride, err := validateAccessorSpan(accIdx, acc, 12)
+		base, stride, err = validateAccessorSpan(accIdx, acc, 12)
 		if err != nil {
-			return nil, err
+			return 0, 0, 0, err
 		}
-		res := make([][3]float32, acc.Count)
-		for k := 0; k < acc.Count; k++ {
-			off := base + k*stride
-			res[k][0] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off : off+4]))
-			res[k][1] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off+4 : off+8]))
-			res[k][2] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off+8 : off+12]))
-		}
-		return res, nil
+		return base, stride, acc.Count, nil
 	}
 
 	readIndices := func(accIdx int) ([]uint32, error) {
@@ -315,21 +308,39 @@ func ParseGLB(data []byte) (*Scene, error) {
 			return nil, err
 		}
 		res := make([]uint32, acc.Count)
+		if acc.Count == 0 {
+			return res, nil
+		}
 		switch acc.ComponentType {
 		case 5123: // UNSIGNED_SHORT
-			for k := 0; k < acc.Count; k++ {
-				off := base + k*stride
-				res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
+			if stride == 2 {
+				off := base
+				for k := range res {
+					res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
+					off += 2
+				}
+			} else {
+				for k := range res {
+					off := base + k*stride
+					res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
+				}
 			}
 		case 5125: // UNSIGNED_INT
-			for k := 0; k < acc.Count; k++ {
-				off := base + k*stride
-				res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
+			if stride == 4 {
+				off := base
+				for k := range res {
+					res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
+					off += 4
+				}
+			} else {
+				for k := range res {
+					off := base + k*stride
+					res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
+				}
 			}
 		case 5121: // UNSIGNED_BYTE
-			for k := 0; k < acc.Count; k++ {
-				off := base + k*stride
-				res[k] = uint32(bin[off])
+			for k := range res {
+				res[k] = uint32(bin[base+k*stride])
 			}
 		}
 		return res, nil
@@ -343,34 +354,42 @@ func ParseGLB(data []byte) (*Scene, error) {
 			if !hasPos || !hasNorm || p.Indices == nil {
 				continue
 			}
-			positions, err := readVec3(posIdx)
+			posBase, posStride, posCount, err := readVec3Layout(posIdx)
 			if err != nil {
 				return nil, fmt.Errorf("mesh %s positions: %w", m.Name, err)
 			}
-			normals, err := readVec3(normIdx)
+			normBase, normStride, normCount, err := readVec3Layout(normIdx)
 			if err != nil {
 				return nil, fmt.Errorf("mesh %s normals: %w", m.Name, err)
+			}
+			if posCount != normCount {
+				return nil, fmt.Errorf("mesh %s pos/normal length mismatch", m.Name)
 			}
 			indices, err := readIndices(*p.Indices)
 			if err != nil {
 				return nil, fmt.Errorf("mesh %s indices: %w", m.Name, err)
 			}
-			if len(positions) != len(normals) {
-				return nil, fmt.Errorf("mesh %s pos/normal length mismatch", m.Name)
-			}
 			for _, idx := range indices {
-				if int(idx) >= len(positions) {
-					return nil, fmt.Errorf("mesh %s vertex index %d out of range (%d vertices)", m.Name, idx, len(positions))
+				if int(idx) >= posCount {
+					return nil, fmt.Errorf("mesh %s vertex index %d out of range (%d vertices)", m.Name, idx, posCount)
 				}
 			}
-			verts := make([]float32, len(positions)*6)
-			for v := range positions {
-				verts[v*6+0] = positions[v][0]
-				verts[v*6+1] = positions[v][1]
-				verts[v*6+2] = positions[v][2]
-				verts[v*6+3] = normals[v][0]
-				verts[v*6+4] = normals[v][1]
-				verts[v*6+5] = normals[v][2]
+			// Interleave [px,py,pz,nx,ny,nz] directly from BIN chunk with zero intermediate slice allocations.
+			verts := make([]float32, posCount*6)
+			pOff := posBase
+			nOff := normBase
+			for v := 0; v < posCount; v++ {
+				dst := verts[v*6 : v*6+6]
+				pSlice := bin[pOff : pOff+12]
+				nSlice := bin[nOff : nOff+12]
+				dst[0] = math.Float32frombits(binary.LittleEndian.Uint32(pSlice[0:4]))
+				dst[1] = math.Float32frombits(binary.LittleEndian.Uint32(pSlice[4:8]))
+				dst[2] = math.Float32frombits(binary.LittleEndian.Uint32(pSlice[8:12]))
+				dst[3] = math.Float32frombits(binary.LittleEndian.Uint32(nSlice[0:4]))
+				dst[4] = math.Float32frombits(binary.LittleEndian.Uint32(nSlice[4:8]))
+				dst[5] = math.Float32frombits(binary.LittleEndian.Uint32(nSlice[8:12]))
+				pOff += posStride
+				nOff += normStride
 			}
 			matID := 0
 			if p.Material != nil {

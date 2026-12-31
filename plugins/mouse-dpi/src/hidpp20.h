@@ -66,6 +66,9 @@ bool hidpp20_parse_dpi_list(
     hidpp_dpi_caps_t *out_caps
 );
 
+/* Validates that parsed DPI capabilities are non-empty and well-formed (never zeroed). */
+bool hidpp20_caps_valid(const hidpp_dpi_caps_t *caps);
+
 /* Clamps and snaps requested_dpi to the nearest valid hardware DPI supported by caps. */
 uint16_t hidpp20_snap_dpi(const hidpp_dpi_caps_t *caps, uint16_t requested_dpi);
 

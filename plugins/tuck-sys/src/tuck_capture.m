@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
@@ -15,19 +16,18 @@
 // Shared Helpers: Screen Recording Access, Clipboard, Color & Event Queues
 // =========================================================================
 
-static NSLock *gCaptureQueueLock = nil;
+static NSCondition *gCapturePinCond = nil;
 static NSMutableArray<NSString *> *gCaptureEventQueue = nil;
-static NSLock *gPinQueueLock = nil;
 static NSMutableArray<NSString *> *gPinEventQueue = nil;
+static atomic_bool gCapturePinWakeFlag = false;
 static atomic_uint_fast64_t gExportFileSeq = 0;
 static const NSUInteger kTuckMaxCaptureEvents = 256;
 
 static void tuckEnsureQueues(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        gCaptureQueueLock = [[NSLock alloc] init];
+        gCapturePinCond = [[NSCondition alloc] init];
         gCaptureEventQueue = [NSMutableArray array];
-        gPinQueueLock = [[NSLock alloc] init];
         gPinEventQueue = [NSMutableArray array];
     });
 }
@@ -40,14 +40,15 @@ static void tuckPushCaptureEvent(NSDictionary *payload) {
         if (!data) return;
         NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!json) return;
-        [gCaptureQueueLock lock];
+        [gCapturePinCond lock];
         @try {
             if (gCaptureEventQueue.count >= kTuckMaxCaptureEvents) {
                 [gCaptureEventQueue removeObjectAtIndex:0];
             }
             [gCaptureEventQueue addObject:json];
+            [gCapturePinCond signal];
         } @finally {
-            [gCaptureQueueLock unlock];
+            [gCapturePinCond unlock];
         }
     } @catch (NSException *ex) {
         (void)ex;
@@ -62,17 +63,62 @@ static void tuckPushPinEvent(NSDictionary *payload) {
         if (!data) return;
         NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!json) return;
-        [gPinQueueLock lock];
+        [gCapturePinCond lock];
         @try {
             if (gPinEventQueue.count >= kTuckMaxCaptureEvents) {
                 [gPinEventQueue removeObjectAtIndex:0];
             }
             [gPinEventQueue addObject:json];
+            [gCapturePinCond signal];
         } @finally {
-            [gPinQueueLock unlock];
+            [gCapturePinCond unlock];
         }
     } @catch (NSException *ex) {
         (void)ex;
+    }
+}
+
+void tuck_capture_wake_events(void) {
+    @try {
+        tuckEnsureQueues();
+        [gCapturePinCond lock];
+        @try {
+            atomic_store(&gCapturePinWakeFlag, true);
+            [gCapturePinCond broadcast];
+        } @finally {
+            [gCapturePinCond unlock];
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+int32_t tuck_capture_wait_events(int32_t timeout_ms) {
+    @autoreleasepool {
+        @try {
+            tuckEnsureQueues();
+            BOOL hasEvents = NO;
+            [gCapturePinCond lock];
+            @try {
+                if (gCaptureEventQueue.count == 0 && gPinEventQueue.count == 0 && !atomic_load(&gCapturePinWakeFlag)) {
+                    if (timeout_ms < 0) {
+                        [gCapturePinCond wait];
+                    } else if (timeout_ms > 0) {
+                        int32_t boundedMs = timeout_ms > 3600000 ? 3600000 : timeout_ms;
+                        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)boundedMs / 1000.0];
+                        [gCapturePinCond waitUntilDate:until];
+                    }
+                }
+                hasEvents = (gCaptureEventQueue.count > 0 || gPinEventQueue.count > 0);
+                atomic_store(&gCapturePinWakeFlag, false);
+            } @finally {
+                [gCapturePinCond unlock];
+            }
+            return hasEvents ? 1 : 0;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
     }
 }
 
@@ -290,6 +336,18 @@ static CGImageRef tuckCaptureScreenViaCLI(CGRect cgRect) CF_RETURNS_RETAINED {
 
 static NSData *tuckEncodeCGImagePNG(CGImageRef cgImage) {
     if (!cgImage) return nil;
+    NSMutableData *outData = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)outData, CFSTR("public.png"), 1, NULL
+    );
+    if (dest) {
+        CGImageDestinationAddImage(dest, cgImage, NULL);
+        BOOL ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        if (ok && outData.length > 0) {
+            return outData;
+        }
+    }
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImage];
     if (!rep) return nil;
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
@@ -412,13 +470,25 @@ typedef NS_ENUM(NSInteger, TuckCapHandle) {
 @property (nonatomic, strong) NSMutableArray<NSValue *> *points;
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, assign) NSInteger number;
+@property (nonatomic, assign) CGImageRef cachedMosaicImg;
+@property (nonatomic, assign) CGRect cachedMosaicRect;
+@property (nonatomic, assign) CGFloat cachedMosaicStep;
 @end
 @implementation TuckAnnotationObj
+- (void)dealloc {
+    if (_cachedMosaicImg) {
+        CGImageRelease(_cachedMosaicImg);
+        _cachedMosaicImg = NULL;
+    }
+}
 @end
 
-static NSArray<TuckSnapWinInfo *> *tuckCollectSnapWindowsForScreen(NSScreen *screen, CGWindowID selfOverlayWinID) {
-    if (!screen) return @[];
-    CGRect screenCG = tuckScreenToCGRect(screen);
+static NSArray<TuckSnapWinInfo *> *tuckCollectSnapWindowsForCGRect(CGRect screenCG, CGWindowID selfOverlayWinID) {
+    if (!isfinite(screenCG.origin.x) || !isfinite(screenCG.origin.y) ||
+        !isfinite(screenCG.size.width) || !isfinite(screenCG.size.height) ||
+        screenCG.size.width <= 0.0 || screenCG.size.height <= 0.0) {
+        return @[];
+    }
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
@@ -491,23 +561,120 @@ static CGFloat tuckAdaptiveMosaicStep(CGFloat width, CGFloat height, CGFloat req
         return step;
     }
     const double kMaxBlocks = 65536.0;
+    const double kMaxDim = 2048.0;
     double cols = ceil((double)width / (double)step);
     double rows = ceil((double)height / (double)step);
-    if (cols * rows > kMaxBlocks) {
+    if (cols * rows > kMaxBlocks || cols > kMaxDim || rows > kMaxDim) {
         double area = (double)width * (double)height;
         double est = ceil(sqrt(area / 60000.0));
+        double estW = ceil((double)width / kMaxDim);
+        double estH = ceil((double)height / kMaxDim);
         if (isfinite(est) && est > (double)step) {
             step = (CGFloat)est;
         }
-        while (ceil((double)width / (double)step) * ceil((double)height / (double)step) > kMaxBlocks) {
+        if (isfinite(estW) && estW > (double)step) {
+            step = (CGFloat)estW;
+        }
+        if (isfinite(estH) && estH > (double)step) {
+            step = (CGFloat)estH;
+        }
+        while (ceil((double)width / (double)step) * ceil((double)height / (double)step) > kMaxBlocks ||
+               ceil((double)width / (double)step) > kMaxDim ||
+               ceil((double)height / (double)step) > kMaxDim) {
             step = ceil(step * 1.05 + 1.0);
         }
     }
     return step;
 }
 
+static CGImageRef tuckBuildMosaicBlockImage(
+    const uint8_t *rgbaPixels,
+    size_t pixelW,
+    size_t pixelH,
+    size_t bytesPerRow,
+    CGFloat backingScale,
+    CGRect screenRect,
+    CGFloat step,
+    size_t cols,
+    size_t rows
+) CF_RETURNS_RETAINED {
+    if (!rgbaPixels || pixelW == 0 || pixelH == 0 || bytesPerRow < pixelW * 4) return NULL;
+    if (!isfinite(backingScale) || backingScale <= 0.0 || !isfinite(step) || step <= 0.0) return NULL;
+    if (cols == 0 || rows == 0 || cols > 2048 || rows > 2048) return NULL;
+    if (cols > SIZE_MAX / rows || (cols * rows) > SIZE_MAX / 4) return NULL;
+
+    CGFloat x0 = screenRect.origin.x;
+    CGFloat y0 = screenRect.origin.y;
+    CGFloat x1 = CGRectGetMaxX(screenRect);
+    CGFloat y1 = CGRectGetMaxY(screenRect);
+    if (x1 <= x0 || y1 <= y0) return NULL;
+
+    uint8_t *grid = (uint8_t *)malloc(cols * rows * 4);
+    if (!grid) return NULL;
+
+    for (size_t r = 0; r < rows; r++) {
+        CGFloat by = y0 + (CGFloat)r * step;
+        CGFloat bh = fmin(step, y1 - by);
+        int py0 = (int)fmax(0, fmin((double)pixelH - 1, floor(by * backingScale)));
+        int py1 = (int)fmax(py0 + 1, fmin((double)pixelH, ceil((by + bh) * backingScale)));
+        if (py1 - py0 == 1 && pixelH >= 2) {
+            if (py0 > 0) py0--;
+            else py1++;
+        }
+        // Use exact full-pixel box averaging up to 64px blocks (eliminates 2x aliasing on 1px fine
+        // patterns/text/checkerboards), and coprime odd stride 3 for giant blocks.
+        int strideY = (py1 - py0 > 64) ? 3 : 1;
+        uint8_t *dstRow = grid + r * cols * 4;
+        for (size_t c = 0; c < cols; c++) {
+            CGFloat bx = x0 + (CGFloat)c * step;
+            CGFloat bw = fmin(step, x1 - bx);
+            int px0 = (int)fmax(0, fmin((double)pixelW - 1, floor(bx * backingScale)));
+            int px1 = (int)fmax(px0 + 1, fmin((double)pixelW, ceil((bx + bw) * backingScale)));
+            if (px1 - px0 == 1 && pixelW >= 2) {
+                if (px0 > 0) px0--;
+                else px1++;
+            }
+            int strideX = (px1 - px0 > 64) ? 3 : 1;
+
+            uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int py = py0; py < py1; py += strideY) {
+                const uint8_t *srcRow = rgbaPixels + (size_t)py * bytesPerRow;
+                for (int px = px0; px < px1; px += strideX) {
+                    const uint8_t *p = srcRow + (size_t)px * 4;
+                    sr += p[0];
+                    sg += p[1];
+                    sb += p[2];
+                    cnt++;
+                }
+            }
+            if (cnt == 0) {
+                const uint8_t *p = rgbaPixels + (size_t)py0 * bytesPerRow + (size_t)px0 * 4;
+                sr = p[0]; sg = p[1]; sb = p[2]; cnt = 1;
+            }
+            uint8_t *d = dstRow + c * 4;
+            d[0] = (uint8_t)(sr / cnt);
+            d[1] = (uint8_t)(sg / cnt);
+            d[2] = (uint8_t)(sb / cnt);
+            d[3] = 255;
+        }
+    }
+
+    static CGColorSpaceRef sRGB = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
+    CGContextRef bctx = sRGB ? CGBitmapContextCreate(
+        grid, cols, rows, 8, cols * 4, sRGB,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    ) : NULL;
+    CGImageRef img = bctx ? CGBitmapContextCreateImage(bctx) : NULL;
+    if (bctx) CGContextRelease(bctx);
+    free(grid);
+    return img;
+}
+
 static size_t tuckDrawMosaicInContext(
     CGContextRef ctx,
+    TuckAnnotationObj *a,
     const uint8_t *rgbaPixels,
     size_t pixelW,
     size_t pixelH,
@@ -527,57 +694,45 @@ static size_t tuckDrawMosaicInContext(
     CGFloat x1 = ceil(CGRectGetMaxX(localRect));
     CGFloat y1 = ceil(CGRectGetMaxY(localRect));
     if (x1 <= x0 || y1 <= y0) return 0;
+
     // Adaptively scale block size for 6K/huge selections so 100% of the rect is always redacted
     // without ever returning early and leaving unredacted source pixels exposed.
     CGFloat step = tuckAdaptiveMosaicStep(x1 - x0, y1 - y0, blockPt);
     if (outEffectiveStep) {
         *outEffectiveStep = step;
     }
-    size_t blocksDrawn = 0;
+    size_t cols = (size_t)fmax(1.0, ceil((double)(x1 - x0) / (double)step));
+    size_t rows = (size_t)fmax(1.0, ceil((double)(y1 - y0) / (double)step));
+    CGRect screenRect = CGRectMake(x0 + originShift.x, y0 + originShift.y, x1 - x0, y1 - y0);
 
-    for (CGFloat by = y0; by < y1; by += step) {
-        for (CGFloat bx = x0; bx < x1; bx += step) {
-            blocksDrawn++;
-            CGFloat bw = fmin(step, x1 - bx);
-            CGFloat bh = fmin(step, y1 - by);
-            CGFloat sampleX = (bx + originShift.x + bw * 0.5) * backingScale;
-            CGFloat sampleY = (by + originShift.y + bh * 0.5) * backingScale;
-
-            int px0 = (int)fmax(0, fmin((double)pixelW - 1, floor((bx + originShift.x) * backingScale)));
-            int py0 = (int)fmax(0, fmin((double)pixelH - 1, floor((by + originShift.y) * backingScale)));
-            int px1 = (int)fmax(px0 + 1, fmin((double)pixelW, ceil((bx + originShift.x + bw) * backingScale)));
-            int py1 = (int)fmax(py0 + 1, fmin((double)pixelH, ceil((by + originShift.y + bh) * backingScale)));
-
-            uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
-            // Use exact full-pixel box averaging up to 64px blocks (covers all 1x/2x 6K adaptive blocks
-            // without 2x aliasing on 1px fine patterns/text), and coprime odd stride 3 for giant brushes.
-            int strideX = (px1 - px0 > 64) ? 3 : 1;
-            int strideY = (py1 - py0 > 64) ? 3 : 1;
-            for (int py = py0; py < py1; py += strideY) {
-                const uint8_t *row = rgbaPixels + (size_t)py * bytesPerRow;
-                for (int px = px0; px < px1; px += strideX) {
-                    const uint8_t *p = row + (size_t)px * 4;
-                    sr += p[0];
-                    sg += p[1];
-                    sb += p[2];
-                    cnt++;
-                }
-            }
-            if (cnt == 0) {
-                int sx = (int)fmax(0, fmin((double)pixelW - 1, round(sampleX)));
-                int sy = (int)fmax(0, fmin((double)pixelH - 1, round(sampleY)));
-                const uint8_t *p = rgbaPixels + (size_t)sy * bytesPerRow + (size_t)sx * 4;
-                sr = p[0]; sg = p[1]; sb = p[2]; cnt = 1;
-            }
-            CGContextSetRGBFillColor(ctx,
-                (CGFloat)(sr / cnt) / 255.0,
-                (CGFloat)(sg / cnt) / 255.0,
-                (CGFloat)(sb / cnt) / 255.0,
-                1.0);
-            CGContextFillRect(ctx, CGRectMake(bx, by, bw + 0.5, bh + 0.5));
+    CGImageRef mosaicImg = a ? a.cachedMosaicImg : NULL;
+    if (!mosaicImg || !CGRectEqualToRect(a.cachedMosaicRect, screenRect) || fabs(a.cachedMosaicStep - step) > 0.1) {
+        mosaicImg = tuckBuildMosaicBlockImage(rgbaPixels, pixelW, pixelH, bytesPerRow, backingScale, screenRect, step, cols, rows);
+        if (a && mosaicImg) {
+            if (a.cachedMosaicImg) CGImageRelease(a.cachedMosaicImg);
+            a.cachedMosaicImg = CGImageRetain(mosaicImg);
+            a.cachedMosaicRect = screenRect;
+            a.cachedMosaicStep = step;
         }
+    } else if (mosaicImg) {
+        CGImageRetain(mosaicImg);
     }
-    return blocksDrawn;
+    if (!mosaicImg) return 0;
+
+    // Draw the compact block grid in one nearest-neighbor GPU blit (100x faster than N*M FillRects)
+    // aligned to exact step-sized tiles clipped to drawRect so every pixel is 100% redacted.
+    CGRect drawRect = CGRectMake(x0, y0, x1 - x0, y1 - y0);
+    CGFloat gridW = (CGFloat)cols * step;
+    CGFloat gridH = (CGFloat)rows * step;
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx, drawRect);
+    CGContextTranslateCTM(ctx, drawRect.origin.x, drawRect.origin.y + drawRect.size.height);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    CGContextDrawImage(ctx, CGRectMake(0, drawRect.size.height - gridH, gridW, gridH), mosaicImg);
+    CGContextRestoreGState(ctx);
+    CGImageRelease(mosaicImg);
+    return cols * rows;
 }
 
 // Pure off-screen verification helper used by regression tests to prove 6K / large-selection
@@ -623,7 +778,7 @@ char *tuck_capture_verify_mosaic_coverage_json(int32_t logical_w, int32_t logica
 
             CGFloat effStep = 0;
             size_t blocks = tuckDrawMosaicInContext(
-                ctx, srcPixels, w, h, bpr, 1.0,
+                ctx, nil, srcPixels, w, h, bpr, 1.0,
                 CGRectMake(0, 0, (CGFloat)w, (CGFloat)h),
                 CGPointZero, (CGFloat)block_pt, &effStep
             );
@@ -697,7 +852,7 @@ static void tuckDrawSingleAnnotation(
 
     if ([a.tool isEqualToString:@"mosaic"]) {
         CGRect mr = CGRectMake(fmin(p0.x, p1.x), fmin(p0.y, p1.y), fabs(p1.x - p0.x), fabs(p1.y - p0.y));
-        tuckDrawMosaicInContext(ctx, rgbaPixels, pixelW, pixelH, bytesPerRow, backingScale, mr, originShift, fmax(8.0, sw * 2.8), NULL);
+        tuckDrawMosaicInContext(ctx, a, rgbaPixels, pixelW, pixelH, bytesPerRow, backingScale, mr, originShift, fmax(8.0, sw * 2.8), NULL);
     } else if ([a.tool isEqualToString:@"rect"]) {
         CGRect rr = CGRectMake(fmin(p0.x, p1.x), fmin(p0.y, p1.y), fabs(p1.x - p0.x), fabs(p1.y - p0.y));
         if (rr.size.width >= 1 && rr.size.height >= 1) {
@@ -1321,6 +1476,7 @@ static void tuckDrawSingleAnnotation(
 
 @interface TuckCaptureOverlayView : NSView <NSTextFieldDelegate>
 @property (nonatomic, weak) TuckCaptureOverlayWindow *hostWindow;
+@property (nonatomic, weak) NSView *bgImageView;
 @property (nonatomic, strong) NSScreen *targetScreen;
 @property (nonatomic, assign) BOOL directPin;
 @property (nonatomic, assign) BOOL isDark;
@@ -1341,6 +1497,8 @@ static void tuckDrawSingleAnnotation(
 
 @implementation TuckCaptureOverlayView {
     CGImageRef _screenImage;
+    CGContextRef _sampleCtx;
+    uint8_t _sampleBuf[4];
     uint8_t *_rgbaPixels;
     size_t _pixelW;
     size_t _pixelH;
@@ -1435,6 +1593,13 @@ static void tuckDrawSingleAnnotation(
     _draftAnnotation = nil;
     _snapWindows = nil;
     _hoveredWin = nil;
+    if (self.bgImageView && self.bgImageView.layer) {
+        self.bgImageView.layer.contents = nil;
+    }
+    if (_sampleCtx) {
+        CGContextRelease(_sampleCtx);
+        _sampleCtx = NULL;
+    }
     if (_screenImage) {
         CGImageRelease(_screenImage);
         _screenImage = NULL;
@@ -1723,21 +1888,22 @@ static void tuckDrawSingleAnnotation(
         return;
     }
     if (!_screenImage) return;
-    // Zero-heap 1x1 pixel crop directly from _screenImage when _rgbaPixels is not allocated.
+    // Zero-alloc 1x1 pixel crop into persistent reusable 1x1 CGBitmapContext.
     CGImageRef dot = CGImageCreateWithImageInRect(_screenImage, CGRectMake(px, py, 1, 1));
     if (!dot) return;
-    uint8_t buf[4] = {0, 0, 0, 0};
-    static CGColorSpaceRef sRGB = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
-    CGContextRef bctx = CGBitmapContextCreate(buf, 1, 1, 8, 4, sRGB,
-                                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    if (bctx) {
-        CGContextDrawImage(bctx, CGRectMake(0, 0, 1, 1), dot);
-        CGContextRelease(bctx);
-        *outR = buf[0];
-        *outG = buf[1];
-        *outB = buf[2];
+    if (!_sampleCtx) {
+        static CGColorSpaceRef sRGB = NULL;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{ sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
+        _sampleCtx = CGBitmapContextCreate(_sampleBuf, 1, 1, 8, 4, sRGB,
+                                           kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    }
+    if (_sampleCtx) {
+        _sampleBuf[0] = 0; _sampleBuf[1] = 0; _sampleBuf[2] = 0; _sampleBuf[3] = 0;
+        CGContextDrawImage(_sampleCtx, CGRectMake(0, 0, 1, 1), dot);
+        *outR = _sampleBuf[0];
+        *outG = _sampleBuf[1];
+        *outB = _sampleBuf[2];
     }
     CGImageRelease(dot);
 }
@@ -2220,6 +2386,14 @@ static void tuckDrawSingleAnnotation(
     CGImageRef cropped = CGImageCreateWithImageInRect(_screenImage, CGRectMake(cropX, cropY, cropW, cropH));
     if (!cropped) return nil;
 
+    // Fast path: when no annotations were drawn, encode cropped CGImage directly via ImageIO
+    // without allocating an intermediate full-size CGBitmapContext or copying pixels twice.
+    if (_annotations.count == 0) {
+        NSData *pngData = tuckEncodeCGImagePNG(cropped);
+        CGImageRelease(cropped);
+        return pngData;
+    }
+
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!cs) {
         CGImageRelease(cropped);
@@ -2343,8 +2517,10 @@ static void tuckDrawSingleAnnotation(
     if (!ctx) return;
     CGRect bounds = self.bounds;
 
-    // 1. Draw frozen full-screen display capture (unflipped draw inside flipped view)
-    if (_screenImage) {
+    // 1. Frozen full-screen display capture is composited directly by the GPU-backed bgImageView CALayer
+    // underneath this transparent overlay view (zero CPU 6K redraw per mouse move!).
+    // Fallback draw only if no bgImageView layer is attached.
+    if (_screenImage && (!self.bgImageView || !self.bgImageView.layer || self.bgImageView.layer.contents == nil)) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, 0, bounds.size.height);
         CGContextScaleCTM(ctx, 1.0, -1.0);
@@ -2680,15 +2856,22 @@ int32_t tuck_capture_overlay_start(
                     CGFloat initialScale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0;
                     NSRect sf = screen.frame;
                     CGRect cgRect = tuckScreenToCGRect(screen);
-                    NSArray<TuckSnapWinInfo *> *snapWins = tuckCollectSnapWindowsForScreen(screen, 0);
 
-                    // Capture frozen display off the main thread so ScreenCaptureKit never deadlocks main queue
+                    // Run window-snap enumeration concurrently with ScreenCaptureKit frame capture off the main thread.
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                         @autoreleasepool {
+                            __block NSArray<TuckSnapWinInfo *> *snapWins = @[];
+                            dispatch_group_t grp = dispatch_group_create();
+                            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                                @autoreleasepool {
+                                    snapWins = tuckCollectSnapWindowsForCGRect(cgRect, 0);
+                                }
+                            });
                             CGImageRef frozen = tuckCaptureScreenViaSCKit(targetID, initialScale, nil);
                             if (!frozen) {
                                 frozen = tuckCaptureScreenViaCLI(cgRect);
                             }
+                            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 @autoreleasepool {
                                     @try {
@@ -2742,14 +2925,27 @@ int32_t tuck_capture_overlay_start(
                                         win.acceptsMouseMovedEvents = YES;
                                         win.ignoresMouseEvents = NO;
 
+                                        NSRect localBounds = NSMakeRect(0, 0, sf.size.width, sf.size.height);
+                                        NSView *container = [[NSView alloc] initWithFrame:localBounds];
+                                        container.wantsLayer = YES;
+
+                                        // GPU-composited frozen screenshot layer (never redrawn on CPU during pointer motion).
+                                        NSView *bgView = [[NSView alloc] initWithFrame:localBounds];
+                                        bgView.wantsLayer = YES;
+                                        bgView.layer.contents = (__bridge id)frozen;
+                                        bgView.layer.contentsGravity = kCAGravityResize;
+                                        bgView.layer.magnificationFilter = kCAFilterNearest;
+                                        [container addSubview:bgView];
+
                                         TuckCaptureOverlayView *view = [[TuckCaptureOverlayView alloc]
-                                            initWithFrame:NSMakeRect(0, 0, sf.size.width, sf.size.height)
+                                            initWithFrame:localBounds
                                               screenImage:frozen
                                              backingScale:scale
                                               snapWindows:snapWins];
                                         CGImageRelease(frozen);
 
                                         view.hostWindow = win;
+                                        view.bgImageView = bgView;
                                         view.targetScreen = screen;
                                         view.directPin = (direct_pin != 0);
                                         view.isDark = (is_dark != 0);
@@ -2766,7 +2962,8 @@ int32_t tuck_capture_overlay_start(
                                             }
                                         };
 
-                                        win.contentView = view;
+                                        [container addSubview:view];
+                                        win.contentView = container;
                                         gActiveOverlayWin = win;
                                         gActiveOverlayView = view;
 
@@ -2860,14 +3057,14 @@ char *tuck_capture_overlay_poll_event_json(void) {
         @try {
             tuckEnsureQueues();
             NSString *item = nil;
-            [gCaptureQueueLock lock];
+            [gCapturePinCond lock];
             @try {
                 if (gCaptureEventQueue.count > 0) {
                     item = gCaptureEventQueue[0];
                     [gCaptureEventQueue removeObjectAtIndex:0];
                 }
             } @finally {
-                [gCaptureQueueLock unlock];
+                [gCapturePinCond unlock];
             }
             if (!item || !item.UTF8String) return NULL;
             return strdup(item.UTF8String);
@@ -3578,14 +3775,14 @@ char *tuck_pin_poll_event_json(void) {
         @try {
             tuckEnsureQueues();
             NSString *item = nil;
-            [gPinQueueLock lock];
+            [gCapturePinCond lock];
             @try {
                 if (gPinEventQueue.count > 0) {
                     item = gPinEventQueue[0];
                     [gPinEventQueue removeObjectAtIndex:0];
                 }
             } @finally {
-                [gPinQueueLock unlock];
+                [gCapturePinCond unlock];
             }
             if (!item || !item.UTF8String) return NULL;
             return strdup(item.UTF8String);

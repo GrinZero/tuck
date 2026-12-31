@@ -56,6 +56,9 @@ func TestNativePermissionRequestSymbolsExported(t *testing.T) {
 		"tuck_permission_request_input_monitoring",
 		"tuck_app_bundle_path_cstring",
 		"tuck_probe_file_url_pasteboard_json",
+		"tuck_capture_wait_events",
+		"tuck_capture_wake_events",
+		"tuck_menubar_clear_ax_cache",
 	}
 	for _, sym := range requiredSymbols {
 		addr, symErr := purego.Dlsym(handle, sym)
@@ -70,6 +73,15 @@ func TestNativePermissionRequestSymbolsExported(t *testing.T) {
 	if st := InputMonitoringStatus(); st < 0 || st > 2 {
 		t.Fatalf("InputMonitoringStatus() = %d, want 0, 1, or 2", st)
 	}
+
+	// Verify NSCondition-backed blocking wait wakes immediately on CaptureWakeEvents() with zero polling.
+	woke := make(chan struct{})
+	go func() {
+		_, _ = CaptureWaitEvents(-1)
+		close(woke)
+	}()
+	CaptureWakeEvents()
+	<-woke
 }
 
 func TestIsolatedAppKitFileURLDragPasteboardSerialization(t *testing.T) {

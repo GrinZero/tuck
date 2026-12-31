@@ -66,9 +66,12 @@ type Plugin struct {
 	pins          []PinItem
 	pinsHidden    bool
 	nextPinSeq    int
-	lastSavedPath string
-	lastNotice    string
-	onChange      func(Status)
+	lastSavedPath     string
+	lastNotice        string
+	onChange          func(Status)
+	screenCapCached   bool
+	screenCapValid    bool
+	screenCapCachedAt time.Time
 }
 
 // Meta returns declarative metadata for the Capture & Pin plugin.
@@ -183,13 +186,47 @@ func (p *Plugin) notify() {
 	}
 }
 
+// SetScreenCaptureAccess updates the cached Screen Recording TCC status immediately
+// (called by the host controller when permissions change so Status() stays instant and lock-free).
+func (p *Plugin) SetScreenCaptureAccess(granted bool) {
+	p.mu.Lock()
+	p.screenCapCached = granted
+	p.screenCapValid = true
+	p.screenCapCachedAt = time.Now()
+	p.mu.Unlock()
+}
+
 // Status returns a consistent snapshot of Capture & Pin state.
 func (p *Plugin) Status() Status {
+	p.mu.Lock()
+	needProbe := !p.screenCapValid || time.Since(p.screenCapCachedAt) > 2*time.Second
+	access := p.screenCapCached
+	p.mu.Unlock()
+
+	if needProbe {
+		access = HasScreenCapturePermission()
+		now := time.Now()
+		p.mu.Lock()
+		p.screenCapCached = access
+		p.screenCapValid = true
+		p.screenCapCachedAt = now
+		st := Status{
+			Enabled:             p.state == plugin.StateActive && p.cfg.Enabled,
+			ScreenCaptureAccess: access,
+			PinsHidden:          p.pinsHidden,
+			Pins:                slices.Clone(p.pins),
+			LastSavedPath:       p.lastSavedPath,
+			LastNotice:          p.lastNotice,
+		}
+		p.mu.Unlock()
+		return st
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return Status{
 		Enabled:             p.state == plugin.StateActive && p.cfg.Enabled,
-		ScreenCaptureAccess: HasScreenCapturePermission(),
+		ScreenCaptureAccess: p.screenCapCached,
 		PinsHidden:          p.pinsHidden,
 		Pins:                slices.Clone(p.pins),
 		LastSavedPath:       p.lastSavedPath,

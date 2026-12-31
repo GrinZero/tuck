@@ -73,55 +73,81 @@ static NSString *md_input_monitoring_access_string(IOHIDAccessType access) {
 }
 
 NSDictionary *md_app_identity_dict(void) {
-    @autoreleasepool {
-        NSBundle *mainBundle = [NSBundle mainBundle];
-        NSString *bundleID = mainBundle.bundleIdentifier ?: @"";
-        NSString *bundlePath = mainBundle.bundlePath ?: @"";
-        NSString *displayName = mainBundle.infoDictionary[@"CFBundleDisplayName"]
-            ?: mainBundle.infoDictionary[@"CFBundleName"]
-            ?: [[NSProcessInfo processInfo] processName]
-            ?: @"Tuck";
-        NSString *execPath = [[NSProcessInfo processInfo].arguments firstObject] ?: @"";
-        BOOL isBundledApp = [bundlePath hasSuffix:@".app"] && bundleID.length > 0;
+    static NSDictionary *s_cachedIdentity = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            NSBundle *mainBundle = [NSBundle mainBundle];
+            NSString *bundleID = mainBundle.bundleIdentifier ?: @"";
+            NSString *bundlePath = mainBundle.bundlePath ?: @"";
+            NSString *displayName = mainBundle.infoDictionary[@"CFBundleDisplayName"]
+                ?: mainBundle.infoDictionary[@"CFBundleName"]
+                ?: [[NSProcessInfo processInfo] processName]
+                ?: @"Tuck";
+            NSString *execPath = [[NSProcessInfo processInfo].arguments firstObject] ?: @"";
+            BOOL isBundledApp = [bundlePath hasSuffix:@".app"] && bundleID.length > 0;
 
-        NSString *signingMode = @"unsigned";
-        NSString *signingID = @"";
-        SecCodeRef selfCode = NULL;
-        if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) == errSecSuccess && selfCode != NULL) {
-            CFDictionaryRef info = NULL;
-            if (SecCodeCopySigningInformation(selfCode, kSecCSSigningInformation, &info) == errSecSuccess && info != NULL) {
-                NSDictionary *infoDict = (__bridge NSDictionary *)info;
-                NSString *ident = infoDict[(__bridge NSString *)kSecCodeInfoIdentifier];
-                if ([ident isKindOfClass:[NSString class]]) {
-                    signingID = ident;
+            NSString *signingMode = @"unsigned";
+            NSString *signingID = @"";
+            SecCodeRef selfCode = NULL;
+            if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) == errSecSuccess && selfCode != NULL) {
+                CFDictionaryRef info = NULL;
+                if (SecCodeCopySigningInformation(selfCode, kSecCSSigningInformation, &info) == errSecSuccess && info != NULL) {
+                    NSDictionary *infoDict = (__bridge NSDictionary *)info;
+                    NSString *ident = infoDict[(__bridge NSString *)kSecCodeInfoIdentifier];
+                    if ([ident isKindOfClass:[NSString class]]) {
+                        signingID = ident;
+                    }
+                    NSNumber *flagsNum = infoDict[(__bridge NSString *)kSecCodeInfoFlags];
+                    uint32_t flags = flagsNum ? [flagsNum unsignedIntValue] : 0;
+                    if ((flags & kSecCodeSignatureAdhoc) != 0) {
+                        signingMode = @"adhoc";
+                    } else if (signingID.length > 0) {
+                        signingMode = @"signed";
+                    }
+                    CFRelease(info);
                 }
-                NSNumber *flagsNum = infoDict[(__bridge NSString *)kSecCodeInfoFlags];
-                uint32_t flags = flagsNum ? [flagsNum unsignedIntValue] : 0;
-                if ((flags & kSecCodeSignatureAdhoc) != 0) {
-                    signingMode = @"adhoc";
-                } else if (signingID.length > 0) {
-                    signingMode = @"signed";
-                }
-                CFRelease(info);
+                CFRelease(selfCode);
             }
-            CFRelease(selfCode);
-        }
 
-        return @{
-            @"bundle_id": bundleID,
-            @"bundle_name": displayName,
-            @"bundle_path": bundlePath,
-            @"executable_path": execPath,
-            @"is_bundled_app": md_json_bool(isBundledApp),
-            @"signing_mode": signingMode,
-            @"signing_identifier": signingID
-        };
+            s_cachedIdentity = @{
+                @"bundle_id": bundleID,
+                @"bundle_name": displayName,
+                @"bundle_path": bundlePath,
+                @"executable_path": execPath,
+                @"is_bundled_app": md_json_bool(isBundledApp),
+                @"signing_mode": signingMode,
+                @"signing_identifier": signingID
+            };
+        }
+    });
+    return s_cachedIdentity;
+}
+
+static pthread_mutex_t g_im_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFAbsoluteTime g_im_access_cached_at = 0;
+static IOHIDAccessType g_im_access_cached = kIOHIDAccessTypeUnknown;
+
+static IOHIDAccessType md_cached_input_monitoring_access(BOOL forceRefresh) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    pthread_mutex_lock(&g_im_cache_lock);
+    if (!forceRefresh && g_im_access_cached_at > 0 && (now - g_im_access_cached_at) < 1.0) {
+        IOHIDAccessType cached = g_im_access_cached;
+        pthread_mutex_unlock(&g_im_cache_lock);
+        return cached;
     }
+    pthread_mutex_unlock(&g_im_cache_lock);
+    IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+    pthread_mutex_lock(&g_im_cache_lock);
+    g_im_access_cached = access;
+    g_im_access_cached_at = CFAbsoluteTimeGetCurrent();
+    pthread_mutex_unlock(&g_im_cache_lock);
+    return access;
 }
 
 NSDictionary *md_check_input_monitoring_status(void) {
     @autoreleasepool {
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        IOHIDAccessType access = md_cached_input_monitoring_access(NO);
         return @{
             @"input_monitoring_access": md_input_monitoring_access_string(access),
             @"granted": md_json_bool(access == kIOHIDAccessTypeGranted),
@@ -134,7 +160,7 @@ NSDictionary *md_check_input_monitoring_status(void) {
 NSDictionary *md_request_input_monitoring_access(void) {
     @autoreleasepool {
         bool ok = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        IOHIDAccessType access = md_cached_input_monitoring_access(YES);
         return @{
             @"requested": md_json_bool(YES),
             @"granted": md_json_bool(ok || access == kIOHIDAccessTypeGranted),
@@ -406,6 +432,215 @@ static NSString *make_device_key(int64_t vid, int64_t pid, NSString *serial, int
             (unsigned long long)vid, (unsigned long long)pid, (unsigned long long)locationID];
 }
 
+/* Immutable HID++ 2.0 capability cache strictly for direct devices (dev_idx == HIDPP_DEV_DIRECT).
+ * Receiver slots (dev_idx 1..6) intentionally bypass this cache because swapping a different mouse
+ * onto the same Unifying/Bolt receiver slot keeps the receiver IOHIDDeviceRef identical.
+ * Guarded by g_caps_cache_lock and cleared on HID hotplug/unplug and system wake. */
+typedef struct {
+    char key[256];
+    uint8_t feat_idx;
+    uint8_t feat_ver;
+    bool onboard_profiles;
+    hidpp_dpi_caps_t caps;
+    uint16_t default_dpi;
+    uint16_t last_known_dpi;
+    bool valid;
+} md_dpi_caps_cache_entry_t;
+
+#define MD_DPI_CAPS_CACHE_MAX 16
+static pthread_mutex_t g_caps_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static md_dpi_caps_cache_entry_t g_dpi_caps_cache[MD_DPI_CAPS_CACHE_MAX];
+
+static BOOL md_make_caps_cache_key(IOHIDDeviceRef dev, uint8_t dev_idx, char *out, size_t out_sz) {
+    if (dev_idx != HIDPP_DEV_DIRECT) {
+        if (out && out_sz > 0) out[0] = '\0';
+        return NO;
+    }
+    int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
+    int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
+    int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
+    NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
+    NSString *product = hid_prop_string(dev, CFSTR(kIOHIDProductKey)) ?: @"";
+    NSString *transport = hid_prop_string(dev, CFSTR(kIOHIDTransportKey)) ?: @"";
+    NSString *dk = make_device_key(vid, pid, serial, loc);
+    snprintf(out, out_sz, "%s|%s|%s#%u",
+             dk.UTF8String ?: "",
+             product.UTF8String ?: "",
+             transport.UTF8String ?: "",
+             (unsigned)dev_idx);
+    return YES;
+}
+
+static BOOL md_caps_cache_copy(const char *key, md_dpi_caps_cache_entry_t *out) {
+    if (!key || key[0] == '\0') return NO;
+    pthread_mutex_lock(&g_caps_cache_lock);
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
+            if (out) *out = g_dpi_caps_cache[i];
+            pthread_mutex_unlock(&g_caps_cache_lock);
+            return YES;
+        }
+    }
+    pthread_mutex_unlock(&g_caps_cache_lock);
+    return NO;
+}
+
+static void md_caps_cache_store(
+    const char *key,
+    uint8_t feat_idx,
+    uint8_t feat_ver,
+    bool onboard_profiles,
+    const hidpp_dpi_caps_t *caps,
+    uint16_t default_dpi,
+    uint16_t cur_dpi
+) {
+    if (!key || key[0] == '\0' || !hidpp20_caps_valid(caps)) return;
+    pthread_mutex_lock(&g_caps_cache_lock);
+    md_dpi_caps_cache_entry_t *slot = NULL;
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
+            slot = &g_dpi_caps_cache[i];
+            break;
+        }
+    }
+    if (!slot) {
+        for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+            if (!g_dpi_caps_cache[i].valid) {
+                slot = &g_dpi_caps_cache[i];
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &g_dpi_caps_cache[0];
+    }
+    snprintf(slot->key, sizeof(slot->key), "%s", key);
+    slot->feat_idx = feat_idx;
+    slot->feat_ver = feat_ver;
+    slot->onboard_profiles = onboard_profiles;
+    slot->caps = *caps;
+    slot->default_dpi = default_dpi;
+    slot->last_known_dpi = cur_dpi;
+    slot->valid = true;
+    pthread_mutex_unlock(&g_caps_cache_lock);
+}
+
+static void md_caps_cache_evict(const char *key) {
+    if (!key || key[0] == '\0') return;
+    pthread_mutex_lock(&g_caps_cache_lock);
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
+            g_dpi_caps_cache[i].valid = false;
+        }
+    }
+    pthread_mutex_unlock(&g_caps_cache_lock);
+}
+
+static void md_caps_cache_clear_all(void) {
+    pthread_mutex_lock(&g_caps_cache_lock);
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        g_dpi_caps_cache[i].valid = false;
+    }
+    pthread_mutex_unlock(&g_caps_cache_lock);
+}
+
+/* Finalizes direct-device capability cache state after a DPI write attempt:
+ * ONLY updates cache when readback verification succeeded and caps are valid;
+ * otherwise explicitly evicts the entry so failed re-probes never poison cache. */
+static void md_caps_cache_finalize_write(
+    BOOL allow_cache,
+    const char *cache_key,
+    BOOL readback_verified,
+    uint8_t feat_idx,
+    uint8_t feat_ver,
+    bool onboard_profiles,
+    const hidpp_dpi_caps_t *caps,
+    uint16_t default_dpi,
+    uint16_t current_dpi
+) {
+    if (!allow_cache || !cache_key || cache_key[0] == '\0') {
+        return;
+    }
+    if (readback_verified && hidpp20_caps_valid(caps)) {
+        md_caps_cache_store(cache_key, feat_idx, feat_ver, onboard_profiles, caps, default_dpi, current_dpi);
+    } else {
+        md_caps_cache_evict(cache_key);
+    }
+}
+
+typedef struct {
+    BOOL (*reprobe)(void *ctx, uint8_t *feat_idx, uint8_t *feat_ver, BOOL *onboard_profiles,
+                    hidpp_dpi_caps_t *caps, uint16_t *cur_dpi, uint16_t *def_dpi);
+    BOOL (*write_and_readback)(void *ctx, uint8_t feat_idx, uint16_t snapped,
+                               BOOL *out_readback_parsed, uint16_t *out_verified_cur, uint16_t *out_verified_def);
+    void *ctx;
+} md_dpi_retry_ops_t;
+
+/* Shared mismatch-retry state machine (used both by md_set_hidpp_dpi and native self-test):
+ * - Evicts stale cache entry immediately.
+ * - Resets readbackParsed/readbackVerified BEFORE re-probing.
+ * - Probes into isolated temporary structs so partial/failed hidpp20_parse_dpi_list memset
+ *   can never zero or corrupt caller caps.
+ * - Commits retry state & cache ONLY when re-probe + write + readback verification ALL succeed. */
+static BOOL md_retry_set_dpi_after_mismatch(
+    const char *cache_key,
+    uint16_t requested_dpi,
+    uint8_t *io_feat_idx,
+    uint8_t *io_feat_ver,
+    BOOL *io_onboard_profiles,
+    hidpp_dpi_caps_t *io_caps,
+    uint16_t *io_cur_dpi,
+    uint16_t *io_def_dpi,
+    uint16_t *io_snapped,
+    BOOL *io_readback_parsed,
+    uint16_t *io_verified_cur,
+    uint16_t *io_verified_def,
+    const md_dpi_retry_ops_t *ops
+) {
+    md_caps_cache_evict(cache_key);
+    /* Reset prior mismatched readback state BEFORE re-probing so failed re-probe never reuses it. */
+    *io_readback_parsed = NO;
+    *io_verified_cur = 0;
+
+    uint8_t retryFeatIdx = 0;
+    uint8_t retryFeatVer = 0;
+    BOOL retryOnboard = NO;
+    hidpp_dpi_caps_t retryCaps;
+    memset(&retryCaps, 0, sizeof(retryCaps));
+    uint16_t retryCur = 0;
+    uint16_t retryDef = 0;
+
+    if (!ops || !ops->reprobe || !ops->write_and_readback) {
+        return NO;
+    }
+    if (!ops->reprobe(ops->ctx, &retryFeatIdx, &retryFeatVer, &retryOnboard, &retryCaps, &retryCur, &retryDef) ||
+        !hidpp20_caps_valid(&retryCaps)) {
+        return NO;
+    }
+
+    *io_feat_idx = retryFeatIdx;
+    *io_feat_ver = retryFeatVer;
+    *io_onboard_profiles = retryOnboard;
+    *io_caps = retryCaps;
+    *io_cur_dpi = retryCur;
+    *io_def_dpi = retryDef;
+    *io_snapped = hidpp20_snap_dpi(&retryCaps, requested_dpi);
+    *io_verified_def = retryDef;
+
+    BOOL rbParsed = NO;
+    uint16_t vCur = 0;
+    uint16_t vDef = retryDef;
+    if (!ops->write_and_readback(ops->ctx, retryFeatIdx, *io_snapped, &rbParsed, &vCur, &vDef)) {
+        *io_readback_parsed = NO;
+        *io_verified_cur = 0;
+        return NO;
+    }
+    *io_readback_parsed = rbParsed;
+    *io_verified_cur = vCur;
+    *io_verified_def = vDef;
+    return rbParsed && (vCur == *io_snapped);
+}
+
 static BOOL query_dpi_on_open_device(
     IOHIDDeviceRef dev,
     uint8_t dev_idx,
@@ -420,7 +655,33 @@ static BOOL query_dpi_on_open_device(
     if (out_feat_ver) *out_feat_ver = 0;
     if (out_onboard_profiles) *out_onboard_profiles = NO;
 
+    char cacheKey[256];
+    BOOL allowCache = md_make_caps_cache_key(dev, dev_idx, cacheKey, sizeof(cacheKey));
     uint8_t frame[HIDPP_LONG_LEN];
+    uint8_t sensor0[1] = { 0x00 };
+
+    /* Fast path (direct devices only): reuse cached immutable feature index/version/DPI caps &
+     * onboard-profiles flag, issuing only 1 HID++ getSensorDpi exchange instead of 5 (~4x faster BLE reads). */
+    md_dpi_caps_cache_entry_t cached;
+    if (allowCache && md_caps_cache_copy(cacheKey, &cached)) {
+        NSString *fastErr = nil;
+        uint16_t curDpi = 0;
+        uint16_t defDpi = cached.default_dpi;
+        if (hidpp_exchange(dev, dev_idx, cached.feat_idx, 0x02, sensor0, 1, frame, &fastErr) &&
+            hidpp20_parse_sensor_dpi(frame, NULL, &curDpi, &defDpi)) {
+            if (out_feat_idx) *out_feat_idx = cached.feat_idx;
+            if (out_feat_ver) *out_feat_ver = cached.feat_ver;
+            if (out_onboard_profiles) *out_onboard_profiles = cached.onboard_profiles ? YES : NO;
+            if (out_caps) *out_caps = cached.caps;
+            if (out_current_dpi) *out_current_dpi = curDpi;
+            if (out_default_dpi) *out_default_dpi = defDpi;
+            md_caps_cache_store(cacheKey, cached.feat_idx, cached.feat_ver, cached.onboard_profiles,
+                                &cached.caps, defDpi > 0 ? defDpi : cached.default_dpi, curDpi);
+            return YES;
+        }
+        md_caps_cache_evict(cacheKey);
+    }
+
     uint8_t feat_req[2] = {
         (uint8_t)(HIDPP_FEATURE_ADJ_DPI >> 8),
         (uint8_t)(HIDPP_FEATURE_ADJ_DPI & 0xFF)
@@ -447,7 +708,6 @@ static BOOL query_dpi_on_open_device(
     }
 
     /* getSensorDpiList (func 1, sensor 0) */
-    uint8_t sensor0[1] = { 0x00 };
     if (!hidpp_exchange(dev, dev_idx, dpi_feat_idx, 0x01, sensor0, 1, frame, out_err)) {
         return NO;
     }
@@ -466,6 +726,7 @@ static BOOL query_dpi_on_open_device(
     }
 
     /* Strictly read-only capability check: does the mouse expose 0x8100 Onboard Profiles? */
+    BOOL hasOnboard = NO;
     if (out_onboard_profiles) {
         uint8_t ob_req[2] = {
             (uint8_t)(HIDPP_FEATURE_ONBOARD_PROFILES >> 8),
@@ -474,8 +735,17 @@ static BOOL query_dpi_on_open_device(
         uint8_t ob_frame[HIDPP_LONG_LEN];
         NSString *ignoredErr = nil;
         if (hidpp_exchange_once(dev, dev_idx, 0x00, 0x00, HIDPP_SW_ID_DEFAULT, ob_req, 2, 0.35, ob_frame, &ignoredErr)) {
-            *out_onboard_profiles = (ob_frame[4] != 0);
+            hasOnboard = (ob_frame[4] != 0);
+            *out_onboard_profiles = hasOnboard;
         }
+    }
+
+    if (allowCache && out_caps) {
+        md_caps_cache_store(
+            cacheKey, dpi_feat_idx, dpi_feat_ver, hasOnboard ? true : false, out_caps,
+            out_default_dpi ? *out_default_dpi : 0,
+            out_current_dpi ? *out_current_dpi : 0
+        );
     }
 
     return YES;
@@ -679,7 +949,7 @@ NSDictionary *md_list_hidpp_devices_result(void) {
         @try {
             NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
             NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
-            IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+            IOHIDAccessType access = md_cached_input_monitoring_access(YES);
             NSString *accessStr = md_input_monitoring_access_string(access);
             NSDictionary *appIdentity = md_app_identity_dict();
 
@@ -844,6 +1114,75 @@ NSDictionary *md_list_hidpp_devices_result(void) {
     }
 }
 
+typedef struct {
+    IOHIDDeviceRef dev;
+    uint8_t dev_idx;
+    NSString * __strong *err;
+    NSString * __strong *rb_err;
+} md_live_retry_ctx_t;
+
+static BOOL md_live_retry_reprobe(
+    void *ctx,
+    uint8_t *feat_idx,
+    uint8_t *feat_ver,
+    BOOL *onboard_profiles,
+    hidpp_dpi_caps_t *caps,
+    uint16_t *cur_dpi,
+    uint16_t *def_dpi
+) {
+    md_live_retry_ctx_t *r = (md_live_retry_ctx_t *)ctx;
+    NSString *localErr = nil;
+    BOOL ok = query_dpi_on_open_device(r->dev, r->dev_idx, feat_idx, feat_ver, onboard_profiles, caps, cur_dpi, def_dpi, &localErr);
+    if (localErr && r->err) {
+        *(r->err) = localErr;
+    }
+    return ok;
+}
+
+static BOOL md_live_retry_write_and_readback(
+    void *ctx,
+    uint8_t feat_idx,
+    uint16_t snapped,
+    BOOL *out_readback_parsed,
+    uint16_t *out_verified_cur,
+    uint16_t *out_verified_def
+) {
+    md_live_retry_ctx_t *r = (md_live_retry_ctx_t *)ctx;
+    uint8_t setParams[3] = {
+        0x00,
+        (uint8_t)(snapped >> 8),
+        (uint8_t)(snapped & 0xFF)
+    };
+    uint8_t frame[HIDPP_LONG_LEN];
+    NSString *writeErr = nil;
+    if (!hidpp_exchange(r->dev, r->dev_idx, feat_idx, 0x03, setParams, 3, frame, &writeErr)) {
+        if (writeErr && r->err) {
+            *(r->err) = writeErr;
+        }
+        return NO;
+    }
+    uint8_t sensor0[1] = { 0x00 };
+    BOOL rbParsed = NO;
+    uint16_t vCur = 0;
+    uint16_t vDef = *out_verified_def;
+    for (int rbTry = 0; rbTry < 2; rbTry++) {
+        if (rbTry > 0) usleep(40000);
+        NSString *localRbErr = nil;
+        if (hidpp_exchange(r->dev, r->dev_idx, feat_idx, 0x02, sensor0, 1, frame, &localRbErr) &&
+            hidpp20_parse_sensor_dpi(frame, NULL, &vCur, &vDef)) {
+            rbParsed = YES;
+            if (vCur == snapped) break;
+        }
+        if (localRbErr && r->rb_err) {
+            *(r->rb_err) = localRbErr;
+        }
+    }
+    *out_readback_parsed = rbParsed;
+    *out_verified_cur = vCur;
+    *out_verified_def = vDef;
+    return YES;
+}
+
 NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi) {
     pthread_mutex_lock(&g_hid_io_lock);
     IOHIDManagerRef mgr = NULL;
@@ -855,7 +1194,7 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
     BOOL sessionAttached = NO;
     @autoreleasepool {
         @try {
-            IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+            IOHIDAccessType access = md_cached_input_monitoring_access(YES);
             NSString *accessStr = md_input_monitoring_access_string(access);
             NSDictionary *appIdentity = md_app_identity_dict();
 
@@ -1027,7 +1366,18 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             uint16_t curDpi = 0, defDpi = 0;
             NSString *err = nil;
 
-            if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
+            char cacheKey[256];
+            BOOL allowCache = md_make_caps_cache_key(chosenDev, chosenIdx, cacheKey, sizeof(cacheKey));
+            md_dpi_caps_cache_entry_t cachedEntry;
+            BOOL usedCache = allowCache && md_caps_cache_copy(cacheKey, &cachedEntry);
+            if (usedCache) {
+                featIdx = cachedEntry.feat_idx;
+                featVer = cachedEntry.feat_ver;
+                onboardProfiles = cachedEntry.onboard_profiles ? YES : NO;
+                caps = cachedEntry.caps;
+                curDpi = cachedEntry.last_known_dpi;
+                defDpi = cachedEntry.default_dpi;
+            } else if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
                 return @{
                     @"ok": @NO,
                     @"readback_verified": @NO,
@@ -1045,7 +1395,35 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
                 (uint8_t)(snapped & 0xFF)
             };
             uint8_t frame[HIDPP_LONG_LEN];
-            if (!hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err)) {
+            BOOL writeOK = hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err);
+            if (!writeOK && usedCache) {
+                /* Cache miss/stale after sleep or topology shift: evict & retry once via isolated temps. */
+                md_caps_cache_evict(cacheKey);
+                usedCache = NO;
+                err = nil;
+                uint8_t retryFeatIdx = 0, retryFeatVer = 0;
+                BOOL retryOnboard = NO;
+                hidpp_dpi_caps_t retryCaps;
+                memset(&retryCaps, 0, sizeof(retryCaps));
+                uint16_t retryCur = 0, retryDef = 0;
+                if (query_dpi_on_open_device(chosenDev, chosenIdx, &retryFeatIdx, &retryFeatVer, &retryOnboard, &retryCaps, &retryCur, &retryDef, &err) &&
+                    hidpp20_caps_valid(&retryCaps)) {
+                    featIdx = retryFeatIdx;
+                    featVer = retryFeatVer;
+                    onboardProfiles = retryOnboard;
+                    caps = retryCaps;
+                    curDpi = retryCur;
+                    defDpi = retryDef;
+                    snapped = hidpp20_snap_dpi(&caps, requestedDpi);
+                    setParams[1] = (uint8_t)(snapped >> 8);
+                    setParams[2] = (uint8_t)(snapped & 0xFF);
+                    writeOK = hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err);
+                }
+            }
+            if (!writeOK) {
+                if (allowCache) {
+                    md_caps_cache_evict(cacheKey);
+                }
                 return @{
                     @"ok": @NO,
                     @"readback_verified": @NO,
@@ -1076,7 +1454,35 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             }
 
             BOOL readbackVerified = readbackParsed && (verifiedCur == snapped);
-            uint16_t reportDpi = readbackParsed ? verifiedCur : curDpi;
+            uint16_t fallbackReportDpi = readbackParsed ? verifiedCur : curDpi;
+            if (!readbackVerified && usedCache) {
+                /* Cached caps/range might be stale: evict, reset readbackParsed, re-probe into isolated temps & retry once. */
+                usedCache = NO;
+                err = nil;
+                md_live_retry_ctx_t retryCtx = {
+                    .dev = chosenDev,
+                    .dev_idx = chosenIdx,
+                    .err = &err,
+                    .rb_err = &rbErr
+                };
+                md_dpi_retry_ops_t retryOps = {
+                    .reprobe = md_live_retry_reprobe,
+                    .write_and_readback = md_live_retry_write_and_readback,
+                    .ctx = &retryCtx
+                };
+                readbackVerified = md_retry_set_dpi_after_mismatch(
+                    cacheKey, requestedDpi,
+                    &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi,
+                    &snapped, &readbackParsed, &verifiedCur, &verifiedDef,
+                    &retryOps
+                );
+            }
+            uint16_t reportDpi = readbackParsed ? verifiedCur : fallbackReportDpi;
+            md_caps_cache_finalize_write(
+                allowCache, cacheKey, readbackVerified,
+                featIdx, featVer, onboardProfiles ? true : false,
+                &caps, verifiedDef, verifiedCur
+            );
 
             NSMutableDictionary *devDict = build_device_dict(
                 chosenDev, chosenIdx, YES, featIdx, featVer, onboardProfiles,
@@ -1165,6 +1571,7 @@ typedef struct md_monitor {
     BOOL runloop_ready;
     BOOL stop_requested;
     CFRunLoopRef run_loop;
+    CFRunLoopSourceRef stop_source;
 
     IONotificationPortRef hid_port;
     io_iterator_t match_iter;
@@ -1253,6 +1660,7 @@ static void md_on_hid_matched(void *refcon, io_iterator_t iterator) {
     @autoreleasepool {
         md_monitor_t *mon = (md_monitor_t *)refcon;
         if (!mon) return;
+        md_caps_cache_clear_all();
         md_monitor_emit_device_iterator(mon, iterator, "dpi_device_connected", YES);
     }
 }
@@ -1261,6 +1669,7 @@ static void md_on_hid_terminated(void *refcon, io_iterator_t iterator) {
     @autoreleasepool {
         md_monitor_t *mon = (md_monitor_t *)refcon;
         if (!mon) return;
+        md_caps_cache_clear_all();
         md_monitor_emit_device_iterator(mon, iterator, "dpi_device_disconnected", YES);
     }
 }
@@ -1280,6 +1689,7 @@ static void md_on_power_message(void *refcon, io_service_t service, uint32_t mes
                 }
                 break;
             case kIOMessageSystemHasPoweredOn:
+                md_caps_cache_clear_all();
                 md_monitor_invoke_callback(mon, "dpi_system_wake", "macOS system wake detected", "{}");
                 break;
             default:
@@ -1303,10 +1713,22 @@ static CFMutableDictionaryRef create_logitech_hid_matching(void) {
     return dict;
 }
 
+static void md_monitor_stop_source_perform(void *info) {
+    (void)info;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
 static void *md_monitor_thread_main(void *arg) {
     md_monitor_t *mon = (md_monitor_t *)arg;
     @autoreleasepool {
         CFRunLoopRef rl = CFRunLoopGetCurrent();
+        CFRunLoopSourceContext stopCtx;
+        memset(&stopCtx, 0, sizeof(stopCtx));
+        stopCtx.perform = md_monitor_stop_source_perform;
+        CFRunLoopSourceRef stopSrc = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &stopCtx);
+        if (stopSrc) {
+            CFRunLoopAddSource(rl, stopSrc, kCFRunLoopDefaultMode);
+        }
 
         mon->hid_port = IONotificationPortCreate(kIOMainPortDefault);
         if (mon->hid_port) {
@@ -1337,6 +1759,7 @@ static void *md_monitor_thread_main(void *arg) {
 
         pthread_mutex_lock(&mon->lock);
         mon->run_loop = (CFRunLoopRef)CFRetain(rl);
+        mon->stop_source = stopSrc ? (CFRunLoopSourceRef)CFRetain(stopSrc) : NULL;
         mon->runloop_ready = YES;
         pthread_cond_broadcast(&mon->cond);
         pthread_mutex_unlock(&mon->lock);
@@ -1348,7 +1771,8 @@ static void *md_monitor_thread_main(void *arg) {
             if (shouldStop) {
                 break;
             }
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+            /* Block cleanly with 0 idle wakeups/sec; latched v0 stop_source guarantees immediate stop. */
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, false);
         }
 
         if (mon->power_notifier != IO_OBJECT_NULL) {
@@ -1385,12 +1809,21 @@ static void *md_monitor_thread_main(void *arg) {
         }
 
         pthread_mutex_lock(&mon->lock);
+        if (mon->stop_source) {
+            CFRelease(mon->stop_source);
+            mon->stop_source = NULL;
+        }
         if (mon->run_loop) {
             CFRelease(mon->run_loop);
             mon->run_loop = NULL;
         }
         mon->runloop_ready = NO;
         pthread_mutex_unlock(&mon->lock);
+        if (stopSrc) {
+            CFRunLoopRemoveSource(rl, stopSrc, kCFRunLoopDefaultMode);
+            CFRunLoopSourceInvalidate(stopSrc);
+            CFRelease(stopSrc);
+        }
     }
     return NULL;
 }
@@ -1429,13 +1862,154 @@ void md_monitor_stop(void) {
     if (rl) {
         CFRetain(rl);
     }
+    CFRunLoopSourceRef stopSrc = g_monitor.stop_source;
+    if (stopSrc) {
+        CFRetain(stopSrc);
+    }
     pthread_t th = g_monitor.thread;
     g_monitor.thread_started = NO;
     pthread_mutex_unlock(&g_monitor.lock);
 
+    if (stopSrc) {
+        CFRunLoopSourceSignal(stopSrc);
+        CFRelease(stopSrc);
+    }
     if (rl) {
+        CFRunLoopWakeUp(rl);
         CFRunLoopStop(rl);
         CFRelease(rl);
     }
     pthread_join(th, NULL);
+}
+
+/* Pure side-effect-free self-test exercising the real capability cache & mismatch-retry state machine:
+ * 1. Rejects zeroed/invalid hidpp_dpi_caps_t in md_caps_cache_store.
+ * 2. When cached write readback mismatches and re-probe fails (after hidpp20_parse_dpi_list zeroes
+ *    out_caps on an empty payload), readbackParsed is reset, caller caps stay intact, and cache
+ *    is evicted and NEVER repopulated with stale or zeroed caps.
+ * 3. When cached write readback mismatches and re-probe succeeds but rewrite fails, cache stays evicted.
+ * 4. When cached write readback mismatches and re-probe + rewrite + readback all succeed, cache is
+ *    updated cleanly with the new validated caps. */
+typedef struct {
+    int mode; /* 0 = reprobe fails after zeroing caps, 1 = reprobe ok / write fails, 2 = reprobe+write+readback ok */
+} md_selftest_retry_ctx_t;
+
+static BOOL md_selftest_reprobe(
+    void *ctx,
+    uint8_t *feat_idx,
+    uint8_t *feat_ver,
+    BOOL *onboard_profiles,
+    hidpp_dpi_caps_t *caps,
+    uint16_t *cur_dpi,
+    uint16_t *def_dpi
+) {
+    md_selftest_retry_ctx_t *st = (md_selftest_retry_ctx_t *)ctx;
+    if (st->mode == 0) {
+        /* Simulate hidpp20_parse_dpi_list zeroing out_caps then failing on empty bytes. */
+        uint8_t empty[15] = {0};
+        (void)hidpp20_parse_dpi_list(empty, sizeof(empty), caps);
+        return NO;
+    }
+    uint8_t new_list[15] = { 0x01, 0x90, 0xE0, 0x64, 0x0F, 0xA0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; /* 400..4000 step 100 */
+    if (!hidpp20_parse_dpi_list(new_list, sizeof(new_list), caps)) {
+        return NO;
+    }
+    *feat_idx = 0x0B;
+    *feat_ver = 0x02;
+    *onboard_profiles = YES;
+    *cur_dpi = 800;
+    *def_dpi = 1000;
+    return YES;
+}
+
+static BOOL md_selftest_write_and_readback(
+    void *ctx,
+    uint8_t feat_idx,
+    uint16_t snapped,
+    BOOL *out_readback_parsed,
+    uint16_t *out_verified_cur,
+    uint16_t *out_verified_def
+) {
+    (void)feat_idx;
+    md_selftest_retry_ctx_t *st = (md_selftest_retry_ctx_t *)ctx;
+    if (st->mode == 1) {
+        return NO;
+    }
+    *out_readback_parsed = YES;
+    *out_verified_cur = snapped;
+    *out_verified_def = 1000;
+    return YES;
+}
+
+BOOL md_run_caps_cache_self_test(void) {
+    const char *testKey = "SELFTEST:046D:B027:UNIT|M575|BLE#255";
+    md_caps_cache_evict(testKey);
+
+    /* 1. Zeroed caps must be rejected by md_caps_cache_store. */
+    hidpp_dpi_caps_t zeroCaps;
+    memset(&zeroCaps, 0, sizeof(zeroCaps));
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &zeroCaps, 800, 800);
+    md_dpi_caps_cache_entry_t probe;
+    if (md_caps_cache_copy(testKey, &probe)) {
+        md_caps_cache_evict(testKey);
+        return NO;
+    }
+
+    /* Seed valid stale caps (100..2000 step 50). */
+    uint8_t old_list[15] = { 0x00, 0x64, 0xE0, 0x32, 0x07, 0xD0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    hidpp_dpi_caps_t oldCaps;
+    if (!hidpp20_parse_dpi_list(old_list, sizeof(old_list), &oldCaps)) {
+        return NO;
+    }
+
+    /* 2. Mismatched readback (readbackParsed=YES initially) + failed re-probe must NOT store stale or zeroed caps. */
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &oldCaps, 400, 400);
+    uint8_t featIdx = 0x09, featVer = 0x01;
+    BOOL onboard = NO;
+    hidpp_dpi_caps_t caps = oldCaps;
+    uint16_t curDpi = 400, defDpi = 400, snapped = 1200, vCur = 800, vDef = 400;
+    BOOL rbParsed = YES;
+    md_selftest_retry_ctx_t ctx0 = { .mode = 0 };
+    md_dpi_retry_ops_t ops0 = { .reprobe = md_selftest_reprobe, .write_and_readback = md_selftest_write_and_readback, .ctx = &ctx0 };
+    BOOL verified0 = md_retry_set_dpi_after_mismatch(
+        testKey, 1200, &featIdx, &featVer, &onboard, &caps, &curDpi, &defDpi,
+        &snapped, &rbParsed, &vCur, &vDef, &ops0
+    );
+    md_caps_cache_finalize_write(YES, testKey, verified0, featIdx, featVer, onboard ? true : false, &caps, vDef, vCur);
+    if (verified0 || rbParsed || !hidpp20_caps_valid(&caps) || md_caps_cache_copy(testKey, &probe)) {
+        md_caps_cache_evict(testKey);
+        return NO;
+    }
+
+    /* 3. Re-probe succeeds but rewrite fails -> cache must remain evicted. */
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &oldCaps, 400, 400);
+    rbParsed = YES;
+    vCur = 800;
+    md_selftest_retry_ctx_t ctx1 = { .mode = 1 };
+    md_dpi_retry_ops_t ops1 = { .reprobe = md_selftest_reprobe, .write_and_readback = md_selftest_write_and_readback, .ctx = &ctx1 };
+    BOOL verified1 = md_retry_set_dpi_after_mismatch(
+        testKey, 2400, &featIdx, &featVer, &onboard, &caps, &curDpi, &defDpi,
+        &snapped, &rbParsed, &vCur, &vDef, &ops1
+    );
+    md_caps_cache_finalize_write(YES, testKey, verified1, featIdx, featVer, onboard ? true : false, &caps, vDef, vCur);
+    if (verified1 || rbParsed || md_caps_cache_copy(testKey, &probe)) {
+        md_caps_cache_evict(testKey);
+        return NO;
+    }
+
+    /* 4. Re-probe + rewrite + readback all succeed -> cache must store new validated caps (max 4000, dpi 2400). */
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &oldCaps, 400, 400);
+    rbParsed = YES;
+    vCur = 800;
+    md_selftest_retry_ctx_t ctx2 = { .mode = 2 };
+    md_dpi_retry_ops_t ops2 = { .reprobe = md_selftest_reprobe, .write_and_readback = md_selftest_write_and_readback, .ctx = &ctx2 };
+    BOOL verified2 = md_retry_set_dpi_after_mismatch(
+        testKey, 2400, &featIdx, &featVer, &onboard, &caps, &curDpi, &defDpi,
+        &snapped, &rbParsed, &vCur, &vDef, &ops2
+    );
+    md_caps_cache_finalize_write(YES, testKey, verified2, featIdx, featVer, onboard ? true : false, &caps, vDef, vCur);
+    BOOL ok = verified2 && rbParsed && md_caps_cache_copy(testKey, &probe) &&
+              probe.feat_idx == 0x0B && probe.caps.max_dpi == 4000 && probe.last_known_dpi == 2400;
+    md_caps_cache_evict(testKey);
+    return ok;
 }

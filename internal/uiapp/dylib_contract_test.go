@@ -141,7 +141,7 @@ func TestLiveNativeExtPluginsJSONContractUnmarshal(t *testing.T) {
 	if err := json.Unmarshal(rawSelfTest, &genericSelfTest); err != nil {
 		t.Fatalf("mouse-dpi test_codec invalid JSON: %v\nraw=%s", err, string(rawSelfTest))
 	}
-	assertMapBoolKeys(t, "mouse-dpi.test_codec", genericSelfTest, []string{"m575_ok", "discrete_ok", "error_match_ok"})
+	assertMapBoolKeys(t, "mouse-dpi.test_codec", genericSelfTest, []string{"m575_ok", "discrete_ok", "error_match_ok", "caps_cache_retry_ok"})
 
 	rawDPIList, err := ctrl.Manager().Invoke(brand.MouseDPIPluginID, "list_devices", nil)
 	if err != nil {

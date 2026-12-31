@@ -17,4 +17,4 @@ targets:
   macos_arm64:
     path: lib/macos-arm64/libside_chord.dylib
     format: dylib
-    sha256: "9a7121448badac3f1716499d9f21cec6341520806e26834fc75859bef4a0f9a8"
+    sha256: "a233d7203b5c7f3d4c8e85e6897437b32819c9cd2168c273553a07a086412387"

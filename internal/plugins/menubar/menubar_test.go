@@ -1347,3 +1347,63 @@ func TestMenuBarConcurrentStateAndPanickingCallbacksRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Regression test for P1 #1:
+// Starting up with Collapsed=false, ExpandMode="inline", AutoCollapse=true via the
+// Manager startup sequence (ApplyConfig before Activate) MUST still arm the inline
+// auto-collapse timer upon Activate().
+func TestStartupExpandedInlineArmsAutoCollapseTimer(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 801, BundleID: "com.docker.docker", Owner: "Docker Desktop", X: 900, Y: 0, Width: 34, Height: 33, OnScreen: true},
+			{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 803, BundleID: "com.apple.wifi", Owner: "Wi-Fi", X: 1120, Y: 0, Width: 30, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	fb.mouseInBar = false
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.Enabled = true
+	mc.Collapsed = false
+	mc.ExpandMode = "inline"
+	mc.AutoCollapse = true
+	mc.AutoCollapseSec = 2 // minimum normalized auto-collapse interval
+	raw, _ := json.Marshal(mc)
+
+	// Exact Manager TrackBuiltin startup sequence: ApplyConfig FIRST, then Activate (NO second ApplyConfig).
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	if p.Status().Collapsed {
+		t.Fatalf("expected menu bar to start expanded before auto-collapse timer fires")
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.Status().Collapsed {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("startup expanded inline menu bar did not auto-collapse within 4s (AutoCollapseSec=2)")
+}

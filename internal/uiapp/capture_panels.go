@@ -196,66 +196,121 @@ func (c *Controller) RequestScreenCapturePermission() {
 }
 
 func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
+	return startNativeCaptureEventLoop(
+		cx,
+		sysbridge.CaptureOverlayPollEventJSON,
+		sysbridge.PinPollEventJSON,
+		sysbridge.CaptureWaitEvents,
+		sysbridge.CaptureWakeEvents,
+		func(ev nativeCaptureEvent) {
+			if !c.closed.Load() {
+				c.handleNativeCaptureEvent(ev)
+			}
+		},
+		func(ev nativePinEvent) {
+			if !c.closed.Load() {
+				c.handleNativePinEvent(ev)
+			}
+		},
+	)
+}
+
+func startNativeCaptureEventLoop(
+	cx *core.Scope,
+	pollOverlay func() string,
+	pollPin func() string,
+	waitEvents func(timeoutMs int) (bool, error),
+	wakeEvents func(),
+	onCapture func(nativeCaptureEvent),
+	onPin func(nativePinEvent),
+) func() {
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	var stopOnce sync.Once
-	c.safeGo("capture-poller", func() {
-		const (
-			fastInterval = 30 * time.Millisecond
-			idleInterval = 250 * time.Millisecond
-		)
-		curInterval := idleInterval
-		ticker := time.NewTicker(curInterval)
-		defer ticker.Stop()
+	postSafe := func(fn func()) {
+		if fn == nil || cx == nil || cx.Disposed() {
+			return
+		}
+		cx.Post(func() {
+			if cx.Disposed() {
+				return
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "[tuck] capture event handler recovered panic: %v\n", r)
+				}
+			}()
+			fn()
+		})
+	}
+	go func() {
+		defer close(doneCh)
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] capture event loop recovered panic: %v\n", r)
+			}
+		}()
 		for {
 			select {
 			case <-stopCh:
 				return
-			case <-ticker.C:
-				if c.closed.Load() {
+			default:
+			}
+			// Drain any already-queued capture & pin events before parking on NSCondition.
+			drained := false
+			for {
+				raw := pollOverlay()
+				if raw == "" {
+					break
+				}
+				drained = true
+				var ev nativeCaptureEvent
+				if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+					evCopy := ev
+					postSafe(func() { onCapture(evCopy) })
+				}
+			}
+			for {
+				raw := pollPin()
+				if raw == "" {
+					break
+				}
+				drained = true
+				var ev nativePinEvent
+				if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+					evCopy := ev
+					postSafe(func() { onPin(evCopy) })
+				}
+			}
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			// Block indefinitely on native NSCondition: 0 idle wakeups/sec and <0.1ms event latency.
+			// If native bridge failed to load, exit immediately instead of busy-spinning at 100% CPU.
+			hasEvents, err := waitEvents(-1)
+			if err != nil {
+				return
+			}
+			if !hasEvents && !drained {
+				// Defensive backoff on unexpected non-event wakeup so a buggy/mock waiter can never spin.
+				select {
+				case <-stopCh:
 					return
-				}
-				hadEvent := false
-				for {
-					raw := sysbridge.CaptureOverlayPollEventJSON()
-					if raw == "" {
-						break
-					}
-					hadEvent = true
-					var ev nativeCaptureEvent
-					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
-						evCopy := ev
-						c.safePost(func() { c.handleNativeCaptureEvent(evCopy) })
-					}
-				}
-				for {
-					raw := sysbridge.PinPollEventJSON()
-					if raw == "" {
-						break
-					}
-					hadEvent = true
-					var ev nativePinEvent
-					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
-						evCopy := ev
-						c.safePost(func() { c.handleNativePinEvent(evCopy) })
-					}
-				}
-
-				c.mu.Lock()
-				hasPins := len(c.nativePinIDs) > 0
-				c.mu.Unlock()
-				wantInterval := idleInterval
-				if hadEvent || hasPins || sysbridge.CaptureOverlayIsActive() {
-					wantInterval = fastInterval
-				}
-				if wantInterval != curInterval {
-					curInterval = wantInterval
-					ticker.Reset(curInterval)
+				case <-time.After(50 * time.Millisecond):
 				}
 			}
 		}
-	})
+	}()
 	return func() {
-		stopOnce.Do(func() { close(stopCh) })
+		stopOnce.Do(func() {
+			close(stopCh)
+		})
+		if wakeEvents != nil {
+			wakeEvents()
+		}
+		<-doneCh
 	}
 }
 

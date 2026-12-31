@@ -2,8 +2,10 @@ package uiapp
 
 import (
 	"fmt"
-	"runtime"
+	"runtime/metrics"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
@@ -17,6 +19,33 @@ import (
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/whale3d"
 )
+
+var (
+	cachedMemMB   atomic.Int64
+	cachedMemAtNs atomic.Int64
+)
+
+// approxResidentMB reads Go heap bytes via lock-free runtime/metrics (zero STW pause)
+// cached for 1s so reactive UI renders never stall the app main thread.
+func approxResidentMB() int {
+	now := time.Now().UnixNano()
+	if last := cachedMemAtNs.Load(); last != 0 && now-last < int64(time.Second) {
+		if mb := cachedMemMB.Load(); mb > 0 {
+			return int(mb)
+		}
+	}
+	var samples [1]metrics.Sample
+	samples[0].Name = "/memory/classes/heap/objects:bytes"
+	metrics.Read(samples[:])
+	var heapBytes uint64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapBytes = samples[0].Value.Uint64()
+	}
+	mb := max(18, int(heapBytes/(1024*1024))+18)
+	cachedMemMB.Store(int64(mb))
+	cachedMemAtNs.Store(now)
+	return mb
+}
 
 func vstack(style core.Style, children ...core.Node) core.Node {
 	style.Direction = core.Column
@@ -53,9 +82,11 @@ func hstackDyn(styleFunc func() core.Style, children ...core.Node) core.Node {
 }
 
 func brandIconNode(size core.Points, testID string) core.Node {
+	maxPx := max(32, int(size*2))
 	return core.Image{
 		TestID:     testID,
-		Source:     core.ImageSource{Data: assets.AppIconPNG},
+		Source:     core.ImageSource{Data: assets.AppIconUI},
+		MaxPixels:  maxPx,
 		ResizeMode: core.Contain,
 		Style: core.Style{
 			Width:  core.Pt(size),
@@ -960,9 +991,7 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 			}
 			return "点选一枚侧键，查看它的动作"
 		default:
-			var ms runtime.MemStats
-			runtime.ReadMemStats(&ms)
-			mb := max(18, int(ms.Alloc/(1024*1024))+18)
+			mb := approxResidentMB()
 			return fmt.Sprintf("本地原生运行 · 内存约 %d MB", mb)
 		}
 	}

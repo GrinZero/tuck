@@ -36,8 +36,8 @@ static BOOL registry_int(io_service_t service, CFStringRef key, int64_t *out) {
 
 NSData *sc_probe_hid_devices_json(void) {
     @autoreleasepool {
+        io_iterator_t iterator = 0;
         @try {
-            io_iterator_t iterator = 0;
             CFMutableDictionaryRef matching = IOServiceMatching("IOHIDDevice");
             if (!matching) {
                 return [@"[]" dataUsingEncoding:NSUTF8StringEncoding];
@@ -52,24 +52,38 @@ NSData *sc_probe_hid_devices_json(void) {
 
             io_service_t service = 0;
             while ((service = IOIteratorNext(iterator)) != 0) {
-                NSString *product = registry_string(service, CFSTR("Product"));
-                NSString *manufacturer = registry_string(service, CFSTR("Manufacturer"));
+                // Fast pre-filter on lightweight integer properties before querying strings/battery,
+                // skipping ~90% of non-pointing / non-Logitech IORegistry HID services after 2-3 Mach calls.
+                int64_t vendorID = 0, usagePage = 0, usage = 0;
+                registry_int(service, CFSTR("VendorID"), &vendorID);
+                registry_int(service, CFSTR("PrimaryUsagePage"), &usagePage);
+                registry_int(service, CFSTR("PrimaryUsage"), &usage);
+
+                BOOL isPointing = (usagePage == 1 && usage == 2);
+                BOOL isLogitechVID = (vendorID == 0x046D);
+                if (!isLogitechVID && !isPointing) {
+                    IOObjectRelease(service);
+                    continue;
+                }
+
                 NSString *transport = registry_string(service, CFSTR("Transport"));
                 if (transport.length == 0) {
                     transport = @"HID";
                 }
+                if (!isLogitechVID && [transport isEqualToString:@"FIFO"]) {
+                    IOObjectRelease(service);
+                    continue;
+                }
 
-                int64_t vendorID = 0, productID = 0, usagePage = 0, usage = 0, battery = -1;
-                registry_int(service, CFSTR("VendorID"), &vendorID);
+                int64_t productID = 0, battery = -1;
                 registry_int(service, CFSTR("ProductID"), &productID);
-                registry_int(service, CFSTR("PrimaryUsagePage"), &usagePage);
-                registry_int(service, CFSTR("PrimaryUsage"), &usage);
                 BOOL hasBattery = registry_int(service, CFSTR("BatteryPercent"), &battery);
+                NSString *product = registry_string(service, CFSTR("Product"));
+                NSString *manufacturer = registry_string(service, CFSTR("Manufacturer"));
 
                 IOObjectRelease(service);
 
-                BOOL isPointing = (usagePage == 1 && usage == 2);
-                BOOL isLogitech = (vendorID == 0x046D) ||
+                BOOL isLogitech = isLogitechVID ||
                                   ([manufacturer rangeOfString:@"Logitech" options:NSCaseInsensitiveSearch].location != NSNotFound);
                 BOOL isM575 = (vendorID == 0x046D && productID == 0xB027) ||
                               ([product rangeOfString:@"M575" options:NSCaseInsensitiveSearch].location != NSNotFound);
@@ -110,7 +124,6 @@ NSData *sc_probe_hid_devices_json(void) {
                 }
                 [devices addObject:item];
             }
-            IOObjectRelease(iterator);
 
             [devices sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
                 BOOL aM575 = [a[@"is_m575"] boolValue];
@@ -132,6 +145,10 @@ NSData *sc_probe_hid_devices_json(void) {
         } @catch (NSException *ex) {
             (void)ex;
             return [@"[]" dataUsingEncoding:NSUTF8StringEncoding];
+        } @finally {
+            if (iterator != 0) {
+                IOObjectRelease(iterator);
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ extern NSDictionary *md_check_input_monitoring_status(void);
 extern NSDictionary *md_request_input_monitoring_access(void);
 extern void md_monitor_start(md_monitor_event_fn callback, void *ctx);
 extern void md_monitor_stop(void);
+extern BOOL md_run_caps_cache_self_test(void);
 
 static nsgo_nativeext_bytes_v1 str_bytes(const char *s) {
     nsgo_nativeext_bytes_v1 b;
@@ -114,6 +115,8 @@ static NSData *run_codec_self_test(void) {
     uint8_t err_code = 0;
     bool match_ok = norm_ok && hidpp20_match_response(norm20, 0xFF, 0x09, 0x03, 0x0A, &is_err, &err_code);
 
+    BOOL caps_cache_retry_ok = md_run_caps_cache_self_test();
+
     NSDictionary *res = @{
         @"m575_ok": [NSNumber numberWithBool:(m575_ok && m575_caps.is_range && m575_caps.min_dpi == 100 && m575_caps.max_dpi == 2000 && m575_caps.step == 50) ? YES : NO],
         @"m575_snap_1120": @(hidpp20_snap_dpi(&m575_caps, 1120)),
@@ -122,7 +125,8 @@ static NSData *run_codec_self_test(void) {
         @"m575_snap_high": @(hidpp20_snap_dpi(&m575_caps, 4000)),
         @"discrete_ok": [NSNumber numberWithBool:(disc_ok && !disc_caps.is_range && disc_caps.discrete_count == 4 && disc_caps.min_dpi == 400 && disc_caps.max_dpi == 1600) ? YES : NO],
         @"discrete_snap_1100": @(hidpp20_snap_dpi(&disc_caps, 1100)),
-        @"error_match_ok": [NSNumber numberWithBool:(match_ok && is_err && err_code == 0x03) ? YES : NO]
+        @"error_match_ok": [NSNumber numberWithBool:(match_ok && is_err && err_code == 0x03) ? YES : NO],
+        @"caps_cache_retry_ok": [NSNumber numberWithBool:caps_cache_retry_ok]
     };
     return [NSJSONSerialization dataWithJSONObject:res options:0 error:nil]
                ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];

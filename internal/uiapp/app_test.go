@@ -369,6 +369,12 @@ func TestMouseDPIWorkspaceUIAndPresets(t *testing.T) {
 		t.Fatalf("dpi-workspace-title = %q, want 鼠标 DPI", got)
 	}
 
+	// Wait for startup async HID++ 2.0 refresh to finish before injecting deterministic test state.
+	app.WaitUntil(3*time.Second, func() bool {
+		return !ctrl.DPIBusy.Get()
+	})
+	app.Settle()
+
 	// Inject deterministic device state (no hardware writes during unit test) and verify device switching + Dark/Light rendering.
 	app.PostTest(func() {
 		ctrl.DPIDevices.Set([]uiapp.DPIDevice{m575, pebble})
