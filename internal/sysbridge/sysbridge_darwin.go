@@ -30,6 +30,7 @@ var (
 	fnMenuBarListJSONEx    func(includeIcons int32) uintptr
 	fnMenuBarProbeGeomJSON func() uintptr
 	fnMenuBarResolveAXJSON func(timeoutMs int32) uintptr
+	fnMenuBarClearAXCache  func()
 	fnMenuBarCaptureIcons  func(widsCSV string) uintptr
 	fnMenuBarClearIcons    func()
 	fnMenuBarWaitEventJSON func(timeoutMs int32) uintptr
@@ -136,6 +137,7 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnMenuBarListJSONEx, lib, "tuck_menubar_list_items_json_ex")
 		purego.RegisterLibFunc(&fnMenuBarProbeGeomJSON, lib, "tuck_menubar_probe_geometry_json")
 		purego.RegisterLibFunc(&fnMenuBarResolveAXJSON, lib, "tuck_menubar_resolve_ax_json")
+		purego.RegisterLibFunc(&fnMenuBarClearAXCache, lib, "tuck_menubar_clear_ax_cache")
 		purego.RegisterLibFunc(&fnMenuBarCaptureIcons, lib, "tuck_menubar_capture_icons_json")
 		purego.RegisterLibFunc(&fnMenuBarClearIcons, lib, "tuck_menubar_clear_icon_cache")
 		purego.RegisterLibFunc(&fnMenuBarWaitEventJSON, lib, "tuck_menubar_wait_event_json")
@@ -297,6 +299,13 @@ func MenuBarResolveAXJSON(timeoutMs int) (string, error) {
 		return "", err
 	}
 	return cstrToGoAndFree(fnMenuBarResolveAXJSON(int32(timeoutMs))), nil
+}
+
+func MenuBarClearAXCache() {
+	if err := ensureLoaded(); err != nil || fnMenuBarClearAXCache == nil {
+		return
+	}
+	fnMenuBarClearAXCache()
 }
 
 func MenuBarCaptureIconsJSON(widsCSV string) (string, error) {
@@ -583,12 +592,16 @@ func PinPollEventJSON() string {
 }
 
 // CaptureWaitEvents blocks until a capture overlay or pin event arrives (or CaptureWakeEvents is called).
-// timeoutMs < 0 waits indefinitely with zero idle polling.
-func CaptureWaitEvents(timeoutMs int) bool {
-	if err := ensureLoaded(); err != nil || fnCaptureWaitEvents == nil {
-		return false
+// timeoutMs < 0 waits indefinitely with zero idle polling. Returns a non-nil error if libtuck_sys
+// failed to load so callers exit cleanly instead of busy-spinning.
+func CaptureWaitEvents(timeoutMs int) (bool, error) {
+	if err := ensureLoaded(); err != nil {
+		return false, err
 	}
-	return fnCaptureWaitEvents(int32(timeoutMs)) != 0
+	if fnCaptureWaitEvents == nil {
+		return false, fmt.Errorf("tuck_capture_wait_events symbol unavailable")
+	}
+	return fnCaptureWaitEvents(int32(timeoutMs)) != 0, nil
 }
 
 // CaptureWakeEvents wakes any goroutine blocked in CaptureWaitEvents.

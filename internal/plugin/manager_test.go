@@ -3,6 +3,7 @@ package plugin_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -488,5 +489,157 @@ func TestManagerPerPluginDiffDispatchZeroUnchangedApply(t *testing.T) {
 	_ = mgr.ApplyAppConfig(cfg)
 	if kaStub.activateCalls != kaActAfterExpire || kaStub.State() == plugin.StateActive {
 		t.Fatalf("expired KeepAwake was wrongly restarted after MenuBar config update")
+	}
+}
+
+type strictNativeStubPlugin struct {
+	meta          plugin.PluginMeta
+	state         plugin.PluginState
+	activateCalls int
+	applyCalls    int
+	failNextApply bool
+	lastConfig    json.RawMessage
+}
+
+func (s *strictNativeStubPlugin) ID() string                 { return s.meta.ID }
+func (s *strictNativeStubPlugin) Track() plugin.RuntimeTrack { return plugin.TrackNativeExt }
+func (s *strictNativeStubPlugin) Meta() plugin.PluginMeta    { return s.meta }
+func (s *strictNativeStubPlugin) State() plugin.PluginState  { return s.state }
+func (s *strictNativeStubPlugin) Activate() error {
+	s.activateCalls++
+	s.state = plugin.StateActive
+	return nil
+}
+func (s *strictNativeStubPlugin) Deactivate() error {
+	s.state = plugin.StateDeactivated
+	return nil
+}
+func (s *strictNativeStubPlugin) ApplyConfig(raw json.RawMessage) error {
+	s.applyCalls++
+	// Mirror NSGo nativeext/bridge_desktop.go:773-776: reject Invoke/ApplyConfig unless Active.
+	if s.state != plugin.StateActive {
+		return errors.New("native extension is not active")
+	}
+	if s.failNextApply {
+		s.failNextApply = false
+		return errors.New("transient apply failure")
+	}
+	s.lastConfig = append([]byte(nil), raw...)
+	return nil
+}
+func (s *strictNativeStubPlugin) Invoke(string, []byte) ([]byte, error) { return []byte("{}"), nil }
+func (s *strictNativeStubPlugin) Resident() bool                        { return true }
+func (s *strictNativeStubPlugin) RestartRequired() bool                 { return false }
+func (s *strictNativeStubPlugin) Close() error                          { return s.Deactivate() }
+
+type singleStubNativeBackend struct {
+	stub *strictNativeStubPlugin
+}
+
+func (b *singleStubNativeBackend) Track() plugin.RuntimeTrack { return plugin.TrackNativeExt }
+func (b *singleStubNativeBackend) Discover([]string) ([]plugin.DiscoveredPlugin, error) {
+	return []plugin.DiscoveredPlugin{{
+		ID:    b.stub.meta.ID,
+		Name:  b.stub.meta.Name,
+		Track: plugin.TrackNativeExt,
+	}}, nil
+}
+func (b *singleStubNativeBackend) Load(context.Context, plugin.DiscoveredPlugin, plugin.HostCallbacks) (plugin.PluginInstance, error) {
+	return b.stub, nil
+}
+
+// Regression test for P0:
+//  1. TrackNativeExt plugins MUST be activated BEFORE ApplyConfig (NSGo rejects Invoke before Active).
+//  2. Failed ApplyConfig MUST NOT mark appliedConfig as applied, so retrying the same config still runs.
+//  3. Real libside_chord.dylib MUST receive custom startup slots during DiscoverAndLoad (zero extra ApplyAppConfig).
+func TestNativePluginStartupConfigAppliedAfterActivationAndRetryOnError(t *testing.T) {
+	stub := &strictNativeStubPlugin{
+		meta: plugin.PluginMeta{
+			ID:    brand.SideChordPluginID,
+			Name:  "StrictNativeSideChord",
+			Track: plugin.TrackNativeExt,
+		},
+		state: plugin.StateLoaded,
+	}
+	mgr := plugin.NewManager(nil, plugin.HostCallbacks{}, &singleStubNativeBackend{stub: stub})
+	cfg := config.DefaultAppConfig()
+	sc := cfg.SideChord()
+	sc.Slots.UpTap = "cmd+k"
+	sc.UpHoldMs = 175
+	cfg.SetSideChord(sc)
+
+	// 1. DiscoverAndLoad must Activate first, then ApplyConfig once, with zero error.
+	if err := mgr.DiscoverAndLoad(context.Background(), cfg); err != nil {
+		t.Fatalf("DiscoverAndLoad failed: %v", err)
+	}
+	if stub.activateCalls != 1 || stub.applyCalls != 1 {
+		t.Fatalf("expected activate=1 apply=1 on startup, got activate=%d apply=%d", stub.activateCalls, stub.applyCalls)
+	}
+	snaps := mgr.Snapshots()
+	if len(snaps) != 1 || snaps[0].LastError != "" || snaps[0].State != plugin.StateActive {
+		t.Fatalf("unexpected startup snapshot: %+v", snaps)
+	}
+
+	// 2. If ApplyConfig fails transiently, retrying the EXACT same config MUST NOT be skipped!
+	sc2 := cfg.SideChord()
+	sc2.Slots.UpTap = "cmd+l"
+	cfg.SetSideChord(sc2)
+	stub.failNextApply = true
+	if err := mgr.ApplyAppConfig(cfg); err == nil {
+		t.Fatalf("expected transient ApplyConfig error on first attempt")
+	}
+	applyAfterFail := stub.applyCalls
+	if err := mgr.ApplyAppConfig(cfg); err != nil {
+		t.Fatalf("retry of identical config after failed apply failed: %v", err)
+	}
+	if stub.applyCalls != applyAfterFail+1 {
+		t.Fatalf("expected failed apply NOT to poison diff cache; applyCalls=%d, want %d", stub.applyCalls, applyAfterFail+1)
+	}
+
+	// 3. End-to-end check against real compiled libside_chord.dylib: startup custom slots work immediately!
+	if !nativeext.Supported {
+		return
+	}
+	pluginsDir := repoPluginsDir(t)
+	var liveMgr *plugin.Manager
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		liveMgr = plugin.NewManager(
+			[]string{pluginsDir},
+			plugin.HostCallbacks{},
+			plugin.NewNativeExtBackend(cx),
+		)
+		if err := liveMgr.DiscoverAndLoad(context.Background(), cfg); err != nil {
+			t.Errorf("live DiscoverAndLoad: %v", err)
+		}
+		return core.Text{Content: "p0-live-check"}
+	}, nsgotest.Size(320, 220))
+
+	for _, s := range liveMgr.Snapshots() {
+		if s.ID == brand.SideChordPluginID && (s.State != plugin.StateActive || s.LastError != "") {
+			t.Fatalf("live side-chord startup unhealthy: %+v", s)
+		}
+	}
+	// Invoke simulate_event immediately WITHOUT any post-startup ApplyAppConfig call!
+	resp := invokeSim(t, app, liveMgr, map[string]any{"scenario": "up_tap"})
+	if len(resp.Actions) != 1 || resp.Actions[0].Expr != "cmd+l" {
+		t.Fatalf("custom startup slot UpTap=cmd+l did not take effect on real libside_chord.dylib: %+v", resp.Actions)
+	}
+
+	// 4. P1 #9 rapid deactivate/activate cycle stress test on live libside_chord.dylib.
+	scRaw := cfg.Plugins[brand.SideChordPluginID].Config
+	for i := 0; i < 6; i++ {
+		app.PostTest(func() {
+			if err := liveMgr.SetEnabled(brand.SideChordPluginID, false, scRaw); err != nil {
+				t.Errorf("SetEnabled(false) cycle %d: %v", i, err)
+			}
+			if err := liveMgr.SetEnabled(brand.SideChordPluginID, true, scRaw); err != nil {
+				t.Errorf("SetEnabled(true) cycle %d: %v", i, err)
+			}
+		})
+		app.Settle()
+	}
+	respAfter := invokeSim(t, app, liveMgr, map[string]any{"scenario": "up_tap"})
+	if len(respAfter.Actions) != 1 || respAfter.Actions[0].Expr != "cmd+l" {
+		t.Fatalf("side-chord lost config or broke after rapid deactivate/activate cycles: %+v", respAfter.Actions)
 	}
 }

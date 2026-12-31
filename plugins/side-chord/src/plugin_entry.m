@@ -3,6 +3,7 @@
 #include "chord_fsm.h"
 #include "nsgo_nativeext.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,10 +11,12 @@
 
 /* Forward declarations from hid_probe.m & event_tap.m */
 typedef struct sc_tap_engine sc_tap_engine_t;
-typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, void *ctx);
+typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, uint64_t activation_epoch, void *ctx);
 
 extern NSData *sc_probe_hid_devices_json(void);
 extern sc_tap_engine_t *sc_tap_engine_create(sc_action_notify_fn notify_fn, void *notify_ctx);
+extern void sc_tap_engine_set_epoch(sc_tap_engine_t *eng, uint64_t epoch);
+extern void sc_tap_engine_drain_notifications(void);
 extern void sc_tap_engine_stop(sc_tap_engine_t *eng);
 extern void sc_tap_engine_destroy(sc_tap_engine_t *eng);
 extern bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bool enable_live);
@@ -48,14 +51,15 @@ typedef struct side_chord_plugin {
     sc_tap_engine_t *engine;
     sc_config_t current_cfg;
     bool live_requested;
-    bool active;
+    atomic_bool active;
+    atomic_uint_fast64_t activation_epoch;
 } side_chord_plugin_t;
 
 static side_chord_plugin_t g_plugin;
 
-static void on_live_action_notify(const char *slot_name, const char *expr, const char *action_kind, void *ctx) {
+static void on_live_action_notify(const char *slot_name, const char *expr, const char *action_kind, uint64_t ev_epoch, void *ctx) {
     side_chord_plugin_t *p = (side_chord_plugin_t *)ctx;
-    if (!p || !p->active || !p->host.invoke_host) {
+    if (!p || !atomic_load(&p->active) || atomic_load(&p->activation_epoch) != ev_epoch || !p->host.invoke_host) {
         return;
     }
     @autoreleasepool {
@@ -237,7 +241,8 @@ static nsgo_nativeext_status_t side_chord_init(
     g_plugin.host = *host;
     sc_config_default(&g_plugin.current_cfg);
     g_plugin.live_requested = false;
-    g_plugin.active = false;
+    atomic_store(&g_plugin.active, false);
+    atomic_store(&g_plugin.activation_epoch, 0);
     g_plugin.engine = sc_tap_engine_create(on_live_action_notify, &g_plugin);
     if (!g_plugin.engine) {
         return NSGO_NATIVEEXT_ERR_INTERNAL;
@@ -248,7 +253,9 @@ static nsgo_nativeext_status_t side_chord_init(
 
 static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_plugin.active = true;
+    uint64_t epoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+    sc_tap_engine_set_epoch(g_plugin.engine, epoch);
+    atomic_store(&g_plugin.active, true);
 
     const char *meta_json =
         "{"
@@ -269,7 +276,9 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
 
     nsgo_nativeext_status_t st = g_plugin.host.invoke_host(g_plugin.host.host_handle, &reg);
     if (st != NSGO_NATIVEEXT_OK) {
-        g_plugin.active = false;
+        atomic_store(&g_plugin.active, false);
+        uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+        sc_tap_engine_set_epoch(g_plugin.engine, nextEpoch);
         return st;
     }
     g_plugin.meta_handle = reg.out_handle;
@@ -279,7 +288,9 @@ static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t insta
 
 static nsgo_nativeext_status_t side_chord_deactivate(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_plugin.active = false;
+    atomic_store(&g_plugin.active, false);
+    uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+    sc_tap_engine_set_epoch(g_plugin.engine, nextEpoch);
     sc_tap_engine_stop(g_plugin.engine);
     g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
     return NSGO_NATIVEEXT_OK;
@@ -287,7 +298,9 @@ static nsgo_nativeext_status_t side_chord_deactivate(nsgo_nativeext_handle_t ins
 
 static nsgo_nativeext_status_t side_chord_destroy(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_plugin.active = false;
+    atomic_store(&g_plugin.active, false);
+    uint64_t nextEpoch = (uint64_t)atomic_fetch_add(&g_plugin.activation_epoch, 1) + 1;
+    sc_tap_engine_set_epoch(g_plugin.engine, nextEpoch);
     sc_tap_engine_destroy(g_plugin.engine);
     g_plugin.engine = NULL;
     return NSGO_NATIVEEXT_OK;
@@ -313,16 +326,17 @@ static nsgo_nativeext_status_t side_chord_invoke(
                     parse_config_dict((NSDictionary *)obj, &g_plugin.current_cfg, &g_plugin.live_requested);
                 }
             }
+            bool isActive = atomic_load(&g_plugin.active);
             bool ok = sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg,
-                                                 g_plugin.active && g_plugin.live_requested);
-            NSMutableDictionary *st = [sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active) mutableCopy];
+                                                 isActive && g_plugin.live_requested);
+            NSMutableDictionary *st = [sc_tap_engine_status_dict(g_plugin.engine, isActive) mutableCopy];
             st[@"applied"] = [NSNumber numberWithBool:ok ? YES : NO];
             NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
             return write_nsdata_out(resp, output);
         }
 
         if ([m isEqualToString:@"get_status"]) {
-            NSDictionary *st = sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active);
+            NSDictionary *st = sc_tap_engine_status_dict(g_plugin.engine, atomic_load(&g_plugin.active));
             NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
             return write_nsdata_out(resp, output);
         }

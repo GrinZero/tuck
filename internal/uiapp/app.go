@@ -337,7 +337,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 				}
 				c.mu.Lock()
 				c.appCfg.SetMenuBar(mcUpdated)
-				cfgCopy := c.appCfg
+				cfgCopy := c.appCfg.Clone()
 				c.mu.Unlock()
 				c.MenuBarConfig.Set(mcUpdated)
 				c.manager.SyncAppliedRecord(brand.MenuBarPluginID, cfgCopy.Plugins[brand.MenuBarPluginID])
@@ -480,6 +480,15 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	)
 	c.watcher.Start()
 
+	// Reactive effect: keep permission-recovery watcher synchronized whenever ANY of the
+	// 4 permission signals transitions (including async DPI TCC denial in dpi_restore.go).
+	cx.Effect(func() {
+		_ = c.Accessibility.Get()
+		_ = c.InputMonitoring.Get()
+		_ = c.ScreenCapture.Get()
+		_ = c.DPIPermissionDenied.Get()
+		c.syncPermissionWatchState()
+	})
 	// Adaptive permission-recovery watcher: polls every 2.5s ONLY while a required TCC permission
 	// is missing; parks at 0 wakeups/sec once all permissions are granted.
 	c.syncPermissionWatchState()
@@ -557,7 +566,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.mu.Unlock()
 
 		if pendingCfg != nil {
-			_ = config.SaveAtomic(c.opts.ConfigPath, *pendingCfg)
+			_ = config.SaveAtomicAndMark(c.opts.ConfigPath, *pendingCfg, c.watcher)
 		}
 		for _, w := range wins {
 			if w != nil {
@@ -1101,7 +1110,7 @@ func (c *Controller) ToggleMenuBarEnabled(enabled bool) {
 	mc := c.appCfg.MenuBar()
 	mc.Enabled = enabled
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "顶栏收纳已"+boolText(enabled, "启用", "停用"))
 }
@@ -1333,7 +1342,7 @@ func (c *Controller) MoveMenuBarItem(name string, toHidden bool) {
 	c.mu.Lock()
 	mc := menubar.MoveItemBetweenZones(c.appCfg.MenuBar(), name, toHidden)
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	zone := "常显区"
 	if toHidden {
@@ -1347,7 +1356,7 @@ func (c *Controller) SetMenuBarExpandMode(mode string) {
 	mc := c.appCfg.MenuBar()
 	mc.ExpandMode = mode
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	label := "独立悬浮栏 (Tuck Bar)"
 	if mode == "inline" {
@@ -1361,7 +1370,7 @@ func (c *Controller) SetMenuBarAlwaysHiddenEnabled(enabled bool) {
 	mc := c.appCfg.MenuBar()
 	mc.AlwaysHiddenEnabled = enabled
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "始终隐藏第三分区已"+boolText(enabled, "开启", "关闭"))
 }
@@ -1371,7 +1380,7 @@ func (c *Controller) SetMenuBarExpandTrigger(trigger string) {
 	mc := c.appCfg.MenuBar()
 	mc.ExpandTrigger = trigger
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏展开触发方式")
 }
@@ -1384,7 +1393,7 @@ func (c *Controller) SetMenuBarAutoCollapse(enabled bool, sec int) {
 		mc.AutoCollapseSec = sec
 	}
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏自动收起策略")
 }
@@ -1394,7 +1403,7 @@ func (c *Controller) SetMenuBarSeparatorStyle(style string) {
 	mc := c.appCfg.MenuBar()
 	mc.SeparatorStyle = style
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏分隔符样式")
 }
@@ -1406,7 +1415,7 @@ func (c *Controller) SetMenuBarSeparatorStyle(style string) {
 func (c *Controller) SetLaunchHidden(hidden bool) {
 	c.mu.Lock()
 	c.appCfg.LaunchHidden = hidden
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.LaunchHidden.Set(hidden)
 	c.scheduleSaveConfig(cfgCopy)
@@ -1416,7 +1425,7 @@ func (c *Controller) SetLaunchHidden(hidden bool) {
 func (c *Controller) SetShowTrayTitle(show bool) {
 	c.mu.Lock()
 	c.appCfg.ShowTrayTitle = show
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.ShowTrayTitle.Set(show)
 	if c.tray != nil {
@@ -1437,7 +1446,7 @@ func (c *Controller) SetRescueHotkey(hotkey string) {
 	}
 	c.mu.Lock()
 	c.appCfg.RescueHotkey = hk
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.RescueHotkey.Set(hk)
 	c.rebindRescueHotkey(hk)
@@ -1478,7 +1487,7 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 	kc.Enabled = true
 	kc.DefaultDurationMin = minutes
 	c.appCfg.SetKeepAwake(kc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	if c.keepAwakePlugin != nil {
@@ -1495,15 +1504,12 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 			kc.Enabled = false
 			c.mu.Lock()
 			c.appCfg.SetKeepAwake(kc)
-			cfgCopy = c.appCfg
+			cfgCopy = c.appCfg.Clone()
 			c.mu.Unlock()
 		}
 	}
 	c.KeepAwakeConfig.Set(kc)
-	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfgCopy)
-	}
+	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, cfgCopy, c.watcher)
 	c.appendLog(fmt.Sprintf("已开启防休眠（%s）", keepAwakeDurationLabel(minutes)))
 }
 
@@ -1525,14 +1531,11 @@ func (c *Controller) StopKeepAwake() {
 	kc := c.appCfg.KeepAwake()
 	kc.Enabled = false
 	c.appCfg.SetKeepAwake(kc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.KeepAwakeConfig.Set(kc)
-	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfgCopy)
-	}
+	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, cfgCopy, c.watcher)
 	c.appendLog("已停止防休眠并释放 IOKit 电源断言")
 }
 
@@ -1542,7 +1545,7 @@ func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig),
 	mutate(&kc)
 	kc.Normalize()
 	c.appCfg.SetKeepAwake(kc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.KeepAwakeConfig.Set(kc)
@@ -1551,10 +1554,7 @@ func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig),
 		_ = c.keepAwakePlugin.ApplyConfig(raw)
 		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
 	}
-	_ = config.SaveAtomic(c.opts.ConfigPath, cfgCopy)
-	if c.watcher != nil {
-		c.watcher.MarkSaved(cfgCopy)
-	}
+	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, cfgCopy, c.watcher)
 	c.appendLog(note)
 }
 
@@ -1586,7 +1586,7 @@ func (c *Controller) ToggleCaptureEnabled(enabled bool) {
 	cc := c.appCfg.Capture()
 	cc.Enabled = enabled
 	c.appCfg.SetCapture(cc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitConfig(cfgCopy, "轻量截图与贴图已"+boolText(enabled, "启用", "停用"))
 }
@@ -1598,7 +1598,7 @@ func (c *Controller) UpdateCaptureConfig(mutate func(*config.CaptureConfig), not
 	mutate(&cc)
 	cc.Normalize()
 	c.appCfg.SetCapture(cc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	if prevCC.RegionHotkey != cc.RegionHotkey || prevCC.PinHotkey != cc.PinHotkey || prevCC.TogglePinsHotkey != cc.TogglePinsHotkey {
 		c.rebindCaptureHotkeys(cc)
@@ -1694,7 +1694,7 @@ func (c *Controller) OpenUserPluginsDir() {
 
 func (c *Controller) RescanExternalPlugins() {
 	c.mu.Lock()
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	added, err := c.manager.RescanExternal(context.Background(), cfgCopy)
 	if err != nil {
@@ -2098,7 +2098,7 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 					md := c.appCfg.MouseDPI()
 					md.SetPreferredDPI(resp.Device.DeviceKey, resp.Device.ModelKey, resp.AppliedDPI)
 					c.appCfg.SetMouseDPI(md)
-					cfgCopy := c.appCfg
+					cfgCopy := c.appCfg.Clone()
 					c.mu.Unlock()
 					c.commitConfig(cfgCopy, fmt.Sprintf("已保存 %s 目标档位 %d DPI", resp.Device.Product, resp.AppliedDPI))
 				}
@@ -2113,7 +2113,7 @@ func (c *Controller) ToggleDPIAutoApply(enable bool) {
 	md := c.appCfg.MouseDPI()
 	md.AutoApplyOnLaunch = enable
 	c.appCfg.SetMouseDPI(md)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("启动自动恢复 DPI 已%s", boolText(enable, "开启", "关闭")))
@@ -2125,7 +2125,7 @@ func (c *Controller) ToggleDPIAutoRestore(enable bool) {
 	md := c.appCfg.MouseDPI()
 	md.AutoRestoreOnReconnect = enable
 	c.appCfg.SetMouseDPI(md)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("蓝牙重连与唤醒自动恢复 DPI 已%s", boolText(enable, "开启", "关闭")))
@@ -2252,7 +2252,7 @@ func (c *Controller) SaveCurrentGroupDraft() {
 	}
 	sc.Normalize()
 	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("已保存%s设置", GroupTitle(g)))
@@ -2308,6 +2308,11 @@ func (c *Controller) syncPermissionWatchState() {
 		default:
 		}
 	}
+}
+
+// PermissionWatchActive reports whether the background permission poller is currently armed.
+func (c *Controller) PermissionWatchActive() bool {
+	return c.permMissing.Load()
 }
 
 func (c *Controller) handleAccessibilityStatus(st core.PermissionStatus) {
@@ -2439,7 +2444,7 @@ func (c *Controller) ToggleSideChordEnabled(enabled bool) {
 	sc.Enabled = enabled
 	sc.LiveCapture = false
 	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("鼠标侧键已%s", boolText(enabled, "启用（仅预览）", "停用")))
@@ -2457,7 +2462,7 @@ func (c *Controller) ToggleLiveCapture(enable bool) {
 		sc.Enabled = true
 	}
 	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	msg := "已切换至仅预览模式"
@@ -2474,7 +2479,7 @@ func (c *Controller) ResetAllDefaults() {
 	def.Enabled = cur.Enabled
 	def.LiveCapture = cur.LiveCapture
 	c.appCfg.SetSideChord(def)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, "已恢复全部默认按键设置")
@@ -2499,7 +2504,7 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.mu.Lock()
 	prevRescue := c.appCfg.RescueHotkey
 	prevCC := c.appCfg.Capture()
-	c.appCfg = cfg
+	c.appCfg = cfg.Clone()
 	c.mu.Unlock()
 
 	c.LaunchHidden.Set(cfg.LaunchHidden)
@@ -2532,14 +2537,15 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 
 func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
 	if c.opts.SkipTray {
-		if err := config.SaveAtomic(c.opts.ConfigPath, cfg); err == nil && c.watcher != nil {
-			c.watcher.MarkSaved(cfg)
-		}
+		c.mu.Lock()
+		isolated := cfg.Clone()
+		c.mu.Unlock()
+		_ = config.SaveAtomicAndMark(c.opts.ConfigPath, isolated, c.watcher)
 		return
 	}
 	c.mu.Lock()
-	cfgCopy := cfg
-	c.pendingSaveCfg = &cfgCopy
+	isolated := cfg.Clone()
+	c.pendingSaveCfg = &isolated
 	if c.saveTimer != nil {
 		c.saveTimer.Stop()
 	}
@@ -2552,9 +2558,7 @@ func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
 		if toSave == nil {
 			return
 		}
-		if err := config.SaveAtomic(c.opts.ConfigPath, *toSave); err == nil && c.watcher != nil {
-			c.watcher.MarkSaved(*toSave)
-		}
+		_ = config.SaveAtomicAndMark(c.opts.ConfigPath, *toSave, c.watcher)
 	})
 	c.mu.Unlock()
 }

@@ -10,7 +10,7 @@
 #include <stdatomic.h>
 #include <string.h>
 
-typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, void *ctx);
+typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, uint64_t activation_epoch, void *ctx);
 
 typedef struct sc_tap_engine {
     pthread_mutex_t lock;
@@ -30,6 +30,7 @@ typedef struct sc_tap_engine {
     atomic_uint_fast64_t middle_passthrough_count;
     atomic_uint_fast64_t intercepted_count;
     atomic_uint_fast64_t action_count;
+    atomic_uint_fast64_t activation_epoch;
 
     char last_action[128];
     char last_error[160];
@@ -198,15 +199,16 @@ static void engine_fsm_action_cb(const sc_action_event_t *ev, void *user_data) {
     snprintf(eng->last_action, sizeof(eng->last_action), "%s -> %s (%s)",
              ev->slot_name ? ev->slot_name : "slot", ev->binding.expr, kind_str);
     if (eng->notify_fn) {
-        // Dispatch host event notification asynchronously off the real-time CGEventTap critical path
-        // so ObjC JSON serialization / Go bridge latency can never stall mouse input or trigger tap timeout.
+        // Dispatch host event notification asynchronously off the real-time CGEventTap critical path,
+        // stamped with activation_epoch so deactivated or re-activated lifecycles drop stale events safely.
         sc_action_notify_fn fn = eng->notify_fn;
         void *nctx = eng->notify_ctx;
+        uint64_t epoch = (uint64_t)atomic_load(&eng->activation_epoch);
         NSString *slotCopy = [NSString stringWithUTF8String:(ev->slot_name ? ev->slot_name : "slot")] ?: @"slot";
         NSString *exprCopy = [NSString stringWithUTF8String:ev->binding.expr] ?: @"";
         NSString *kindCopy = [NSString stringWithUTF8String:kind_str] ?: @"tap";
         dispatch_async(sc_notify_queue(), ^{
-            fn(slotCopy.UTF8String, exprCopy.UTF8String, kindCopy.UTF8String, nctx);
+            fn(slotCopy.UTF8String, exprCopy.UTF8String, kindCopy.UTF8String, epoch, nctx);
         });
     }
 }
@@ -377,6 +379,17 @@ sc_tap_engine_t *sc_tap_engine_create(sc_action_notify_fn notify_fn, void *notif
     return eng;
 }
 
+void sc_tap_engine_set_epoch(sc_tap_engine_t *eng, uint64_t epoch) {
+    if (!eng) return;
+    atomic_store(&eng->activation_epoch, epoch);
+}
+
+void sc_tap_engine_drain_notifications(void) {
+    // Synchronize with serial notify queue so all in-flight async callbacks complete
+    // before deactivate/destroy returns (deadlock-free: notify queue never takes eng->lock).
+    dispatch_sync(sc_notify_queue(), ^{});
+}
+
 void sc_tap_engine_stop(sc_tap_engine_t *eng) {
     if (!eng) return;
     pthread_mutex_lock(&eng->lock);
@@ -392,6 +405,7 @@ void sc_tap_engine_stop(sc_tap_engine_t *eng) {
         }
         pthread_join(th, NULL);
     }
+    sc_tap_engine_drain_notifications();
 }
 
 void sc_tap_engine_destroy(sc_tap_engine_t *eng) {

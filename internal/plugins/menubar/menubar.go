@@ -261,18 +261,24 @@ func (p *Plugin) Activate() error {
 	p.generation++
 	gen := p.generation
 	enableNative := p.enableNativeItems && !p.deferNativeStart
+	cfg := p.cfg
 	p.mu.Unlock()
 
 	// Fast geometry-only probe FIRST so we detect external menu bar manager conflict
 	// BEFORE ever mounting Tuck's own spacers!
 	snap, err := p.probeGeometryAndApply(gen, false)
+	readOnly := false
 	if err == nil && enableNative {
 		if snap.ConflictLevel == "confirmed" {
 			p.enterReadOnlyConflictLocked(snap)
+			readOnly = true
 		} else {
 			p.startEventPump()
 			p.syncNativeController(gen, false)
 		}
+	}
+	if !readOnly && !cfg.Collapsed && cfg.AutoCollapse && cfg.ExpandMode == "inline" {
+		p.scheduleAutoCollapse(cfg.AutoCollapseSec)
 	}
 	p.resolveAXAsync(gen)
 	p.maybeCaptureIconsAsync(gen)
@@ -286,6 +292,7 @@ func (p *Plugin) StartNativeController() {
 	p.deferNativeStart = false
 	active := p.state == plugin.StateActive && p.cfg.Enabled
 	enableNative := p.enableNativeItems
+	cfg := p.cfg
 	p.generation++
 	gen := p.generation
 	p.mu.Unlock()
@@ -300,6 +307,9 @@ func (p *Plugin) StartNativeController() {
 	}
 	p.startEventPump()
 	p.syncNativeController(gen, false)
+	if !cfg.Collapsed && cfg.AutoCollapse && cfg.ExpandMode == "inline" {
+		p.scheduleAutoCollapse(cfg.AutoCollapseSec)
+	}
 
 	go func() {
 		if p.settleInterval > 0 {

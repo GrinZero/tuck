@@ -65,44 +65,114 @@ func (w *Watcher) watchLoop() {
 	}
 
 	dirPath := filepath.Dir(w.path)
-	dirFD, err := syscall.Open(dirPath, syscall.O_EVTONLY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		w.watchLoopPoll()
-		return
-	}
-	defer syscall.Close(dirFD)
-
-	dirEv := []syscall.Kevent_t{{
-		Ident:  uint64(dirFD),
-		Filter: syscall.EVFILT_VNODE,
-		Flags:  syscall.EV_ADD | syscall.EV_CLEAR,
-		Fflags: syscall.NOTE_WRITE | syscall.NOTE_EXTEND | syscall.NOTE_RENAME | syscall.NOTE_LINK | syscall.NOTE_ATTRIB,
-	}}
-	if _, err := syscall.Kevent(kq, dirEv, nil, nil); err != nil {
-		w.watchLoopPoll()
-		return
-	}
-
+	dirFD := -1
+	var dirIno uint64
+	ancestorFD := -1
+	var ancestorIno uint64
 	fileFD := -1
 	var fileIno uint64
+
+	closeFD := func(fd *int, ino *uint64) {
+		if *fd >= 0 {
+			_ = syscall.Close(*fd)
+			*fd = -1
+			*ino = 0
+		}
+	}
+	defer func() {
+		closeFD(&fileFD, &fileIno)
+		closeFD(&dirFD, &dirIno)
+		closeFD(&ancestorFD, &ancestorIno)
+	}()
+
+	// Watch the nearest existing ancestor directory when dirPath is deleted/missing so
+	// directory recreation triggers immediate re-attachment with zero idle polling.
+	rearmAncestor := func() {
+		if dirFD >= 0 {
+			closeFD(&ancestorFD, &ancestorIno)
+			return
+		}
+		cur := filepath.Dir(dirPath)
+		for {
+			var st syscall.Stat_t
+			if err := syscall.Stat(cur, &st); err == nil {
+				if ancestorFD >= 0 && ancestorIno == st.Ino {
+					return
+				}
+				closeFD(&ancestorFD, &ancestorIno)
+				fd, openErr := syscall.Open(cur, syscall.O_EVTONLY|syscall.O_CLOEXEC, 0)
+				if openErr != nil {
+					return
+				}
+				ev := []syscall.Kevent_t{{
+					Ident:  uint64(fd),
+					Filter: syscall.EVFILT_VNODE,
+					Flags:  syscall.EV_ADD | syscall.EV_CLEAR,
+					Fflags: syscall.NOTE_WRITE | syscall.NOTE_EXTEND | syscall.NOTE_RENAME | syscall.NOTE_LINK | syscall.NOTE_DELETE | syscall.NOTE_REVOKE,
+				}}
+				if _, regErr := syscall.Kevent(kq, ev, nil, nil); regErr != nil {
+					_ = syscall.Close(fd)
+					return
+				}
+				ancestorFD = fd
+				ancestorIno = st.Ino
+				return
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				closeFD(&ancestorFD, &ancestorIno)
+				return
+			}
+			cur = parent
+		}
+	}
+
+	rearmDir := func() bool {
+		var st syscall.Stat_t
+		if err := syscall.Stat(dirPath, &st); err != nil {
+			closeFD(&dirFD, &dirIno)
+			closeFD(&fileFD, &fileIno)
+			rearmAncestor()
+			return false
+		}
+		if dirFD >= 0 && dirIno == st.Ino {
+			closeFD(&ancestorFD, &ancestorIno)
+			return true
+		}
+		closeFD(&dirFD, &dirIno)
+		closeFD(&fileFD, &fileIno)
+		fd, openErr := syscall.Open(dirPath, syscall.O_EVTONLY|syscall.O_CLOEXEC, 0)
+		if openErr != nil {
+			rearmAncestor()
+			return false
+		}
+		ev := []syscall.Kevent_t{{
+			Ident:  uint64(fd),
+			Filter: syscall.EVFILT_VNODE,
+			Flags:  syscall.EV_ADD | syscall.EV_CLEAR,
+			Fflags: syscall.NOTE_WRITE | syscall.NOTE_EXTEND | syscall.NOTE_RENAME | syscall.NOTE_LINK | syscall.NOTE_ATTRIB | syscall.NOTE_DELETE | syscall.NOTE_REVOKE,
+		}}
+		if _, regErr := syscall.Kevent(kq, ev, nil, nil); regErr != nil {
+			_ = syscall.Close(fd)
+			rearmAncestor()
+			return false
+		}
+		dirFD = fd
+		dirIno = st.Ino
+		closeFD(&ancestorFD, &ancestorIno)
+		return true
+	}
+
 	rearmFile := func() {
 		var st syscall.Stat_t
 		if err := syscall.Stat(w.path, &st); err != nil {
-			if fileFD >= 0 {
-				_ = syscall.Close(fileFD)
-				fileFD = -1
-				fileIno = 0
-			}
+			closeFD(&fileFD, &fileIno)
 			return
 		}
 		if fileFD >= 0 && fileIno == st.Ino {
 			return
 		}
-		if fileFD >= 0 {
-			_ = syscall.Close(fileFD)
-			fileFD = -1
-			fileIno = 0
-		}
+		closeFD(&fileFD, &fileIno)
 		fd, openErr := syscall.Open(w.path, syscall.O_EVTONLY|syscall.O_CLOEXEC, 0)
 		if openErr != nil {
 			return
@@ -111,7 +181,7 @@ func (w *Watcher) watchLoop() {
 			Ident:  uint64(fd),
 			Filter: syscall.EVFILT_VNODE,
 			Flags:  syscall.EV_ADD | syscall.EV_CLEAR,
-			Fflags: syscall.NOTE_WRITE | syscall.NOTE_EXTEND | syscall.NOTE_ATTRIB | syscall.NOTE_RENAME | syscall.NOTE_DELETE,
+			Fflags: syscall.NOTE_WRITE | syscall.NOTE_EXTEND | syscall.NOTE_ATTRIB | syscall.NOTE_RENAME | syscall.NOTE_DELETE | syscall.NOTE_REVOKE,
 		}}
 		if _, regErr := syscall.Kevent(kq, ev, nil, nil); regErr != nil {
 			_ = syscall.Close(fd)
@@ -120,19 +190,25 @@ func (w *Watcher) watchLoop() {
 		fileFD = fd
 		fileIno = st.Ino
 	}
-	defer func() {
-		if fileFD >= 0 {
-			_ = syscall.Close(fileFD)
-		}
-	}()
 
+	if !rearmDir() && ancestorFD < 0 {
+		w.watchLoopPoll()
+		return
+	}
 	rearmFile()
 	// Catch any edit that raced between NewWatcher and kqueue registration.
 	w.checkOnce(false)
 
 	events := make([]syscall.Kevent_t, 8)
+	missingTimeout := syscall.NsecToTimespec(int64(50 * time.Millisecond))
 	for {
-		n, err := syscall.Kevent(kq, nil, events, nil)
+		var ts *syscall.Timespec
+		// Block indefinitely (0 wakeups/sec) whenever dirPath exists; use short safety timeout
+		// ONLY while dirPath itself is deleted/missing (e.g. multi-level ancestor creation).
+		if dirFD < 0 {
+			ts = &missingTimeout
+		}
+		n, err := syscall.Kevent(kq, nil, events, ts)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue
@@ -140,6 +216,7 @@ func (w *Watcher) watchLoop() {
 			return
 		}
 		fileEvent := false
+		dirInvalidated := false
 		for i := 0; i < n; i++ {
 			ev := events[i]
 			if ev.Filter == syscall.EVFILT_USER && ev.Ident == kqStopIdent {
@@ -148,21 +225,33 @@ func (w *Watcher) watchLoop() {
 			if fileFD >= 0 && ev.Ident == uint64(fileFD) {
 				fileEvent = true
 			}
+			if dirFD >= 0 && ev.Ident == uint64(dirFD) &&
+				(ev.Fflags&(syscall.NOTE_DELETE|syscall.NOTE_RENAME|syscall.NOTE_REVOKE)) != 0 {
+				dirInvalidated = true
+			}
 		}
 		select {
 		case <-w.stopCh:
 			return
 		default:
 		}
-		// Tiny coalesce so temp-file write + atomic rename + host MarkSaved settle in one check.
-		select {
-		case <-w.stopCh:
-			return
-		case <-time.After(2 * time.Millisecond):
+		if n > 0 {
+			// Tiny coalesce so temp-file write + atomic rename + host MarkSaved settle in one check.
+			select {
+			case <-w.stopCh:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
 		}
-		prevIno := fileIno
+		prevDirIno := dirIno
+		prevFileIno := fileIno
+		if dirInvalidated {
+			closeFD(&dirFD, &dirIno)
+			closeFD(&fileFD, &fileIno)
+		}
+		rearmDir()
 		rearmFile()
-		force := fileEvent || (fileIno != 0 && fileIno != prevIno)
+		force := fileEvent || dirInvalidated || (dirIno != 0 && dirIno != prevDirIno) || (fileIno != 0 && fileIno != prevFileIno)
 		w.checkOnce(force)
 	}
 }

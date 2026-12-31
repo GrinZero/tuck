@@ -9,10 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pocketlake/tuck/internal/brand"
 )
+
+var saveTmpSeq atomic.Uint64
 
 // SlotKind represents the four supported mapping behaviors for each of the 6 slots.
 type SlotKind string
@@ -777,23 +780,89 @@ func migrateBuiltInPluginKeys(plugins map[string]PluginRecord) {
 	}
 }
 
-// SaveAtomic writes pretty-printed JSON via temp file + rename.
-func SaveAtomic(path string, cfg AppConfig) error {
+// Clone returns a deep copy of AppConfig with an isolated Plugins map and config byte slices
+// so async disk persistence can never race with concurrent UI mutations on c.appCfg.Plugins.
+func (c AppConfig) Clone() AppConfig {
+	out := c
+	if c.Plugins != nil {
+		out.Plugins = make(map[string]PluginRecord, len(c.Plugins))
+		for k, rec := range c.Plugins {
+			var rawCopy json.RawMessage
+			if rec.Config != nil {
+				rawCopy = make(json.RawMessage, len(rec.Config))
+				copy(rawCopy, rec.Config)
+			}
+			out.Plugins[k] = PluginRecord{
+				Enabled: rec.Enabled,
+				Config:  rawCopy,
+			}
+		}
+	}
+	return out
+}
+
+// MarshalAtomic encodes cfg into the exact canonical pretty-printed bytes written by SaveAtomic.
+func MarshalAtomic(cfg AppConfig) ([]byte, error) {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+// SaveAtomicBytes writes pre-serialized config bytes via temp file + atomic rename.
+func SaveAtomicBytes(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("mkdir config dir: %w", err)
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-	data = append(data, '\n')
-	tmp := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, time.Now().UnixNano(), saveTmpSeq.Add(1))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename config: %w", err)
+	}
+	return nil
+}
+
+// SaveAtomic writes pretty-printed JSON via temp file + rename.
+func SaveAtomic(path string, cfg AppConfig) error {
+	data, err := MarshalAtomic(cfg)
+	if err != nil {
+		return err
+	}
+	return SaveAtomicBytes(path, data)
+}
+
+// SaveAtomicAndMark serializes cfg once, writes it atomically to path, and marks watcher
+// with the exact written bytes (zero duplicate serialization, zero shared-map iteration race).
+func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
+	data, err := MarshalAtomic(cfg)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("mkdir config dir: %w", err)
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, time.Now().UnixNano(), saveTmpSeq.Add(1))
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	// Record the exact payload hash before atomic rename so kqueue wakeups immediately recognize
+	// this host-initiated save without racing MarkSaved.
+	if w != nil {
+		w.MarkSavedBytes(data)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		if w != nil {
+			w.resyncFromDisk()
+		}
+		return fmt.Errorf("rename config: %w", err)
+	}
+	if w != nil {
+		w.recordStatFromDisk()
 	}
 	return nil
 }
@@ -806,15 +875,16 @@ type Watcher struct {
 	onChange func(AppConfig)
 	onError  func(error)
 
-	mu        sync.Mutex
-	lastHash  [32]byte
-	hasHash   bool
-	lastSize  int64
-	lastMtime int64
-	hasStat   bool
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	wakeFn    func()
+	mu          sync.Mutex
+	lastHash    [32]byte
+	hasHash     bool
+	recentSaved map[[32]byte]time.Time
+	lastSize    int64
+	lastMtime   int64
+	hasStat     bool
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	wakeFn      func()
 }
 
 // NewWatcher creates a hot-reload watcher for path.
@@ -823,12 +893,13 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 		interval = 400 * time.Millisecond
 	}
 	w := &Watcher{
-		path:     path,
-		interval: interval,
-		onChange: onChange,
-		onError:  onError,
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		path:        path,
+		interval:    interval,
+		onChange:    onChange,
+		onError:     onError,
+		recentSaved: make(map[[32]byte]time.Time),
+		stopCh:      make(chan struct{}),
+		doneCh:      make(chan struct{}),
 	}
 	if info, err := os.Stat(path); err == nil {
 		w.lastSize = info.Size()
@@ -842,32 +913,69 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 	return w
 }
 
+const recentSavedSelfSaveTTL = 2 * time.Second
+
+// MarkSavedBytes records the hash of exact host-serialized bytes without re-marshaling or disk reads.
+func (w *Watcher) MarkSavedBytes(raw []byte) {
+	if w == nil || len(raw) == 0 {
+		return
+	}
+	sum := sha256.Sum256(raw)
+	now := time.Now()
+	w.mu.Lock()
+	w.lastHash = sum
+	w.hasHash = true
+	if w.recentSaved == nil {
+		w.recentSaved = make(map[[32]byte]time.Time)
+	}
+	for k, ts := range w.recentSaved {
+		if now.Sub(ts) > recentSavedSelfSaveTTL {
+			delete(w.recentSaved, k)
+		}
+	}
+	w.recentSaved[sum] = now
+	w.mu.Unlock()
+}
+
+func (w *Watcher) recordStatFromDisk() {
+	if w == nil {
+		return
+	}
+	if info, err := os.Stat(w.path); err == nil {
+		w.mu.Lock()
+		w.lastSize = info.Size()
+		w.lastMtime = info.ModTime().UnixNano()
+		w.hasStat = true
+		w.mu.Unlock()
+	}
+}
+
+func (w *Watcher) resyncFromDisk() {
+	if w == nil {
+		return
+	}
+	if raw, err := os.ReadFile(w.path); err == nil {
+		sum := sha256.Sum256(raw)
+		w.mu.Lock()
+		w.lastHash = sum
+		w.hasHash = true
+		w.mu.Unlock()
+		w.recordStatFromDisk()
+	}
+}
+
 // MarkSaved records the hash of a host-initiated save so we do not double-reload.
+// Prefer SaveAtomicAndMark when persisting from concurrent callers to avoid re-marshaling.
 func (w *Watcher) MarkSaved(cfg AppConfig) {
 	if w == nil {
 		return
 	}
-	var sum [32]byte
-	var ok bool
-	if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-		data = append(data, '\n')
-		sum = sha256.Sum256(data)
-		ok = true
-	} else if raw, err := os.ReadFile(w.path); err == nil {
-		sum = sha256.Sum256(raw)
-		ok = true
+	if data, err := MarshalAtomic(cfg); err == nil {
+		w.MarkSavedBytes(data)
+		w.recordStatFromDisk()
+		return
 	}
-	if ok {
-		w.mu.Lock()
-		w.lastHash = sum
-		w.hasHash = true
-		if info, err := os.Stat(w.path); err == nil {
-			w.lastSize = info.Size()
-			w.lastMtime = info.ModTime().UnixNano()
-			w.hasStat = true
-		}
-		w.mu.Unlock()
-	}
+	w.resyncFromDisk()
 }
 
 // Start begins watching in a background goroutine.
@@ -911,8 +1019,14 @@ func (w *Watcher) checkOnce(forceRead bool) {
 		return
 	}
 	sum := sha256.Sum256(raw)
+	now := time.Now()
 	w.mu.Lock()
 	unchanged := w.hasHash && sum == w.lastHash
+	if !unchanged && len(w.recentSaved) > 0 {
+		if ts, ok := w.recentSaved[sum]; ok && now.Sub(ts) <= recentSavedSelfSaveTTL {
+			unchanged = true
+		}
+	}
 	w.lastSize = size
 	w.lastMtime = mtime
 	w.hasStat = true

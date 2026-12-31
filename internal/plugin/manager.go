@@ -188,26 +188,58 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 
 	rec, hasRec := cfg.Plugins[disc.ID]
 	shouldEnable := !hasRec || rec.Enabled
-	if len(rec.Config) > 0 {
-		// Always sync config first so plugins know their settings even when starting deactivated (e.g. KeepAwake).
-		if err := inst.ApplyConfig(rec.Config); err != nil {
-			m.mu.Lock()
-			entry.lastError = fmt.Sprintf("apply_config: %v", err)
-			m.mu.Unlock()
+	configApplied := len(rec.Config) == 0
+
+	if inst.Track() == TrackNativeExt {
+		// NSGo nativeext rejects Invoke("apply_config") before Activate(), so activate first
+		// and deliver initial config exactly once while Active.
+		if shouldEnable {
+			if err := inst.Activate(); err != nil {
+				m.mu.Lock()
+				entry.lastError = fmt.Sprintf("activate: %v", err)
+				m.mu.Unlock()
+				return
+			}
+			if len(rec.Config) > 0 {
+				if err := inst.ApplyConfig(rec.Config); err != nil {
+					m.mu.Lock()
+					entry.lastError = fmt.Sprintf("apply_config: %v", err)
+					m.mu.Unlock()
+				} else {
+					configApplied = true
+				}
+			}
+		}
+	} else {
+		// Built-in plugins accept config before Activate() so Activate() observes saved settings
+		// (e.g. KeepAwake duration, MenuBar collapsed/inline state) and deactivated plugins keep config synced.
+		if len(rec.Config) > 0 {
+			if err := inst.ApplyConfig(rec.Config); err != nil {
+				m.mu.Lock()
+				entry.lastError = fmt.Sprintf("apply_config: %v", err)
+				m.mu.Unlock()
+			} else {
+				configApplied = true
+			}
+		}
+		if shouldEnable {
+			if err := inst.Activate(); err != nil {
+				m.mu.Lock()
+				entry.lastError = fmt.Sprintf("activate: %v", err)
+				m.mu.Unlock()
+				return
+			}
 		}
 	}
-	if shouldEnable {
-		if err := inst.Activate(); err != nil {
-			m.mu.Lock()
-			entry.lastError = fmt.Sprintf("activate: %v", err)
-			m.mu.Unlock()
-			return
-		}
-	}
+
 	m.mu.Lock()
 	entry.hasApplied = true
 	entry.appliedEnabled = shouldEnable
-	entry.appliedConfig = canonicalConfigBytes(rec.Config)
+	if configApplied {
+		entry.appliedConfig = canonicalConfigBytes(rec.Config)
+	} else {
+		entry.appliedConfig = nil
+	}
 	m.mu.Unlock()
 }
 

@@ -9,6 +9,10 @@ import (
 	"github.com/pocketlake/tuck/internal/plugins/capture"
 )
 
+// NOTE: All benchmarks in this file measure Go-side software annotation rasterization,
+// PNG encoding, and in-memory Capture plugin status queries. They do NOT measure native
+// ScreenCaptureKit / AppKit desktop frame acquisition.
+
 func makeBenchBaseImage(w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -38,18 +42,25 @@ func makeBenchAnnotations() []capture.Annotation {
 	}
 }
 
-func BenchmarkRenderAnnotatedImageScaled_AllTools(b *testing.B) {
+// BenchmarkGoAnnotationRaster_AllTools measures Go software annotation rasterization
+// across all 7 tools on a 1600x1000 Retina-scaled RGBA buffer (not native desktop capture).
+func BenchmarkGoAnnotationRaster_AllTools(b *testing.B) {
 	base := makeBenchBaseImage(1600, 1000)
 	rect := capture.Rect2D{X: 0, Y: 0, W: 1600, H: 1000}
 	items := makeBenchAnnotations()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = capture.RenderAnnotatedImageScaled(base, rect, items, 2.0)
+		out := capture.RenderAnnotatedImageScaled(base, rect, items, 2.0)
+		if out == nil || out.Bounds().Dx() != 1600 {
+			b.Fatalf("unexpected rendered image: %v", out)
+		}
 	}
 }
 
-func BenchmarkRenderAnnotatedImageScaled_ThickLineAndArrow(b *testing.B) {
+// BenchmarkGoAnnotationRaster_ThickLineAndArrow measures Go software rasterization
+// for thick anti-aliased arrows and multi-segment pen strokes (not native desktop capture).
+func BenchmarkGoAnnotationRaster_ThickLineAndArrow(b *testing.B) {
 	base := makeBenchBaseImage(1600, 1000)
 	rect := capture.Rect2D{X: 0, Y: 0, W: 1600, H: 1000}
 	items := []capture.Annotation{
@@ -61,11 +72,16 @@ func BenchmarkRenderAnnotatedImageScaled_ThickLineAndArrow(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = capture.RenderAnnotatedImageScaled(base, rect, items, 2.0)
+		out := capture.RenderAnnotatedImageScaled(base, rect, items, 2.0)
+		if out == nil || out.Bounds().Dx() != 1600 {
+			b.Fatalf("unexpected rendered image: %v", out)
+		}
 	}
 }
 
-func BenchmarkRenderAnnotatedImageScaled_Mosaic(b *testing.B) {
+// BenchmarkGoAnnotationRaster_Mosaic measures Go software mosaic pixelation over a
+// 700x420 region on a 1600x1000 RGBA buffer (not native desktop capture).
+func BenchmarkGoAnnotationRaster_Mosaic(b *testing.B) {
 	base := makeBenchBaseImage(1600, 1000)
 	rect := capture.Rect2D{X: 0, Y: 0, W: 1600, H: 1000}
 	items := []capture.Annotation{
@@ -74,11 +90,15 @@ func BenchmarkRenderAnnotatedImageScaled_Mosaic(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = capture.RenderAnnotatedImageScaled(base, rect, items, 2.0)
+		out := capture.RenderAnnotatedImageScaled(base, rect, items, 2.0)
+		if out == nil || out.Bounds().Dx() != 1600 {
+			b.Fatalf("unexpected rendered image: %v", out)
+		}
 	}
 }
 
-func BenchmarkEncodeImagePNG(b *testing.B) {
+// BenchmarkGoPNGEncode measures Go PNG encoding speed (BestSpeed) for a 1280x800 RGBA image.
+func BenchmarkGoPNGEncode(b *testing.B) {
 	base := makeBenchBaseImage(1280, 800)
 	for y := 100; y < 700; y++ {
 		for x := 100; x < 1180; x++ {
@@ -88,14 +108,16 @@ func BenchmarkEncodeImagePNG(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := capture.EncodeImage(base, "png")
-		if err != nil {
-			b.Fatal(err)
+		encoded, err := capture.EncodeImage(base, "png")
+		if err != nil || len(encoded) == 0 {
+			b.Fatalf("EncodeImage failed: err=%v len=%d", err, len(encoded))
 		}
 	}
 }
 
-func BenchmarkCapturePluginStatus(b *testing.B) {
+// BenchmarkCapturePluginStatus_Cached measures Go-side Capture plugin Status() snapshot cost
+// (with cached ScreenCapture TCC check, not a native capture frame).
+func BenchmarkCapturePluginStatus_Cached(b *testing.B) {
 	p := capture.New(plugin.HostCallbacks{})
 	defer func() { _ = p.Close() }()
 	b.ReportAllocs()

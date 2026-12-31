@@ -348,6 +348,7 @@ func (c *Controller) sleepForRestore(d time.Duration, gen uint64) bool {
 
 func (c *Controller) applyDPIPermissionDenied(ioRetHex string, appID AppIdentity, rawErr string) {
 	c.DPIPermissionDenied.Set(true)
+	c.syncPermissionWatchState()
 	if ioRetHex != "" {
 		c.DPIPermissionIOReturn.Set(ioRetHex)
 	}

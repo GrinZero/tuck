@@ -195,6 +195,26 @@ func (c *Controller) RequestScreenCapturePermission() {
 }
 
 func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
+	return startNativeCaptureEventLoop(
+		cx,
+		sysbridge.CaptureOverlayPollEventJSON,
+		sysbridge.PinPollEventJSON,
+		sysbridge.CaptureWaitEvents,
+		sysbridge.CaptureWakeEvents,
+		func(ev nativeCaptureEvent) { c.handleNativeCaptureEvent(ev) },
+		func(ev nativePinEvent) { c.handleNativePinEvent(ev) },
+	)
+}
+
+func startNativeCaptureEventLoop(
+	cx *core.Scope,
+	pollOverlay func() string,
+	pollPin func() string,
+	waitEvents func(timeoutMs int) (bool, error),
+	wakeEvents func(),
+	onCapture func(nativeCaptureEvent),
+	onPin func(nativePinEvent),
+) func() {
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	go func() {
@@ -206,26 +226,29 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 			default:
 			}
 			// Drain any already-queued capture & pin events before parking on NSCondition.
+			drained := false
 			for {
-				raw := sysbridge.CaptureOverlayPollEventJSON()
+				raw := pollOverlay()
 				if raw == "" {
 					break
 				}
+				drained = true
 				var ev nativeCaptureEvent
 				if err := json.Unmarshal([]byte(raw), &ev); err == nil {
 					evCopy := ev
-					cx.Post(func() { c.handleNativeCaptureEvent(evCopy) })
+					cx.Post(func() { onCapture(evCopy) })
 				}
 			}
 			for {
-				raw := sysbridge.PinPollEventJSON()
+				raw := pollPin()
 				if raw == "" {
 					break
 				}
+				drained = true
 				var ev nativePinEvent
 				if err := json.Unmarshal([]byte(raw), &ev); err == nil {
 					evCopy := ev
-					cx.Post(func() { c.handleNativePinEvent(evCopy) })
+					cx.Post(func() { onPin(evCopy) })
 				}
 			}
 			select {
@@ -234,7 +257,19 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 			default:
 			}
 			// Block indefinitely on native NSCondition: 0 idle wakeups/sec and <0.1ms event latency.
-			sysbridge.CaptureWaitEvents(-1)
+			// If native bridge failed to load, exit immediately instead of busy-spinning at 100% CPU.
+			hasEvents, err := waitEvents(-1)
+			if err != nil {
+				return
+			}
+			if !hasEvents && !drained {
+				// Defensive backoff on unexpected non-event wakeup so a buggy/mock waiter can never spin.
+				select {
+				case <-stopCh:
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
 		}
 	}()
 	return func() {
@@ -243,7 +278,9 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 		default:
 			close(stopCh)
 		}
-		sysbridge.CaptureWakeEvents()
+		if wakeEvents != nil {
+			wakeEvents()
+		}
 		<-doneCh
 	}
 }

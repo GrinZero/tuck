@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pocketlake/tuck/internal/config"
 	"github.com/pocketlake/tuck/internal/plugin"
@@ -138,5 +139,70 @@ func TestKeepAwakeLifecycleCountdownLowBatteryLidPolicyAndRelease(t *testing.T) 
 	keepawake.ReleaseAllAssertions()
 	if p.Status().Active || mock.HeldCount() != 0 {
 		t.Fatalf("expected ReleaseAllAssertions to leave 0 held assertions, got held=%d", mock.HeldCount())
+	}
+}
+
+// Regression test for P1 #4:
+// When LowBatteryDisable=false and AutoEnableOnAC=true, plugging AC power while KeepAwake
+// is already active MUST record the AC state transition so manually stopping (or expiring)
+// KeepAwake NEVER spuriously restarts it; unplugging and re-plugging AC later still auto-enables.
+func TestKeepAwakeACPluggedWhileActiveDoesNotSpuriouslyRestartAfterStop(t *testing.T) {
+	mock := newMockPowerBackend(80, false)
+	p := keepawake.NewWithIntervals(plugin.HostCallbacks{}, mock, 15*time.Millisecond, 20*time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	cfg := config.DefaultKeepAwakeConfig()
+	cfg.LowBatteryDisable = false
+	cfg.AutoEnableOnAC = true
+	raw, _ := json.Marshal(cfg)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// Case A: Active on battery -> plug AC while active -> background power tick observes AC -> Stop -> must stay inactive!
+	if err := p.StartDuration(15); err != nil {
+		t.Fatalf("StartDuration: %v", err)
+	}
+	mock.mu.Lock()
+	mock.power.OnACPower = true
+	mock.mu.Unlock()
+	time.Sleep(65 * time.Millisecond) // let power guard tick at 20ms while active
+
+	p.Stop("manual")
+	time.Sleep(85 * time.Millisecond)
+	p.EvaluatePowerGuards()
+	if p.Status().Active || mock.HeldCount() != 0 {
+		t.Fatalf("Case A: KeepAwake spuriously restarted on AC after manual Stop: %+v held=%d", p.Status(), mock.HeldCount())
+	}
+
+	// Case B: Active on battery -> plug AC -> IMMEDIATELY Stop before any background tick -> must STILL stay inactive!
+	mock.mu.Lock()
+	mock.power.OnACPower = false
+	mock.mu.Unlock()
+	p.EvaluatePowerGuards() // record battery state
+	if err := p.StartDuration(15); err != nil {
+		t.Fatalf("StartDuration case B: %v", err)
+	}
+	mock.mu.Lock()
+	mock.power.OnACPower = true
+	mock.mu.Unlock()
+	p.Stop("manual-immediate")
+	time.Sleep(85 * time.Millisecond)
+	p.EvaluatePowerGuards()
+	if p.Status().Active || mock.HeldCount() != 0 {
+		t.Fatalf("Case B: KeepAwake spuriously restarted when AC plugged right before Stop: %+v held=%d", p.Status(), mock.HeldCount())
+	}
+
+	// Case C: Genuine battery -> AC transition while inactive MUST still auto-enable KeepAwake.
+	mock.mu.Lock()
+	mock.power.OnACPower = false
+	mock.mu.Unlock()
+	p.EvaluatePowerGuards()
+	mock.mu.Lock()
+	mock.power.OnACPower = true
+	mock.mu.Unlock()
+	p.EvaluatePowerGuards()
+	if !p.Status().Active || mock.HeldCount() != 1 {
+		t.Fatalf("Case C: genuine battery->AC transition while inactive failed to auto-enable: %+v held=%d", p.Status(), mock.HeldCount())
 	}
 }

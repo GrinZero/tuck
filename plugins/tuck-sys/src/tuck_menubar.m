@@ -62,10 +62,11 @@ static const NSTimeInterval kTuckIconCacheTTL = 60.0;
 // Bounded AX identity cache (maps CGWindowID -> resolved source app/bundle/title/disambiguator).
 static NSLock *gTuckAXCacheLock = nil;
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gTuckAXByWID = nil;
-static NSMutableSet<NSNumber *> *gTuckAXNoExtrasPIDs = nil;
+static NSMutableDictionary<NSNumber *, NSNumber *> *gTuckAXNoExtrasExpiry = nil;
 static uint64_t gTuckAXLastWinSig = 0;
 static CFAbsoluteTime gTuckAXCacheUpdatedAt = 0;
 static const NSTimeInterval kTuckAXCacheTTL = 30.0;
+static const NSTimeInterval kTuckAXNoExtrasTTL = 10.0;
 
 // Short-TTL caches for slow OS IPC queries in the geometry hot path (invalidated on workspace/permission events).
 static NSLock *gTuckProbeCacheLock = nil;
@@ -138,7 +139,7 @@ static void tuckEnsureMenuBarState(void) {
         gTuckIconCacheOrder = [NSMutableArray array];
         gTuckAXCacheLock = [[NSLock alloc] init];
         gTuckAXByWID = [NSMutableDictionary dictionary];
-        gTuckAXNoExtrasPIDs = [NSMutableSet set];
+        gTuckAXNoExtrasExpiry = [NSMutableDictionary dictionary];
         gTuckProbeCacheLock = [[NSLock alloc] init];
         gTuckScreenMetricsLock = [[NSLock alloc] init];
     });
@@ -493,7 +494,8 @@ static void tuckInstallAuxMonitorsOnce(void) {
         gTuckObsLaunch = [wsNC addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
             [gTuckAXCacheLock lock];
-            [gTuckAXNoExtrasPIDs removeAllObjects];
+            [gTuckAXNoExtrasExpiry removeAllObjects];
+            gTuckAXLastWinSig = 0;
             [gTuckAXCacheLock unlock];
             [gTuckProbeCacheLock lock];
             gTuckCachedCompetitorAppsAt = 0;
@@ -504,7 +506,8 @@ static void tuckInstallAuxMonitorsOnce(void) {
             (void)n;
             [gTuckAXCacheLock lock];
             gTuckAXCacheUpdatedAt = 0;
-            [gTuckAXNoExtrasPIDs removeAllObjects];
+            gTuckAXLastWinSig = 0;
+            [gTuckAXNoExtrasExpiry removeAllObjects];
             [gTuckAXCacheLock unlock];
             [gTuckProbeCacheLock lock];
             gTuckCachedCompetitorAppsAt = 0;
@@ -1765,6 +1768,16 @@ static void tuckProbeAppsAXParallel(
     });
 }
 
+void tuck_menubar_clear_ax_cache(void) {
+    tuckEnsureMenuBarState();
+    [gTuckAXCacheLock lock];
+    [gTuckAXByWID removeAllObjects];
+    [gTuckAXNoExtrasExpiry removeAllObjects];
+    gTuckAXLastWinSig = 0;
+    gTuckAXCacheUpdatedAt = 0;
+    [gTuckAXCacheLock unlock];
+}
+
 char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
     @autoreleasepool {
         tuckEnsureMenuBarState();
@@ -1816,10 +1829,16 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
         }
 
         // Fast-path: if status-window geometry signature is unchanged and cache was updated < 2s ago
-        // (invalidated immediately on app launch/terminate), return verified cached identities in ~1ms!
-        NSSet<NSNumber *> *noExtrasSnap = nil;
+        // (invalidated immediately on app launch/terminate or layout change), return verified cached identities.
+        // Whenever the status-bar layout signature changes (e.g. an existing app or Control Center module enables
+        // a new menu bar icon), immediately clear the bounded negative PID cache so newly enabled items are never missed!
+        NSMutableSet<NSNumber *> *noExtrasSnap = nil;
         NSMutableDictionary<NSString *, NSDictionary *> *cachedOut = nil;
         [gTuckAXCacheLock lock];
+        BOOL sigChanged = (gTuckAXLastWinSig != 0 && winSig != gTuckAXLastWinSig);
+        if (sigChanged) {
+            [gTuckAXNoExtrasExpiry removeAllObjects];
+        }
         if (statusCount > 0 && winSig == gTuckAXLastWinSig && gTuckAXCacheUpdatedAt > 0 &&
             (start - gTuckAXCacheUpdatedAt) < 2.0) {
             cachedOut = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)statusCount];
@@ -1830,7 +1849,20 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                 }
             }
         } else {
-            noExtrasSnap = [gTuckAXNoExtrasPIDs copy];
+            noExtrasSnap = [NSMutableSet set];
+            NSMutableArray<NSNumber *> *expiredKeys = nil;
+            for (NSNumber *pidKey in gTuckAXNoExtrasExpiry) {
+                double expAt = [gTuckAXNoExtrasExpiry[pidKey] doubleValue];
+                if (expAt > start) {
+                    [noExtrasSnap addObject:pidKey];
+                } else {
+                    if (!expiredKeys) expiredKeys = [NSMutableArray array];
+                    [expiredKeys addObject:pidKey];
+                }
+            }
+            if (expiredKeys.count > 0) {
+                [gTuckAXNoExtrasExpiry removeObjectsForKeys:expiredKeys];
+            }
         }
         [gTuckAXCacheLock unlock];
 
@@ -1909,8 +1941,11 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
             NSMutableSet<NSNumber *> *newNoExtras = [NSMutableSet set];
             tuckProbeAppsAXParallel(fallbackApps, start, budgetSec, axItems, newNoExtras);
             if (newNoExtras.count > 0) {
+                NSNumber *expiry = @(CFAbsoluteTimeGetCurrent() + kTuckAXNoExtrasTTL);
                 [gTuckAXCacheLock lock];
-                [gTuckAXNoExtrasPIDs unionSet:newNoExtras];
+                for (NSNumber *pidKey in newNoExtras) {
+                    gTuckAXNoExtrasExpiry[pidKey] = expiry;
+                }
                 [gTuckAXCacheLock unlock];
             }
             (void)matchUnmatched();

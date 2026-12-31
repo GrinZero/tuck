@@ -58,6 +58,7 @@ func TestNativePermissionRequestSymbolsExported(t *testing.T) {
 		"tuck_probe_file_url_pasteboard_json",
 		"tuck_capture_wait_events",
 		"tuck_capture_wake_events",
+		"tuck_menubar_clear_ax_cache",
 	}
 	for _, sym := range requiredSymbols {
 		addr, symErr := purego.Dlsym(handle, sym)
@@ -76,7 +77,7 @@ func TestNativePermissionRequestSymbolsExported(t *testing.T) {
 	// Verify NSCondition-backed blocking wait wakes immediately on CaptureWakeEvents() with zero polling.
 	woke := make(chan struct{})
 	go func() {
-		_ = CaptureWaitEvents(-1)
+		_, _ = CaptureWaitEvents(-1)
 		close(woke)
 	}()
 	CaptureWakeEvents()

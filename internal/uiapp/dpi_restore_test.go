@@ -551,3 +551,78 @@ func TestDPINoWritesWhenPreferredDPIEmpty(t *testing.T) {
 		t.Fatalf("expected 0 hardware set_dpi calls when PreferredDPI is empty, got %d", got)
 	}
 }
+
+// Regression test for P1 #5:
+// When initial TCC permissions are all granted, the background permission watcher parks
+// (PermissionWatchActive() == false). If an async DPI HID probe later reports PermissionDenied
+// (0xe00002e2), DPIPermissionDenied flips true AND MUST immediately wake the parked watcher.
+func TestAsyncDPIPermissionDeniedWakesParkedPermissionWatcher(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	var denyDPI atomic.Bool
+	invoker := func(method string, _ []byte) ([]byte, error) {
+		switch method {
+		case "list_devices":
+			if denyDPI.Load() {
+				return json.Marshal(uiapp.DPIListResponse{
+					Devices:               []uiapp.DPIDevice{mockM575(400, false)},
+					PermissionDenied:      true,
+					InputMonitoringAccess: "denied",
+					Error:                 "IOHIDDeviceOpen denied (0xe00002e2)",
+				})
+			}
+			return json.Marshal(uiapp.DPIListResponse{
+				Devices:               []uiapp.DPIDevice{mockM575(800, true)},
+				InputMonitoringAccess: "granted",
+			})
+		default:
+			return []byte(`{"ok":true}`), nil
+		}
+	}
+
+	var ctrl *uiapp.Controller
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+			ConfigPath:        cfgPath,
+			PluginDirs:        []string{pluginsDir},
+			SkipTray:          true,
+			InitialAppearance: core.AppearanceDark,
+			InitialPage:       uiapp.PageMouseDPI,
+			InitialTab:        uiapp.TabMouseDPI,
+			DPIInvoker:        invoker,
+			DPIRestoreTiming:  fastDPITiming(),
+			PermissionProbe: func(core.Permission) (core.PermissionStatus, bool) {
+				return core.PermissionGranted, true
+			},
+			ScreenCaptureProbe: func() bool { return true },
+		})
+		return uiapp.SettingsRootView(cx, ctrl)
+	}, nsgotest.Size(1040, 660))
+
+	app.WaitUntil(2*time.Second, func() bool {
+		return !ctrl.DPIBusy.Get() && len(ctrl.DPIDevices.Get()) == 1
+	})
+	if ctrl.DPIPermissionDenied.Get() {
+		t.Fatalf("expected initial DPIPermissionDenied=false")
+	}
+	if ctrl.PermissionWatchActive() {
+		t.Fatalf("expected permission watcher to be parked when all permissions are granted")
+	}
+
+	// Simulate async HID++ TCC denial on refresh -> watcher MUST wake up!
+	denyDPI.Store(true)
+	app.PostTest(func() {
+		ctrl.RefreshDPIDevices()
+	})
+	app.WaitUntil(2*time.Second, func() bool {
+		return ctrl.DPIPermissionDenied.Get() && ctrl.PermissionWatchActive()
+	})
+}

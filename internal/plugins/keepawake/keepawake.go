@@ -82,9 +82,11 @@ type Plugin struct {
 	lastMessage         string
 	onStatusChange      func(Status)
 
-	stopCh chan struct{}
-	doneCh chan struct{}
-	wakeCh chan struct{}
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	wakeCh      chan struct{}
+	secInterval time.Duration
+	pwrInterval time.Duration
 }
 
 // Meta returns declarative metadata for the KeepAwake plugin.
@@ -109,8 +111,20 @@ func Meta() plugin.PluginMeta {
 
 // New creates a KeepAwake plugin using the native macOS IOKit backend (or a custom backend in tests).
 func New(callbacks plugin.HostCallbacks, backend PowerBackend) *Plugin {
+	return NewWithIntervals(callbacks, backend, time.Second, 10*time.Second)
+}
+
+// NewWithIntervals creates a KeepAwake plugin with custom countdown and power-guard ticker intervals
+// (used by deterministic tests to verify idle zero-wakeup and active power transitions cleanly).
+func NewWithIntervals(callbacks plugin.HostCallbacks, backend PowerBackend, secInterval, pwrInterval time.Duration) *Plugin {
 	if backend == nil {
 		backend = newNativePowerBackend()
+	}
+	if secInterval <= 0 {
+		secInterval = time.Second
+	}
+	if pwrInterval <= 0 {
+		pwrInterval = 10 * time.Second
 	}
 	p := &Plugin{
 		callbacks:     callbacks,
@@ -123,6 +137,8 @@ func New(callbacks plugin.HostCallbacks, backend PowerBackend) *Plugin {
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
 		wakeCh:        make(chan struct{}, 1),
+		secInterval:   secInterval,
+		pwrInterval:   pwrInterval,
 	}
 	activePluginsMu.Lock()
 	activePlugins[p] = struct{}{}
@@ -363,6 +379,7 @@ func (p *Plugin) Stop(reason string) {
 	oldID := p.assertionID
 	p.assertionID = 0
 	wasActive := p.active
+	autoAC := p.cfg.AutoEnableOnAC
 	p.active = false
 	p.indefinite = false
 	p.remainingSeconds = 0
@@ -379,6 +396,14 @@ func (p *Plugin) Stop(reason string) {
 
 	if oldID != 0 {
 		_ = p.backend.Release(oldID)
+	}
+	// When AutoEnableOnAC is enabled, snapshot live AC state upon stopping so plugging in AC
+	// while active (or just before Stop/expiry) can never falsely trigger a post-stop restart.
+	if wasActive && autoAC {
+		pwr := p.backend.ReadPowerInfo()
+		p.mu.Lock()
+		p.power = pwr
+		p.mu.Unlock()
 	}
 	p.wakeTickerLoop()
 	if wasActive && listener != nil {
@@ -495,11 +520,16 @@ func (p *Plugin) tickerLoop() {
 	syncTimers := func() {
 		p.mu.Lock()
 		needSec := p.active && !p.indefinite
-		needPwr := (p.active && p.cfg.LowBatteryDisable) || (!p.active && p.cfg.AutoEnableOnAC)
+		// Keep tracking AC power transitions whenever AutoEnableOnAC is enabled (even while active)
+		// so plugging AC during an active session never causes a spurious restart on Stop/expiry.
+		// Default standby (inactive && !AutoEnableOnAC) still arms 0 timers (0 wakeups/sec).
+		needPwr := (p.active && p.cfg.LowBatteryDisable) || p.cfg.AutoEnableOnAC
+		secInt := p.secInterval
+		pwrInt := p.pwrInterval
 		p.mu.Unlock()
 
 		if needSec && secTicker == nil {
-			secTicker = time.NewTicker(1 * time.Second)
+			secTicker = time.NewTicker(secInt)
 			secC = secTicker.C
 		} else if !needSec && secTicker != nil {
 			secTicker.Stop()
@@ -508,7 +538,7 @@ func (p *Plugin) tickerLoop() {
 		}
 
 		if needPwr && pwrTicker == nil {
-			pwrTicker = time.NewTicker(10 * time.Second)
+			pwrTicker = time.NewTicker(pwrInt)
 			pwrC = pwrTicker.C
 		} else if !needPwr && pwrTicker != nil {
 			pwrTicker.Stop()

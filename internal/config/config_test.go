@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -358,5 +359,108 @@ func TestHotkeyNormalizationAndLegacyMigration(t *testing.T) {
 		if !wantHidden[item] {
 			t.Fatalf("unexpected merged HiddenItem %q in %v", item, mc.HiddenItems)
 		}
+	}
+}
+
+// Regression test for P1 #2:
+// Deleting and recreating the parent config directory while Watcher is running MUST NOT
+// permanently detach kqueue; subsequent config updates must still hot-reload automatically.
+func TestWatcherSurvivesParentDirDeleteAndRecreate(t *testing.T) {
+	cfgDir := filepath.Join(t.TempDir(), "nested", "tuck")
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	cfg, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+
+	reloadedCh := make(chan AppConfig, 4)
+	w := NewWatcher(cfgPath, 40*time.Millisecond, func(c AppConfig) {
+		select {
+		case reloadedCh <- c:
+		default:
+		}
+	}, nil)
+	w.Start()
+	defer w.Stop()
+
+	// Remove the entire parent directory tree and recreate it.
+	if err := os.RemoveAll(cfgDir); err != nil {
+		t.Fatalf("RemoveAll(%s): %v", cfgDir, err)
+	}
+	time.Sleep(120 * time.Millisecond)
+
+	sc := cfg.SideChord()
+	sc.Slots.UpTap = "cmd+shift+r"
+	sc.UpHoldMs = 260
+	cfg.SetSideChord(sc)
+	if err := SaveAtomic(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveAtomic after parent dir recreate failed: %v", err)
+	}
+
+	select {
+	case updated := <-reloadedCh:
+		got := updated.SideChord()
+		if got.Slots.UpTap != "cmd+shift+r" || got.UpHoldMs != 260 {
+			t.Fatalf("reloaded config after dir recreate mismatch: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watcher lost contact after parent directory delete & recreate")
+	}
+}
+
+// Regression test for P1 #3:
+// Concurrent AppConfig.Clone() + SaveAtomicAndMark while mutating cfg.Plugins under a mutex
+// must be 100% free of concurrent map iteration/write races and suppress host self-save reloads.
+func TestSaveAtomicAndMarkConcurrentMapSafety(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+
+	var unexpectedReloads sync.Mutex
+	reloadCount := 0
+	w := NewWatcher(cfgPath, 30*time.Millisecond, func(AppConfig) {
+		unexpectedReloads.Lock()
+		reloadCount++
+		unexpectedReloads.Unlock()
+	}, nil)
+	w.Start()
+	defer w.Stop()
+
+	var mu sync.Mutex
+	var saveMu sync.Mutex
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				mu.Lock()
+				mc := cfg.MenuBar()
+				mc.AutoCollapseSec = 3 + ((id + i) % 10)
+				cfg.SetMenuBar(mc)
+				sc := cfg.SideChord()
+				sc.UpHoldMs = 150 + i
+				cfg.SetSideChord(sc)
+				snapshot := cfg.Clone()
+				mu.Unlock()
+
+				saveMu.Lock()
+				if err := SaveAtomicAndMark(cfgPath, snapshot, w); err != nil {
+					t.Errorf("SaveAtomicAndMark failed: %v", err)
+				}
+				saveMu.Unlock()
+			}
+		}(g)
+	}
+	wg.Wait()
+	time.Sleep(100 * time.Millisecond)
+
+	unexpectedReloads.Lock()
+	gotReloads := reloadCount
+	unexpectedReloads.Unlock()
+	if gotReloads != 0 {
+		t.Fatalf("expected 0 self-save reloads with SaveAtomicAndMark, got %d", gotReloads)
 	}
 }

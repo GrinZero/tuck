@@ -425,9 +425,12 @@ static NSString *make_device_key(int64_t vid, int64_t pid, NSString *serial, int
             (unsigned long long)vid, (unsigned long long)pid, (unsigned long long)locationID];
 }
 
-/* Immutable HID++ 2.0 capability cache keyed by "deviceKey#devIdx" (cuts BLE GATT round-trips 3.5x-5x). */
+/* Immutable HID++ 2.0 capability cache strictly for direct devices (dev_idx == HIDPP_DEV_DIRECT).
+ * Receiver slots (dev_idx 1..6) intentionally bypass this cache because swapping a different mouse
+ * onto the same Unifying/Bolt receiver slot keeps the receiver IOHIDDeviceRef identical.
+ * Guarded by g_caps_cache_lock and cleared on HID hotplug/unplug and system wake. */
 typedef struct {
-    char key[160];
+    char key[256];
     uint8_t feat_idx;
     uint8_t feat_ver;
     bool onboard_profiles;
@@ -438,24 +441,41 @@ typedef struct {
 } md_dpi_caps_cache_entry_t;
 
 #define MD_DPI_CAPS_CACHE_MAX 16
+static pthread_mutex_t g_caps_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static md_dpi_caps_cache_entry_t g_dpi_caps_cache[MD_DPI_CAPS_CACHE_MAX];
 
-static void md_make_caps_cache_key(IOHIDDeviceRef dev, uint8_t dev_idx, char *out, size_t out_sz) {
+static BOOL md_make_caps_cache_key(IOHIDDeviceRef dev, uint8_t dev_idx, char *out, size_t out_sz) {
+    if (dev_idx != HIDPP_DEV_DIRECT) {
+        if (out && out_sz > 0) out[0] = '\0';
+        return NO;
+    }
     int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
     int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
     int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
     NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
+    NSString *product = hid_prop_string(dev, CFSTR(kIOHIDProductKey)) ?: @"";
+    NSString *transport = hid_prop_string(dev, CFSTR(kIOHIDTransportKey)) ?: @"";
     NSString *dk = make_device_key(vid, pid, serial, loc);
-    snprintf(out, out_sz, "%s#%u", dk.UTF8String ?: "", (unsigned)dev_idx);
+    snprintf(out, out_sz, "%s|%s|%s#%u",
+             dk.UTF8String ?: "",
+             product.UTF8String ?: "",
+             transport.UTF8String ?: "",
+             (unsigned)dev_idx);
+    return YES;
 }
 
-static md_dpi_caps_cache_entry_t *md_caps_cache_lookup(const char *key) {
+static BOOL md_caps_cache_copy(const char *key, md_dpi_caps_cache_entry_t *out) {
+    if (!key || key[0] == '\0') return NO;
+    pthread_mutex_lock(&g_caps_cache_lock);
     for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
         if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
-            return &g_dpi_caps_cache[i];
+            if (out) *out = g_dpi_caps_cache[i];
+            pthread_mutex_unlock(&g_caps_cache_lock);
+            return YES;
         }
     }
-    return NULL;
+    pthread_mutex_unlock(&g_caps_cache_lock);
+    return NO;
 }
 
 static void md_caps_cache_store(
@@ -467,7 +487,15 @@ static void md_caps_cache_store(
     uint16_t default_dpi,
     uint16_t cur_dpi
 ) {
-    md_dpi_caps_cache_entry_t *slot = md_caps_cache_lookup(key);
+    if (!key || key[0] == '\0' || !caps) return;
+    pthread_mutex_lock(&g_caps_cache_lock);
+    md_dpi_caps_cache_entry_t *slot = NULL;
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
+            slot = &g_dpi_caps_cache[i];
+            break;
+        }
+    }
     if (!slot) {
         for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
             if (!g_dpi_caps_cache[i].valid) {
@@ -487,13 +515,26 @@ static void md_caps_cache_store(
     slot->default_dpi = default_dpi;
     slot->last_known_dpi = cur_dpi;
     slot->valid = true;
+    pthread_mutex_unlock(&g_caps_cache_lock);
 }
 
 static void md_caps_cache_evict(const char *key) {
-    md_dpi_caps_cache_entry_t *slot = md_caps_cache_lookup(key);
-    if (slot) {
-        slot->valid = false;
+    if (!key || key[0] == '\0') return;
+    pthread_mutex_lock(&g_caps_cache_lock);
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
+            g_dpi_caps_cache[i].valid = false;
+        }
     }
+    pthread_mutex_unlock(&g_caps_cache_lock);
+}
+
+static void md_caps_cache_clear_all(void) {
+    pthread_mutex_lock(&g_caps_cache_lock);
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        g_dpi_caps_cache[i].valid = false;
+    }
+    pthread_mutex_unlock(&g_caps_cache_lock);
 }
 
 static BOOL query_dpi_on_open_device(
@@ -510,24 +551,28 @@ static BOOL query_dpi_on_open_device(
     if (out_feat_ver) *out_feat_ver = 0;
     if (out_onboard_profiles) *out_onboard_profiles = NO;
 
-    char cacheKey[160];
-    md_make_caps_cache_key(dev, dev_idx, cacheKey, sizeof(cacheKey));
+    char cacheKey[256];
+    BOOL allowCache = md_make_caps_cache_key(dev, dev_idx, cacheKey, sizeof(cacheKey));
     uint8_t frame[HIDPP_LONG_LEN];
     uint8_t sensor0[1] = { 0x00 };
 
-    /* Fast path: reuse cached immutable feature index/version/DPI caps & onboard-profiles flag,
-     * issuing only 1 HID++ getSensorDpi exchange instead of 5 (~4x faster BLE reads). */
-    md_dpi_caps_cache_entry_t *cached = md_caps_cache_lookup(cacheKey);
-    if (cached) {
+    /* Fast path (direct devices only): reuse cached immutable feature index/version/DPI caps &
+     * onboard-profiles flag, issuing only 1 HID++ getSensorDpi exchange instead of 5 (~4x faster BLE reads). */
+    md_dpi_caps_cache_entry_t cached;
+    if (allowCache && md_caps_cache_copy(cacheKey, &cached)) {
         NSString *fastErr = nil;
-        if (hidpp_exchange(dev, dev_idx, cached->feat_idx, 0x02, sensor0, 1, frame, &fastErr) &&
-            hidpp20_parse_sensor_dpi(frame, NULL, out_current_dpi, out_default_dpi)) {
-            if (out_feat_idx) *out_feat_idx = cached->feat_idx;
-            if (out_feat_ver) *out_feat_ver = cached->feat_ver;
-            if (out_onboard_profiles) *out_onboard_profiles = cached->onboard_profiles ? YES : NO;
-            if (out_caps) *out_caps = cached->caps;
-            if (out_current_dpi) cached->last_known_dpi = *out_current_dpi;
-            if (out_default_dpi && *out_default_dpi > 0) cached->default_dpi = *out_default_dpi;
+        uint16_t curDpi = 0;
+        uint16_t defDpi = cached.default_dpi;
+        if (hidpp_exchange(dev, dev_idx, cached.feat_idx, 0x02, sensor0, 1, frame, &fastErr) &&
+            hidpp20_parse_sensor_dpi(frame, NULL, &curDpi, &defDpi)) {
+            if (out_feat_idx) *out_feat_idx = cached.feat_idx;
+            if (out_feat_ver) *out_feat_ver = cached.feat_ver;
+            if (out_onboard_profiles) *out_onboard_profiles = cached.onboard_profiles ? YES : NO;
+            if (out_caps) *out_caps = cached.caps;
+            if (out_current_dpi) *out_current_dpi = curDpi;
+            if (out_default_dpi) *out_default_dpi = defDpi;
+            md_caps_cache_store(cacheKey, cached.feat_idx, cached.feat_ver, cached.onboard_profiles,
+                                &cached.caps, defDpi > 0 ? defDpi : cached.default_dpi, curDpi);
             return YES;
         }
         md_caps_cache_evict(cacheKey);
@@ -591,7 +636,7 @@ static BOOL query_dpi_on_open_device(
         }
     }
 
-    if (out_caps) {
+    if (allowCache && out_caps) {
         md_caps_cache_store(
             cacheKey, dpi_feat_idx, dpi_feat_ver, hasOnboard ? true : false, out_caps,
             out_default_dpi ? *out_default_dpi : 0,
@@ -1114,18 +1159,17 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
         uint16_t curDpi = 0, defDpi = 0;
         NSString *err = nil;
 
-        char cacheKey[160];
-        md_make_caps_cache_key(chosenDev, chosenIdx, cacheKey, sizeof(cacheKey));
-        md_dpi_caps_cache_entry_t *cached = md_caps_cache_lookup(cacheKey);
-        BOOL usedCache = NO;
-        if (cached) {
-            featIdx = cached->feat_idx;
-            featVer = cached->feat_ver;
-            onboardProfiles = cached->onboard_profiles ? YES : NO;
-            caps = cached->caps;
-            curDpi = cached->last_known_dpi;
-            defDpi = cached->default_dpi;
-            usedCache = YES;
+        char cacheKey[256];
+        BOOL allowCache = md_make_caps_cache_key(chosenDev, chosenIdx, cacheKey, sizeof(cacheKey));
+        md_dpi_caps_cache_entry_t cachedEntry;
+        BOOL usedCache = allowCache && md_caps_cache_copy(cacheKey, &cachedEntry);
+        if (usedCache) {
+            featIdx = cachedEntry.feat_idx;
+            featVer = cachedEntry.feat_ver;
+            onboardProfiles = cachedEntry.onboard_profiles ? YES : NO;
+            caps = cachedEntry.caps;
+            curDpi = cachedEntry.last_known_dpi;
+            defDpi = cachedEntry.default_dpi;
         } else if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
             hidpp_session_detach(chosenDev);
             IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
@@ -1153,6 +1197,7 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
         if (!writeOK && usedCache) {
             /* Cache miss/stale after sleep or topology shift: evict & retry once via full discovery. */
             md_caps_cache_evict(cacheKey);
+            usedCache = NO;
             err = nil;
             if (query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
                 snapped = hidpp20_snap_dpi(&caps, requestedDpi);
@@ -1197,8 +1242,33 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
         }
 
         BOOL readbackVerified = readbackParsed && (verifiedCur == snapped);
+        if (!readbackVerified && usedCache) {
+            /* Cached caps/range might be stale (e.g. swapped device without serial): evict, re-probe & rewrite once. */
+            md_caps_cache_evict(cacheKey);
+            usedCache = NO;
+            err = nil;
+            if (query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
+                snapped = hidpp20_snap_dpi(&caps, requestedDpi);
+                setParams[1] = (uint8_t)(snapped >> 8);
+                setParams[2] = (uint8_t)(snapped & 0xFF);
+                if (hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err)) {
+                    readbackParsed = NO;
+                    verifiedCur = 0;
+                    verifiedDef = defDpi;
+                    for (int rbTry = 0; rbTry < 2; rbTry++) {
+                        if (rbTry > 0) usleep(40000);
+                        if (hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x02, sensor0, 1, frame, &rbErr) &&
+                            hidpp20_parse_sensor_dpi(frame, NULL, &verifiedCur, &verifiedDef)) {
+                            readbackParsed = YES;
+                            if (verifiedCur == snapped) break;
+                        }
+                    }
+                    readbackVerified = readbackParsed && (verifiedCur == snapped);
+                }
+            }
+        }
         uint16_t reportDpi = readbackParsed ? verifiedCur : curDpi;
-        if (readbackParsed) {
+        if (allowCache && readbackParsed) {
             md_caps_cache_store(cacheKey, featIdx, featVer, onboardProfiles ? true : false, &caps, verifiedDef, verifiedCur);
         }
 
@@ -1336,6 +1406,7 @@ static void md_on_hid_matched(void *refcon, io_iterator_t iterator) {
     @autoreleasepool {
         md_monitor_t *mon = (md_monitor_t *)refcon;
         if (!mon) return;
+        md_caps_cache_clear_all();
         md_monitor_emit_device_iterator(mon, iterator, "dpi_device_connected", YES);
     }
 }
@@ -1344,6 +1415,7 @@ static void md_on_hid_terminated(void *refcon, io_iterator_t iterator) {
     @autoreleasepool {
         md_monitor_t *mon = (md_monitor_t *)refcon;
         if (!mon) return;
+        md_caps_cache_clear_all();
         md_monitor_emit_device_iterator(mon, iterator, "dpi_device_disconnected", YES);
     }
 }
@@ -1361,6 +1433,7 @@ static void md_on_power_message(void *refcon, io_service_t service, uint32_t mes
         }
         break;
     case kIOMessageSystemHasPoweredOn:
+        md_caps_cache_clear_all();
         if (mon->callback) {
             mon->callback("dpi_system_wake", "macOS system wake detected", "{}", mon->callback_ctx);
         }
