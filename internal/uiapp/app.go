@@ -25,6 +25,7 @@ import (
 	"github.com/pocketlake/tuck/internal/plugins/capture"
 	"github.com/pocketlake/tuck/internal/plugins/keepawake"
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
+	"github.com/pocketlake/tuck/internal/plugins/storemods"
 	"github.com/pocketlake/tuck/internal/sysbridge"
 )
 
@@ -48,9 +49,11 @@ type Controller struct {
 	captureHKBound [3]string
 	stopGuide      func()
 
-	menuBarPlugin   *menubar.Plugin
-	capturePlugin   *capture.Plugin
-	keepAwakePlugin *keepawake.Plugin
+	menuBarPlugin    *menubar.Plugin
+	capturePlugin    *capture.Plugin
+	keepAwakePlugin  *keepawake.Plugin
+	focusTidePlugin  *storemods.FocusTidePlugin
+	prevNonStorePage PageID
 
 	mu                 sync.Mutex
 	saveMu             sync.Mutex
@@ -92,11 +95,21 @@ type Controller struct {
 	IsDark     *core.Signal[bool]
 
 	// Multi-plugin navigation & sheets
-	ActivePage     *core.Signal[PageID]
-	ActiveTab      *core.Signal[WorkspaceTab]
-	OverviewFilter *core.Signal[string] // "all" or "running"
-	ShowPluginHub  *core.Signal[bool]
-	ShowSettings   *core.Signal[bool]
+	ActivePage        *core.Signal[PageID]
+	ActiveTab         *core.Signal[WorkspaceTab]
+	OverviewFilter    *core.Signal[string] // "all" or "running"
+	ShowPluginHub     *core.Signal[bool]
+	ShowSettings      *core.Signal[bool]
+	StoreTab          *core.Signal[string] // "discover" or "installed"
+	StoreCategory     *core.Signal[plugin.StoreCategory]
+	StoreQuery        *core.Signal[string]
+	StoreSelectedID   *core.Signal[string]
+	StoreHoverID      *core.Signal[string]
+	StoreAdvancedOpen *core.Signal[bool]
+	InstalledStoreIDs *core.Signal[[]string]
+	StoreConfigRev    *core.Signal[uint64]
+	StoreToast        *core.Signal[string]
+	FocusTideStatus   *core.Signal[storemods.FocusTideStatus]
 
 	// 3D & SideChord spatial signals
 	ExpandedGroup *core.Signal[GroupID]
@@ -280,11 +293,30 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		TrayVisible:     core.NewSignal(cx, true),
 		Appearance:      core.NewSignal(cx, initAppearance),
 		IsDark:           core.NewSignal(cx, initDark),
-		ActivePage:       core.NewSignal(cx, initPage),
-		ActiveTab:        core.NewSignal(cx, initTab),
-		OverviewFilter:   core.NewSignal(cx, "all"),
-		ShowPluginHub:    core.NewSignal(cx, false),
-		ShowSettings:     core.NewSignal(cx, false),
+		ActivePage:        core.NewSignal(cx, initPage),
+		ActiveTab:         core.NewSignal(cx, initTab),
+		OverviewFilter:    core.NewSignal(cx, "all"),
+		ShowPluginHub:     core.NewSignal(cx, initPage == PageStore),
+		ShowSettings:      core.NewSignal(cx, false),
+		StoreTab:          core.NewSignal(cx, "discover"),
+		StoreCategory:     core.NewSignal(cx, plugin.CategoryAll),
+		StoreQuery:        core.NewSignal(cx, ""),
+		StoreSelectedID:   core.NewSignal(cx, ""),
+		StoreHoverID:      core.NewSignal(cx, ""),
+		StoreAdvancedOpen: core.NewSignal(cx, false),
+		InstalledStoreIDs: core.NewSignalFunc(cx, slices.Clone(cfg.InstalledStorePlugins), slices.Equal),
+		StoreConfigRev:    core.NewSignal(cx, uint64(0)),
+		StoreToast:        core.NewSignal(cx, ""),
+		FocusTideStatus: core.NewSignal(cx, storemods.FocusTideStatus{
+			Phase:        "idle",
+			FocusMinutes: 25,
+			BreakMinutes: 5,
+			RemainingSec: 25 * 60,
+			TotalSec:     25 * 60,
+			RhythmMode:   "pomodoro",
+			AccentColor:  "#FFC86B",
+			AutoKeepAwake: true,
+		}),
 		ExpandedGroup:    core.NewSignal(cx, GroupNone),
 		HoverMask:        core.NewSignal(cx, 0),
 		TrialMask:        core.NewSignal(cx, 0),
@@ -505,6 +537,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	if err := c.manager.DiscoverAndLoad(context.Background(), cfg.Clone()); err != nil {
 		c.BannerNotice.Set("插件加载提示：" + err.Error())
 	}
+	c.hydrateInstalledStorePlugins(cfg.Clone())
 	c.refreshPlugins()
 	c.RefreshAllPluginStatuses()
 	c.ProbeDevices()
@@ -1216,8 +1249,14 @@ func (c *Controller) RefreshAllPluginStatuses() {
 
 // Navigate switches the active page in the left plugin rail.
 func (c *Controller) Navigate(p PageID) {
+	if p == PageStore {
+		c.OpenPluginStore()
+		return
+	}
 	c.ShowPluginHub.Set(false)
 	c.ShowSettings.Set(false)
+	c.StoreSelectedID.Set("")
+	c.StoreHoverID.Set("")
 	if p != PageSideChord {
 		c.ExpandedGroup.Set(GroupNone)
 		c.HoverMask.Set(0)
@@ -2722,6 +2761,7 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 			c.BannerNotice.Set("")
 		}
 	}
+	c.hydrateInstalledStorePlugins(cfg)
 	c.RefreshAllPluginStatuses()
 	c.ConfigReloadNote.Set(fmt.Sprintf("已自动载入最新配置（%s）", time.Now().Format("15:04:05")))
 	c.appendLog("检测到配置文件变更，已自动热更新")

@@ -79,6 +79,7 @@ func loadSceneProps() []PropPart {
 type StageProps struct {
 	IsDark          func() bool
 	SceneMode       func() SceneMode
+	StoreAccentKey  func() string // optional accent key ("mint","cyan","amber","lavender","coral") for SceneStore
 	KeepAwakeActive func() bool
 	HoverMask       func() int // bit 0 = up key, bit 1 = down key (used in SceneSideChord)
 	SelectedMask    func() int // bit 0 = up key, bit 1 = down key (used in SceneSideChord)
@@ -354,6 +355,13 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		vp := computeViewportNDC(w, h)
 
 		accent := SceneAccentRGB(mode, keepAwakeOn)
+		storeAccKey := ""
+		if mode == SceneStore && props.StoreAccentKey != nil {
+			storeAccKey = props.StoreAccentKey()
+			if storeAccKey != "" {
+				accent = StoreAccentRGB(storeAccKey)
+			}
+		}
 		sideChordFlag := float32(0.0)
 		if mode == SceneSideChord {
 			sideChordFlag = 1.0
@@ -472,12 +480,18 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 				mat = *pr.part.InactiveMat
 			}
 			m := Mat4Mul(popPivot, pr.part.Transform)
+			propShine := float32(0.0)
+			if mode == SceneStore && storeAccKey != "" && pr.part.Tag == "store_mod_"+storeAccKey {
+				// Subtle buoyant lift + luminous highlight for the active plugin's 3D prism in Store mode
+				m = Mat4Mul(Mat4Translate(0, 0.14, 0.08), m)
+				propShine = 0.36
+			}
 			copy(ubuf[0:16], m[:])
 			nm := NormalMatrixCols(m)
 			copy(ubuf[16:28], nm[:])
 			ubuf[28], ubuf[29], ubuf[30], ubuf[31] = mat.BaseColor[0], mat.BaseColor[1], mat.BaseColor[2], mat.Roughness
 			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = mat.Emissive[0], mat.Emissive[1], mat.Emissive[2], lightMode
-			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = 0, st.encodeSRGB, 0, 0
+			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = propShine, st.encodeSRGB, 0, 0
 			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
 			st.dev.WriteBuffer(pr.ubo, 0, float32Bytes(ubuf[:]))
 		}
@@ -799,6 +813,9 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		}
 		if props.SceneMode != nil {
 			_ = props.SceneMode()
+		}
+		if props.StoreAccentKey != nil {
+			_ = props.StoreAccentKey()
 		}
 		if props.KeepAwakeActive != nil {
 			_ = props.KeepAwakeActive()

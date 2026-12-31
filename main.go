@@ -31,7 +31,7 @@ func main() {
 		lockPath       = flag.String("lock-file", brand.LockFilePath, "isolated single-instance lock path")
 		enableLiveHook = flag.Bool("enable-live-hook", false, "explicitly enable live side-button interception on startup (default false for safe isolation)")
 		appearanceFlag = flag.String("appearance", "system", "initial appearance: system, dark, or light")
-		pageFlag       = flag.String("page", "overview", "initial page: overview, menubar, capture, keepawake, sidechord, or mousedpi")
+		pageFlag       = flag.String("page", "overview", "initial page: overview, menubar, capture, keepawake, sidechord, mousedpi, or store")
 		expandFlag     = flag.String("expand", "", "initial expanded side-chord gesture drawer: up, down, or chord")
 		tabFlag        = flag.String("tab", "side-chord", "initial mouse workspace tab: side-chord or mouse-dpi")
 		demoCaptureHUD = flag.Bool("demo-capture-hud", false, "open the capture selection & annotation HUD showcase window on launch")
@@ -173,6 +173,8 @@ func main() {
 		initPage = uiapp.PageSideChord
 	case "mousedpi", "mouse-dpi":
 		initPage = uiapp.PageMouseDPI
+	case "store", "plugins":
+		initPage = uiapp.PageStore
 	}
 
 	initExpand := uiapp.GroupNone

@@ -191,6 +191,107 @@ func (m *Manager) RescanExternal(ctx context.Context, cfg config.AppConfig) (int
 	return added, nil
 }
 
+// MountInstance dynamically mounts and activates/configures an installed plugin instance
+// at runtime (used by the Plugin Store when installing optional native store modules).
+func (m *Manager) MountInstance(inst PluginInstance, rec config.PluginRecord) error {
+	if inst == nil || inst.ID() == "" {
+		return fmt.Errorf("invalid plugin instance")
+	}
+	id := inst.ID()
+	meta := inst.Meta()
+	disc := DiscoveredPlugin{
+		ID:           id,
+		Name:         meta.Name,
+		Version:      meta.Version,
+		Track:        inst.Track(),
+		ManifestPath: "store://" + id,
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return fmt.Errorf("plugin manager closed")
+	}
+	if existing, exists := m.entries[id]; exists && existing != nil && !existing.closed {
+		m.mu.Unlock()
+		return m.ApplyPluginConfig(id, rec)
+	}
+	entry := &managedEntry{
+		disc: disc,
+		inst: inst,
+	}
+	m.entries[id] = entry
+	if !slices.Contains(m.order, id) {
+		m.order = append(m.order, id)
+	}
+	m.mu.Unlock()
+
+	entry.opMu.Lock()
+	var err error
+	if len(rec.Config) > 0 {
+		err = inst.ApplyConfig(rec.Config)
+	}
+	if err == nil && rec.Enabled {
+		err = inst.Activate()
+	}
+	m.mu.Lock()
+	if err != nil {
+		entry.lastError = err.Error()
+	} else {
+		entry.lastError = ""
+		entry.hasApplied = true
+		entry.appliedEnabled = rec.Enabled
+		entry.appliedConfig = canonicalConfigBytes(rec.Config)
+	}
+	m.mu.Unlock()
+	entry.opMu.Unlock()
+
+	if m.callbacks.OnMetaRegistered != nil {
+		m.callbacks.OnMetaRegistered(id, meta)
+	}
+	m.notifyRefresh()
+	return err
+}
+
+// UnmountPlugin deactivates, closes, and removes a dynamically installed plugin instance.
+func (m *Manager) UnmountPlugin(id string) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	entry, ok := m.entries[id]
+	if !ok || entry == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	delete(m.entries, id)
+	nextOrder := make([]string, 0, len(m.order))
+	for _, cur := range m.order {
+		if cur != id {
+			nextOrder = append(nextOrder, cur)
+		}
+	}
+	m.order = nextOrder
+	m.mu.Unlock()
+
+	entry.opMu.Lock()
+	m.mu.Lock()
+	entry.closed = true
+	inst := entry.inst
+	entry.inst = nil
+	m.mu.Unlock()
+	var closeErr error
+	if inst != nil {
+		_ = inst.Deactivate()
+		closeErr = inst.Close()
+	}
+	entry.opMu.Unlock()
+
+	m.notifyRefresh()
+	return closeErr
+}
+
 func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc DiscoveredPlugin, cfg config.AppConfig) {
 	m.mu.Lock()
 	if m.closed {

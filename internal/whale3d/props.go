@@ -11,6 +11,7 @@ const (
 	SceneCapture   SceneMode = "capture"
 	SceneKeepAwake SceneMode = "keepawake"
 	SceneSideChord SceneMode = "sidechord"
+	SceneStore     SceneMode = "store"
 )
 
 // PropPart defines one procedurally generated 3D mesh piece belonging to a SceneMode.
@@ -632,7 +633,110 @@ func BuildSceneProps() []PropPart {
 		})
 	}
 
+	// =========================================================================
+	// 5. SceneStore: 3D Tidal Plugin Store Showcase (orbital ring + 5 glowing plugin modules)
+	// =========================================================================
+	ringBase := Mat4Mul(Mat4Translate(0, -1.36, 0.80), Mat4RotateXDeg(16))
+	storeRing := buildTorus(0.98, 0.042, 36, 14, 2*math.Pi)
+	parts = append(parts, PropPart{
+		Scene: SceneStore,
+		Tag:   "store_ring",
+		Prim:  storeRing,
+		Mat: Material{
+			Name:      "StoreRingDark",
+			BaseColor: srgb(0.28, 0.56, 0.88),
+			Emissive:  srgb(0.08, 0.20, 0.36),
+			Roughness: 0.22,
+		},
+		LightMat: &Material{
+			Name:      "StoreRingLight",
+			BaseColor: srgb(0.46, 0.72, 0.96),
+			Emissive:  srgb(0.06, 0.14, 0.26),
+			Roughness: 0.24,
+		},
+		Transform: ringBase,
+	})
+
+	storeSpecs := []struct {
+		tag   string
+		x, y  float32
+		z     float32
+		scale float32
+		rotY  float32
+		top   [3]float32
+		trim  [3]float32
+	}{
+		{"store_mod_mint", -1.04, -1.24, 0.84, 0.88, 16, srgb(0.29, 0.90, 0.72), srgb(0.14, 0.65, 0.50)},
+		{"store_mod_cyan", -0.54, -1.16, 0.96, 0.96, 8, srgb(0.35, 0.84, 1.00), srgb(0.16, 0.56, 0.84)},
+		{"store_mod_amber", 0.00, -1.08, 1.04, 1.12, 0, srgb(1.00, 0.78, 0.38), srgb(0.84, 0.54, 0.14)},
+		{"store_mod_lavender", 0.54, -1.16, 0.96, 0.96, -8, srgb(0.76, 0.66, 1.00), srgb(0.55, 0.42, 0.88)},
+		{"store_mod_coral", 1.04, -1.24, 0.84, 0.88, -16, srgb(1.00, 0.48, 0.56), srgb(0.82, 0.28, 0.38)},
+	}
+	modCap := buildRoundedBox(0.20, 0.19, 0.16, 0.32, 14, 24)
+	modBase := buildRoundedBox(0.22, 0.06, 0.18, 0.34, 10, 20)
+	orbPearl := buildSphere(0.055, 12, 18)
+
+	for _, sp := range storeSpecs {
+		tf := Mat4Mul(
+			Mat4Translate(sp.x, sp.y, sp.z),
+			Mat4Mul(Mat4RotateXDeg(16), Mat4Mul(Mat4RotateYDeg(sp.rotY), Mat4Scale(sp.scale, sp.scale, sp.scale))),
+		)
+		parts = append(parts,
+			PropPart{
+				Scene: SceneStore,
+				Tag:   sp.tag,
+				Prim:  modCap,
+				Mat: Material{
+					Name:      "StoreModCap",
+					BaseColor: sp.top,
+					Emissive:  [3]float32{sp.top[0] * 0.12, sp.top[1] * 0.12, sp.top[2] * 0.12},
+					Roughness: 0.22,
+				},
+				Transform: Mat4Mul(tf, Mat4Translate(0, 0.05, 0)),
+			},
+			PropPart{
+				Scene: SceneStore,
+				Tag:   sp.tag + "_base",
+				Prim:  modBase,
+				Mat: Material{
+					Name:      "StoreModBase",
+					BaseColor: sp.trim,
+					Roughness: 0.34,
+				},
+				Transform: Mat4Mul(tf, Mat4Translate(0, -0.12, 0)),
+			},
+			PropPart{
+				Scene: SceneStore,
+				Tag:   sp.tag + "_pearl",
+				Prim:  orbPearl,
+				Mat: Material{
+					Name:      "StoreModPearl",
+					BaseColor: srgb(0.96, 0.98, 1.00),
+					Emissive:  [3]float32{sp.top[0] * 0.26, sp.top[1] * 0.26, sp.top[2] * 0.26},
+					Roughness: 0.16,
+				},
+				Transform: Mat4Mul(tf, Mat4Translate(0, 0.25, 0.04)),
+			},
+		)
+	}
+
 	return parts
+}
+
+// StoreAccentRGB maps a semantic plugin accent key to a stage ambient halo RGB triple.
+func StoreAccentRGB(accentKey string) [3]float32 {
+	switch accentKey {
+	case "mint":
+		return [3]float32{0.28, 0.88, 0.71}
+	case "amber":
+		return [3]float32{1.00, 0.78, 0.42}
+	case "lavender":
+		return [3]float32{0.70, 0.58, 1.00}
+	case "coral":
+		return [3]float32{1.00, 0.48, 0.56}
+	default:
+		return [3]float32{0.39, 0.85, 1.00}
+	}
 }
 
 // SceneAccentRGB returns the soft ambient background halo RGB color for each scene mode.
@@ -649,6 +753,8 @@ func SceneAccentRGB(mode SceneMode, keepAwakeActive bool) [3]float32 {
 		return [3]float32{0.46, 0.62, 0.96} // Calm Night Indigo
 	case SceneSideChord:
 		return [3]float32{0.62, 0.56, 1.00} // Lavender-Cyan
+	case SceneStore:
+		return [3]float32{0.42, 0.82, 1.00} // Store Luminous Cyan
 	default:
 		return [3]float32{0.34, 0.78, 0.98} // Brand Tide Cyan
 	}

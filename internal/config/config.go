@@ -547,17 +547,21 @@ func (r PluginRecord) Clone() PluginRecord {
 
 // AppConfig is the top-level persisted JSON configuration file.
 type AppConfig struct {
-	SchemaVersion int                     `json:"schema_version"`
-	LaunchHidden  bool                    `json:"launch_hidden"`
-	ShowTrayTitle bool                    `json:"show_tray_title"`
-	RescueHotkey  string                  `json:"rescue_hotkey,omitempty"`
-	Plugins       map[string]PluginRecord `json:"plugins"`
+	SchemaVersion         int                     `json:"schema_version"`
+	LaunchHidden          bool                    `json:"launch_hidden"`
+	ShowTrayTitle         bool                    `json:"show_tray_title"`
+	RescueHotkey          string                  `json:"rescue_hotkey,omitempty"`
+	InstalledStorePlugins []string                `json:"installed_store_plugins,omitempty"`
+	Plugins               map[string]PluginRecord `json:"plugins"`
 }
 
 // Clone returns a deep copy of AppConfig with an independent Plugins map and
 // independent raw JSON buffers, eliminating concurrent map read/write crashes.
 func (a AppConfig) Clone() AppConfig {
 	out := a
+	if a.InstalledStorePlugins != nil {
+		out.InstalledStorePlugins = slices.Clone(a.InstalledStorePlugins)
+	}
 	if a.Plugins != nil {
 		out.Plugins = make(map[string]PluginRecord, len(a.Plugins))
 		for k, v := range a.Plugins {
@@ -572,6 +576,88 @@ func (a *AppConfig) Normalize() {
 	a.RescueHotkey = NormalizeHotkey(a.RescueHotkey)
 	if a.RescueHotkey == "" {
 		a.RescueHotkey = brand.DefaultRescueHotkey
+	}
+	if len(a.InstalledStorePlugins) > 0 {
+		seen := make(map[string]struct{}, len(a.InstalledStorePlugins))
+		cleaned := make([]string, 0, len(a.InstalledStorePlugins))
+		for _, raw := range a.InstalledStorePlugins {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleaned = append(cleaned, id)
+		}
+		a.InstalledStorePlugins = cleaned
+	}
+}
+
+// IsStorePluginInstalled reports whether an optional Plugin Store module is installed.
+func (a *AppConfig) IsStorePluginInstalled(pluginID string) bool {
+	if a == nil {
+		return false
+	}
+	return slices.Contains(a.InstalledStorePlugins, strings.TrimSpace(pluginID))
+}
+
+// SetStorePluginInstalled adds or removes an optional Plugin Store module ID.
+func (a *AppConfig) SetStorePluginInstalled(pluginID string, installed bool) {
+	id := strings.TrimSpace(pluginID)
+	if a == nil || id == "" {
+		return
+	}
+	if installed {
+		if !slices.Contains(a.InstalledStorePlugins, id) {
+			a.InstalledStorePlugins = append(a.InstalledStorePlugins, id)
+		}
+		return
+	}
+	next := make([]string, 0, len(a.InstalledStorePlugins))
+	for _, cur := range a.InstalledStorePlugins {
+		if cur != id {
+			next = append(next, cur)
+		}
+	}
+	a.InstalledStorePlugins = next
+}
+
+// PluginConfigMap decodes a plugin's JSON config merged on top of defaults.
+func (a *AppConfig) PluginConfigMap(pluginID string, defaults map[string]any) map[string]any {
+	out := make(map[string]any, len(defaults)+4)
+	for k, v := range defaults {
+		out[k] = v
+	}
+	if a == nil || a.Plugins == nil {
+		return out
+	}
+	rec, ok := a.Plugins[pluginID]
+	if !ok || len(rec.Config) == 0 {
+		return out
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rec.Config, &parsed); err == nil {
+		for k, v := range parsed {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// SetPluginConfigMap encodes a generic plugin config map and stores its PluginRecord.
+func (a *AppConfig) SetPluginConfigMap(pluginID string, enabled bool, values map[string]any) {
+	if a == nil || strings.TrimSpace(pluginID) == "" {
+		return
+	}
+	if a.Plugins == nil {
+		a.Plugins = make(map[string]PluginRecord)
+	}
+	raw, _ := json.Marshal(values)
+	a.Plugins[pluginID] = PluginRecord{
+		Enabled: enabled,
+		Config:  raw,
 	}
 }
 

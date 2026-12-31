@@ -36,6 +36,11 @@ const (
 	KeepAwakePluginID = "dev.pocketlake.tuck.keepawake"
 	SideChordPluginID = "dev.pocketlake.tuck.side-chord"
 	MouseDPIPluginID  = "dev.pocketlake.tuck.mouse-dpi"
+
+	// Official installable Plugin Store native module IDs.
+	FocusTidePluginID  = "dev.pocketlake.tuck.focus-tide"
+	QuickPastePluginID = "dev.pocketlake.tuck.quick-paste"
+	WarmTidePluginID   = "dev.pocketlake.tuck.warm-tide"
 )
 
 // ConfigDir returns the active configuration directory (~/.config/tuck by default).

@@ -478,6 +478,11 @@ func renderTopBar(cx *core.Scope, ctrl *Controller) core.Node {
 				return devName + " · 已接管", p.AccentMint
 			}
 			return devName + " · 仅预览", p.AccentLavender
+		case PageStore:
+			if item, ok := ctrl.StoreStageFocusListing(); ok {
+				return "插件商店 · " + item.Name, storeAccentColor(p, item.AccentKey)
+			}
+			return fmt.Sprintf("插件商店 · 已装 %d / %d", ctrl.StoreInstalledCount(), ctrl.StoreCatalogCount()), p.AccentCyan
 		default:
 			return fmt.Sprintf("%d 个原生插件 · 运行中 %d", ctrl.CorePluginCount(), ctrl.RunningPluginCount()), p.AccentMint
 		}
@@ -861,45 +866,195 @@ func renderLeftPluginRail(_ *core.Scope, ctrl *Controller) core.Node {
 				railItem(PageSideChord, "侧键", true, func(sel bool) core.Node {
 					return sideButtonsGlyph(ctrl, true, true)
 				}),
+				// Dynamically mounted installed Plugin Store modules
+				core.Dynamic(func(*core.Scope) core.Node {
+					ids := ctrl.InstalledStoreIDs.Get()
+					if len(ids) == 0 {
+						return core.Group(nil)
+					}
+					nodes := make([]core.Node, 0, len(ids)+1)
+					nodes = append(nodes, core.View{
+						StyleFunc: func() core.Style {
+							return core.Style{Width: core.Pt(36), Height: core.Pt(1), Background: paletteFor(ctrl.IsDark.Get()).Line, Margin: core.Symmetric(2, 0)}
+						},
+					})
+					for _, pid := range ids {
+						id := pid
+						listing, ok := ctrl.StoreListingByID(id)
+						if !ok {
+							continue
+						}
+						nodes = append(nodes, core.View{
+							TestID: "rail-store-" + listing.VisualKind,
+							Style: core.Style{
+								Width:          core.Pct(100),
+								AlignItems:     core.AlignCenter,
+								JustifyContent: core.JustifyCenter,
+								Position:       core.Relative,
+							},
+							OnPress: func(core.PressEvent) { ctrl.OpenStorePluginConfig(id) },
+							Children: []core.Node{
+								core.View{
+									StyleFunc: func() core.Style {
+										p := paletteFor(ctrl.IsDark.Get())
+										sel := ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == id
+										var col core.Color
+										if sel {
+											col = storeAccentColor(p, listing.AccentKey)
+										}
+										return core.Style{
+											Position:     core.Absolute,
+											Left:         core.Pt(0),
+											Top:          core.Pt(13),
+											Width:        core.Pt(3),
+											Height:       core.Pt(32),
+											CornerRadius: 2,
+											Background:   col,
+										}
+									},
+								},
+								core.View{
+									StyleFunc: func() core.Style {
+										p := paletteFor(ctrl.IsDark.Get())
+										sel := ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == id
+										s := core.Style{
+											Width:          core.Pt(68),
+											Height:         core.Pt(58),
+											CornerRadius:   12,
+											Direction:      core.Column,
+											AlignItems:     core.AlignCenter,
+											JustifyContent: core.JustifyCenter,
+											Gap:            4,
+										}
+										if sel {
+											s.Background = p.TabSelBg
+											s.BorderWidth = 1
+											s.BorderColor = p.Line
+										}
+										return s
+									},
+									Children: []core.Node{
+										core.View{
+											StyleFunc: func() core.Style {
+												p := paletteFor(ctrl.IsDark.Get())
+												sel := ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == id
+												acc := storeAccentColor(p, listing.AccentKey)
+												bg := p.WellBg
+												var border core.Color
+												bw := core.Points(0)
+												if sel {
+													bg = p.SoftFill(acc)
+													border = p.SoftBorder(acc)
+													bw = 1
+												}
+												return core.Style{
+													Width:          core.Pt(34),
+													Height:         core.Pt(34),
+													CornerRadius:   9,
+													Background:     bg,
+													BorderWidth:    bw,
+													BorderColor:    border,
+													AlignItems:     core.AlignCenter,
+													JustifyContent: core.JustifyCenter,
+													Position:       core.Relative,
+												}
+											},
+											Children: []core.Node{
+												storePluginIcon(ctrl, listing.VisualKind, 17, func() core.Color {
+													p := paletteFor(ctrl.IsDark.Get())
+													if ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == id {
+														return storeAccentColor(p, listing.AccentKey)
+													}
+													return p.Mid
+												}),
+												core.View{
+													StyleFunc: func() core.Style {
+														p := paletteFor(ctrl.IsDark.Get())
+														col := p.Hint.Faded(0.45)
+														if ctrl.IsStorePluginEnabled(id) {
+															col = storeAccentColor(p, listing.AccentKey)
+														}
+														return core.Style{
+															Position:     core.Absolute,
+															Top:          core.Pt(-2),
+															Right:        core.Pt(-2),
+															Width:        core.Pt(7),
+															Height:       core.Pt(7),
+															CornerRadius: 4,
+															Background:   col,
+															BorderWidth:  1,
+															BorderColor:  p.RailBg,
+														}
+													},
+												},
+											},
+										},
+										core.Text{
+											Content: listing.ShortLabel,
+											StyleFunc: func() core.Style {
+												p := paletteFor(ctrl.IsDark.Get())
+												sel := ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == id
+												col := p.Hint
+												if sel {
+													col = p.Text
+												}
+												return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: col}
+											},
+										},
+									},
+								},
+							},
+						})
+					}
+					return vstack(core.Style{Width: core.Pct(100), AlignItems: core.AlignCenter, Gap: 8}, nodes...)
+				}),
 			},
 		},
-		// Fixed bottom "+ 插件" button
+		// Fixed bottom Plugin Store entry ("商店")
 		core.View{
 			TestID: "btn-open-plugin-hub",
+			Label:  "打开插件商店",
 			StyleFunc: func() core.Style {
 				p := paletteFor(ctrl.IsDark.Get())
-				active := ctrl.ShowPluginHub.Get()
-				var bg core.Color
+				active := ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == ""
+				bg := p.SoftFill(p.AccentCyan)
+				border := p.SoftBorder(p.AccentCyan)
 				if active {
 					bg = p.TabSelBg
+					border = p.AccentCyan
 				}
 				return core.Style{
-					Width:          core.Pt(64),
-					Height:         core.Pt(52),
-					CornerRadius:   12,
+					Width:          core.Pt(66),
+					Height:         core.Pt(54),
+					CornerRadius:   13,
 					Background:     bg,
 					BorderWidth:    1,
-					BorderColor:    p.Edge,
+					BorderColor:    border,
 					Direction:      core.Column,
 					AlignItems:     core.AlignCenter,
 					JustifyContent: core.JustifyCenter,
-					Gap:            3,
+					Gap:            4,
 					Margin:         core.Edges{Top: 8},
 				}
 			},
 			OnPress: func(core.PressEvent) {
-				next := !ctrl.ShowPluginHub.Get()
-				ctrl.ShowPluginHub.Set(next)
-				if next {
-					ctrl.ShowSettings.Set(false)
+				if ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == "" {
+					ctrl.ClosePluginStore()
+				} else {
+					ctrl.OpenPluginStore()
 				}
 			},
 			Children: []core.Node{
-				lucideIcon(lucide.Plus(), 15, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+				lucideIcon(lucide.Sparkles(), 16, func() core.Color { return paletteFor(ctrl.IsDark.Get()).AccentCyan }),
 				core.Text{
-					Content: "插件",
+					Content: "商店",
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Hint}
+						p := paletteFor(ctrl.IsDark.Get())
+						col := p.Text
+						if ctrl.ActivePage.Get() == PageStore && ctrl.StoreSelectedID.Get() == "" {
+							col = p.AccentCyan
+						}
+						return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: col}
 					},
 				},
 			},
@@ -958,6 +1113,19 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 				return d.Product, FriendlyTransport(d.Transport), p.AccentMint
 			}
 			return "鼠标侧键", "仍可预览与试按手势", p.Hint
+		case PageStore:
+			if item, ok := ctrl.StoreStageFocusListing(); ok {
+				status := "可一键安装"
+				if ctrl.IsStorePluginInstalled(item.ID) {
+					if ctrl.IsStorePluginEnabled(item.ID) {
+						status = "已启用 · 图形配置实时生效"
+					} else {
+						status = "已安装 · 随时可启用"
+					}
+				}
+				return item.Name, status, storeAccentColor(p, item.AccentKey)
+			}
+			return "Tuck 插件商店", fmt.Sprintf("已装 %d / %d 模块 · 图形化直配", ctrl.StoreInstalledCount(), ctrl.StoreCatalogCount()), p.AccentCyan
 		default:
 			return "Tuck 底座", fmt.Sprintf("%d 个原生插件 · 无沙盒直连", ctrl.CorePluginCount()), p.AccentMint
 		}
@@ -990,6 +1158,11 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 				return "正在编辑" + GroupTitle(g)
 			}
 			return "点选一枚侧键，查看它的动作"
+		case PageStore:
+			if item, ok := ctrl.StoreStageFocusListing(); ok {
+				return item.Tagline
+			}
+			return "悬停卡片或点开插件，实时联动鲸鱼舞台"
 		default:
 			mb := approxResidentMB()
 			return fmt.Sprintf("本地原生运行 · 内存约 %d MB", mb)
@@ -1075,6 +1248,7 @@ func renderMiddleWhaleStage(cx *core.Scope, ctrl *Controller) core.Node {
 				SceneMode: func() whale3d.SceneMode {
 					return ctrl.ActivePage.Get().StageMode()
 				},
+				StoreAccentKey: ctrl.StoreStageAccentKey,
 				KeepAwakeActive: func() bool {
 					return ctrl.KeepAwakeStatus.Get().Active
 				},
@@ -1408,6 +1582,10 @@ func renderRightWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 			core.Show{
 				When: func() bool { return ctrl.ActivePage.Get() == PageMouseDPI },
 				Then: func(scx *core.Scope) core.Node { return renderDPIWorkspace(scx, ctrl) },
+			},
+			core.Show{
+				When: func() bool { return ctrl.ActivePage.Get() == PageStore },
+				Then: func(scx *core.Scope) core.Node { return renderPluginStoreWorkspace(scx, ctrl) },
 			},
 		},
 	}

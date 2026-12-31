@@ -22,6 +22,7 @@ const (
 	PageKeepAwake PageID = "keepawake"
 	PageSideChord PageID = "sidechord"
 	PageMouseDPI  PageID = "mousedpi"
+	PageStore     PageID = "store"
 )
 
 // WorkspaceTab identifies the active mouse sub-view (Side-Buttons vs Mouse DPI).
@@ -43,6 +44,8 @@ func (p PageID) StageMode() whale3d.SceneMode {
 		return whale3d.SceneKeepAwake
 	case PageSideChord, PageMouseDPI:
 		return whale3d.SceneSideChord
+	case PageStore:
+		return whale3d.SceneStore
 	default:
 		return whale3d.SceneOverview
 	}

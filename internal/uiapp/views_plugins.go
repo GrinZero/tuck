@@ -11,7 +11,6 @@ import (
 
 	"github.com/pocketlake/tuck/internal/brand"
 	"github.com/pocketlake/tuck/internal/config"
-	"github.com/pocketlake/tuck/internal/plugin"
 	"github.com/pocketlake/tuck/internal/plugins/capture"
 	"github.com/pocketlake/tuck/internal/plugins/keepawake"
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
@@ -599,13 +598,13 @@ func renderOverviewWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 				vstack(
 					core.Style{Gap: 2},
 					core.Text{
-						Content: "统一原生插件底座 · 无沙盒限制",
+						Content: "Tuck 插件商店 · 图形化发现与深度配置",
 						StyleFunc: func() core.Style {
 							return core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text}
 						},
 					},
 					core.Text{
-						Content: "开放 macOS 系统 API 与本地文件读写，放入 .dylib 新模块即可热加载。",
+						Content: "按场景一键安装新模块、预设调优并实时生效，同时兼容本地 .dylib 扩展热加载。",
 						StyleFunc: func() core.Style {
 							return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Hint}
 						},
@@ -621,22 +620,20 @@ func renderOverviewWorkspace(_ *core.Scope, ctrl *Controller) core.Node {
 						Height:         core.Pt(32),
 						Padding:        core.Symmetric(0, 13),
 						CornerRadius:   9,
-						Background:     p.FieldBg,
-						BorderWidth:    1,
-						BorderColor:    p.Edge,
+						Background:     p.SaveBg,
 						Gap:            7,
 						AlignItems:     core.AlignCenter,
 						JustifyContent: core.JustifyCenter,
 						FlexShrink:     core.Shrink(0),
 					}
 				},
-				OnPress: func(core.PressEvent) { ctrl.ShowPluginHub.Set(true) },
+				OnPress: func(core.PressEvent) { ctrl.OpenPluginStore() },
 				Children: []core.Node{
-					lucideIcon(lucide.Folder(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
+					lucideIcon(lucide.Sparkles(), 14, func() core.Color { return paletteFor(ctrl.IsDark.Get()).SaveText }),
 					core.Text{
-						Content: "插件目录",
+						Content: "打开插件商店",
 						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+							return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).SaveText}
 						},
 					},
 				},
@@ -1999,123 +1996,10 @@ func TrayPanelView(_ *core.Scope, ctrl *Controller, openMain func(), quitApp fun
 // 6. Plugin Hub Sheet ("+ 插件") & Advanced Diagnostics Sheet
 // =========================================================================
 
-func renderPluginHubModal(_ *core.Scope, ctrl *Controller) core.Node {
-	capBadge := func(label string) core.Node {
-		return core.View{
-			StyleFunc: func() core.Style {
-				p := paletteFor(ctrl.IsDark.Get())
-				return core.Style{Padding: core.Symmetric(3, 8), CornerRadius: 6, Background: p.SoftFill(p.AccentCyan), BorderWidth: 1, BorderColor: p.SoftBorder(p.AccentCyan)}
-			},
-			Children: []core.Node{
-				core.Text{Content: label, StyleFunc: func() core.Style { return core.Style{FontSize: 11, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).AccentCyan} }},
-			},
-		}
-	}
-
-	return core.Show{
-		When: ctrl.ShowPluginHub.Get,
-		Then: func(*core.Scope) core.Node {
-			return core.View{
-				TestID: "plugin-hub-modal",
-				StyleFunc: func() core.Style {
-					p := paletteFor(ctrl.IsDark.Get())
-					return core.Style{
-						Position:     core.Absolute,
-						Left:         core.Pt(98),
-						Bottom:       core.Pt(18),
-						Width:        core.Pt(420),
-						Padding:      core.All(16),
-						CornerRadius: 16,
-						Background:   p.BarBg,
-						BorderWidth:  1,
-						BorderColor:  p.Edge,
-						Direction:    core.Column,
-						Gap:          12,
-					}
-				},
-				Children: []core.Node{
-					hstack(
-						core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-						core.Text{Content: "统一原生插件底座（无沙盒）", StyleFunc: func() core.Style { return core.Style{FontSize: 14, FontWeight: core.FontWeightBold, Color: paletteFor(ctrl.IsDark.Get()).Text} }},
-						core.View{
-							TestID:  "btn-close-plugin-hub",
-							OnPress: func(core.PressEvent) { ctrl.ShowPluginHub.Set(false) },
-							Children: []core.Node{core.Text{Content: "完成", StyleFunc: func() core.Style { return core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).AccentCyan} }}},
-						},
-					),
-					hstack(
-						core.Style{Gap: 6, Wrap: core.Wrap},
-						capBadge("macOS 系统 API"),
-						capBadge("本地文件直连"),
-						capBadge("托盘组件"),
-						capBadge("3D 舞台扩展"),
-					),
-					core.View{
-						Style: core.Style{Direction: core.Column, Gap: 6},
-						Children: []core.Node{
-							core.Each(
-								ctrl.Plugins.Get,
-								func(s plugin.Snapshot) string { return s.ID },
-								func(_ *core.Scope, snapFn func() plugin.Snapshot, _ func() int) core.Node {
-									snap := snapFn()
-									trackLabel := "内置原生"
-									if snap.Track == plugin.TrackNativeExt {
-										trackLabel = ".dylib 扩展"
-									}
-									return hstackDyn(
-										func() core.Style {
-											p := paletteFor(ctrl.IsDark.Get())
-											return core.Style{Padding: core.Symmetric(8, 10), CornerRadius: 9, Background: p.WellBg, BorderWidth: 1, BorderColor: p.Line, AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween}
-										},
-										vstack(
-											core.Style{Gap: 1},
-											core.Text{Content: snap.Name, StyleFunc: func() core.Style { return core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).Text} }},
-											core.Text{Content: snap.ID, StyleFunc: func() core.Style { return core.Style{FontSize: 11, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Hint} }},
-										),
-										core.Text{
-											Content: fmt.Sprintf("%s · v%s", trackLabel, snap.Version),
-											StyleFunc: func() core.Style { return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Mid} },
-										},
-									)
-								},
-							),
-						},
-					},
-					core.Text{
-						Content: "外部扩展目录：" + brand.UserPluginsDir(),
-						StyleFunc: func() core.Style { return core.Style{FontSize: 11, FontFamily: "SF Mono, Menlo, monospace", Color: paletteFor(ctrl.IsDark.Get()).Hint} },
-					},
-					hstack(
-						core.Style{Gap: 8},
-						core.View{
-							TestID: "btn-open-plugins-dir",
-							StyleFunc: func() core.Style {
-								p := paletteFor(ctrl.IsDark.Get())
-								return core.Style{FlexGrow: 1, Height: core.Pt(32), CornerRadius: 8, Background: p.FieldBg, BorderWidth: 1, BorderColor: p.Edge, Direction: core.Row, Gap: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
-							},
-							OnPress: func(core.PressEvent) { ctrl.OpenUserPluginsDir() },
-							Children: []core.Node{
-								lucideIcon(lucide.Folder(), 13, func() core.Color { return paletteFor(ctrl.IsDark.Get()).Mid }),
-								core.Text{Content: "打开插件目录", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Text} }},
-							},
-						},
-						core.View{
-							TestID: "btn-rescan-plugins",
-							StyleFunc: func() core.Style {
-								p := paletteFor(ctrl.IsDark.Get())
-								return core.Style{FlexGrow: 1, Height: core.Pt(32), CornerRadius: 8, Background: p.SaveBg, Direction: core.Row, Gap: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}
-							},
-							OnPress: func(core.PressEvent) { ctrl.RescanExternalPlugins() },
-							Children: []core.Node{
-								lucideIcon(lucide.RefreshCw(), 13, func() core.Color { return paletteFor(ctrl.IsDark.Get()).SaveText }),
-								core.Text{Content: "刷新插件目录", StyleFunc: func() core.Style { return core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).SaveText} }},
-							},
-						},
-					),
-				},
-			}
-		},
-	}
+func renderPluginHubModal(_ *core.Scope, _ *Controller) core.Node {
+	// Superseded by the full-canvas graphical Plugin Store workspace (PageStore),
+	// which carries the plugin-hub-modal and btn-close-plugin-hub test hooks natively.
+	return core.Group(nil)
 }
 
 func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
