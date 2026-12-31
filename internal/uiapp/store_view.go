@@ -654,29 +654,34 @@ func renderStoreHeroBanner(_ *core.Scope, ctrl *Controller, item plugin.StorePlu
 							}
 						},
 					},
-					core.View{
-						TestID: "store-hero-preview-btn",
-						StyleFunc: func() core.Style {
-							p := paletteFor(ctrl.IsDark.Get())
-							return core.Style{
-								Height:         core.Pt(30),
-								Padding:        core.Symmetric(0, 12),
-								CornerRadius:   8,
-								Background:     p.FieldBg,
-								BorderWidth:    1,
-								BorderColor:    p.Edge,
-								AlignItems:     core.AlignCenter,
-								JustifyContent: core.JustifyCenter,
-							}
-						},
-						OnPress: func(core.PressEvent) { ctrl.OpenStorePluginConfig(item.ID) },
-						Children: []core.Node{
-							core.Text{
-								Content: "预览配置",
+					core.Show{
+						When: func() bool { return !ctrl.IsStorePluginInstalled(item.ID) },
+						Then: func(*core.Scope) core.Node {
+							return core.View{
+								TestID: "store-hero-preview-btn",
 								StyleFunc: func() core.Style {
-									return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+									p := paletteFor(ctrl.IsDark.Get())
+									return core.Style{
+										Height:         core.Pt(30),
+										Padding:        core.Symmetric(0, 12),
+										CornerRadius:   8,
+										Background:     p.FieldBg,
+										BorderWidth:    1,
+										BorderColor:    p.Edge,
+										AlignItems:     core.AlignCenter,
+										JustifyContent: core.JustifyCenter,
+									}
 								},
-							},
+								OnPress: func(core.PressEvent) { ctrl.OpenStorePluginConfig(item.ID) },
+								Children: []core.Node{
+									core.Text{
+										Content: "预览配置",
+										StyleFunc: func() core.Style {
+											return core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: paletteFor(ctrl.IsDark.Get()).Text}
+										},
+									},
+								},
+							}
 						},
 					},
 				),

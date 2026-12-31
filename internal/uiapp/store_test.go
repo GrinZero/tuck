@@ -71,9 +71,18 @@ func TestPluginStoreBrowseInstallConfigurePersistAndUninstall(t *testing.T) {
 	}
 
 	// 3. Install Focus Tide from Store -> mounts in Manager, appears in Left Rail, persists to config.json
+	if len(app.Query("id:store-hero-preview-btn")) != 1 {
+		t.Fatalf("expected Hero preview button visible before installing Focus Tide")
+	}
 	app.Press("id:store-install-focus_tide")
 	if !ctrl.IsStorePluginInstalled(brand.FocusTidePluginID) {
 		t.Fatalf("expected Focus Tide installed")
+	}
+	if len(app.Query("id:store-hero-preview-btn")) != 0 {
+		t.Fatalf("expected Hero preview button hidden after installing Focus Tide to avoid duplicate CTA")
+	}
+	if app.Find("id:store-configure-focus_tide") == nil {
+		t.Fatalf("expected Hero single primary configure CTA visible after installing Focus Tide")
 	}
 	if toast := app.Find("id:store-toast-text"); toast == nil || !strings.Contains(toast.Text, "潮汐专注") {
 		t.Fatalf("expected install toast mentioning 潮汐专注, got %v", toast)
