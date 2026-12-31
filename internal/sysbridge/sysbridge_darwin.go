@@ -95,6 +95,7 @@ var (
 	fnInstallAppDragSource func() int32
 	fnVerifyLiveCapsuleDrg func(testID string, dx, dy float64) uintptr
 	fnVerifyMosaicCoverage func(logicalW, logicalH int32, blockPt float64) uintptr
+	fnVerifyCaptureF1F3    func() uintptr
 )
 
 func candidatePaths() []string {
@@ -207,6 +208,7 @@ func ensureLoaded() error {
 			{&fnInstallAppDragSource, "tuck_drag_install_app_source_support", false},
 			{&fnVerifyLiveCapsuleDrg, "tuck_verify_live_capsule_drag_json", false},
 			{&fnVerifyMosaicCoverage, "tuck_capture_verify_mosaic_coverage_json", false},
+			{&fnVerifyCaptureF1F3, "tuck_capture_verify_f1_f3_transition_json", false},
 		}
 		for _, s := range symbols {
 			if err := registerSymbol(s.fptr, lib, s.name); err != nil && s.required && loadErr == nil {
@@ -795,4 +797,17 @@ func CaptureVerifyMosaicCoverageJSON(logicalW, logicalH int32, blockPt float64) 
 		blockPt = 10
 	}
 	return cstrToGoAndFree(fnVerifyMosaicCoverage(logicalW, logicalH, blockPt)), nil
+}
+
+// CaptureVerifyF1F3TransitionJSON exercises the real production AppKit capture overlay
+// state machine off-screen for F1->F3 (selected, selecting, async startup, keyDown, drawing)
+// and F3->F1 transitions without stealing focus or touching any other Tuck instance.
+func CaptureVerifyF1F3TransitionJSON() (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	if fnVerifyCaptureF1F3 == nil {
+		return "", fmt.Errorf("tuck_capture_verify_f1_f3_transition_json symbol unavailable")
+	}
+	return cstrToGoAndFree(fnVerifyCaptureF1F3()), nil
 }

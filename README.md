@@ -127,7 +127,7 @@ Tuck is designed not to fight your existing setup:
 | **Global** | `⌘⇧H` | Hide or restore all desktop Pins in place |
 | **While capturing** | `1` – `7` | Switch annotation tool (rect, ellipse, arrow, pen, mosaic, text, number) |
 | **While capturing** | `C` | Copy hex color (`#RRGGBB`) under the cursor |
-| **While capturing** | `P` | Pin the current selection to desktop |
+| **While capturing** | `P` / `F3` | Pin the current selection to desktop (or switch to direct Pin before selecting) |
 | **While capturing** | `↩` or Double-click inside | Copy to clipboard and finish |
 | **While capturing** | `⌘S` / `⌘⇧S` | Save to screenshot folder / Save As |
 | **While capturing** | `⌘Z` / `⌘⇧Z` | Undo / Redo annotation |

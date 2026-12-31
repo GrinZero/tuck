@@ -1333,7 +1333,7 @@ static void tuckDrawSingleAnnotation(
     // Pin button
     _pinBtn = [[TuckHUDButton alloc] initWithFrame:NSMakeRect(x, 6, 52, 32)];
     _pinBtn.glyphKind = @"pin";
-    _pinBtn.toolTip = @"钉在桌面 (P)";
+    _pinBtn.toolTip = @"钉在桌面 (P / F3)";
     _pinBtn.onClick = ^{ if (weakSelf.onAction) weakSelf.onAction(@"pin"); };
     [_tier1 addSubview:_pinBtn];
     x += 56;
@@ -1492,6 +1492,8 @@ static void tuckDrawSingleAnnotation(
                  backingScale:(CGFloat)scale
                   snapWindows:(NSArray<TuckSnapWinInfo *> *)windows;
 - (void)setDarkMode:(BOOL)isDark;
+- (void)handlePinHotkey;
+- (void)handleRegionHotkey;
 - (void)teardown;
 @end
 
@@ -2213,18 +2215,7 @@ static void tuckDrawSingleAnnotation(
         case TuckCapPhaseDrawing: {
             _phase = TuckCapPhaseSelected;
             if (_draftAnnotation) {
-                BOOL valid = YES;
-                if ([_draftAnnotation.tool isEqualToString:@"pen"]) {
-                    valid = (_draftAnnotation.points.count >= 2);
-                } else {
-                    valid = (hypot(_draftAnnotation.endPt.x - _draftAnnotation.startPt.x,
-                                   _draftAnnotation.endPt.y - _draftAnnotation.startPt.y) >= 3.0);
-                }
-                if (valid) {
-                    [_annotations addObject:_draftAnnotation];
-                    [_redoStack removeAllObjects];
-                }
-                _draftAnnotation = nil;
+                [self commitDraftAnnotationIfValid];
                 [self syncHUD];
             }
             [self setNeedsDisplay:YES];
@@ -2232,6 +2223,51 @@ static void tuckDrawSingleAnnotation(
         }
         default:
             break;
+    }
+}
+
+- (void)commitDraftAnnotationIfValid {
+    if (!_draftAnnotation) return;
+    BOOL valid = NO;
+    if ([_draftAnnotation.tool isEqualToString:@"pen"]) {
+        valid = (_draftAnnotation.points.count >= 2);
+    } else {
+        valid = (hypot(_draftAnnotation.endPt.x - _draftAnnotation.startPt.x,
+                       _draftAnnotation.endPt.y - _draftAnnotation.startPt.y) >= 3.0);
+    }
+    if (valid) {
+        [_annotations addObject:_draftAnnotation];
+        [_redoStack removeAllObjects];
+    }
+    _draftAnnotation = nil;
+}
+
+- (void)handlePinHotkey {
+    if (_finished) return;
+    // If a selection already exists (Selected / Moving / Resizing / Drawing), Pin immediately!
+    if (_phase >= TuckCapPhaseSelected &&
+        _selectionRect.size.width >= 4.0 &&
+        _selectionRect.size.height >= 4.0) {
+        if (_phase == TuckCapPhaseDrawing) {
+            [self commitDraftAnnotationIfValid];
+            _phase = TuckCapPhaseSelected;
+        }
+        [self finishWithAction:@"pin"];
+        return;
+    }
+    // Otherwise (Selecting or DraggingNew): upgrade this live overlay to direct-pin mode so
+    // releasing the drag or clicking a snapped window pins immediately without needing Esc -> F3.
+    self.directPin = YES;
+    [self showToast:@"已切换为直接贴图（框选松手或单击窗口即贴图）"];
+}
+
+- (void)handleRegionHotkey {
+    if (_finished) return;
+    // Symmetric transition: if user pressed F3 (directPin) before selecting and now presses F1,
+    // switch back to normal region capture + annotation mode.
+    if (self.directPin && (_phase == TuckCapPhaseSelecting || _phase == TuckCapPhaseDraggingNew)) {
+        self.directPin = NO;
+        [self showToast:@"已切换为区域截图与标注模式"];
     }
 }
 
@@ -2262,6 +2298,11 @@ static void tuckDrawSingleAnnotation(
         if (_phase == TuckCapPhaseSelected && _selectionRect.size.width >= 4) {
             [self finishWithAction:@"copy"];
         }
+        return;
+    }
+    // F3 (kVK_F3 == 99) fallback when key event reaches view directly (Note: macOS sets NSEventModifierFlagFunction on Fn keys)
+    if (kc == 99 && (mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift)) == 0) {
+        [self handlePinHotkey];
         return;
     }
     // Arrow keys => 1px precision nudge (Shift = 10px)
@@ -2722,7 +2763,7 @@ static void tuckDrawSingleAnnotation(
         ? [NSString stringWithFormat:@"%.0f × %.0f px", _selectionRect.size.width, _selectionRect.size.height]
         : [NSString stringWithFormat:@"POS  %.0f, %.0f", _cursor.x, _cursor.y];
     NSString *hexStr = [NSString stringWithFormat:@"#%02X%02X%02X  (%d,%d,%d)", pr, pg, pb, pr, pg, pb];
-    NSString *hintStr = @"C 复制色值 · Esc/右键退出";
+    NSString *hintStr = self.directPin ? @"松手直接贴图 · Esc/右键退出" : @"C 复制色值 · Esc/右键退出";
 
     CGFloat iy = ly + imgH + 6.0;
     NSDictionary *monoBold = @{
@@ -2808,6 +2849,8 @@ static void tuckDrawSingleAnnotation(
 static TuckCaptureOverlayWindow *gActiveOverlayWin = nil;
 static TuckCaptureOverlayView *gActiveOverlayView = nil;
 static BOOL gCaptureStarting = NO;
+static BOOL gActiveSessionDirectPin = NO;
+static BOOL gActiveSessionDirectPinSwitched = NO;
 static uint64_t gActiveSessionGen = 0;
 static uint64_t gActiveSessionCancelSnap = 0;
 static atomic_bool gCaptureOverlayActive = false;
@@ -2835,10 +2878,35 @@ int32_t tuck_capture_overlay_start(
                     if (atomic_load(&gCaptureCancelGen) != cancelSnap) {
                         return;
                     }
-                    if (NSApp == nil || gActiveOverlayWin != nil || gCaptureStarting) {
+                    if (NSApp == nil) {
+                        return;
+                    }
+                    // If an overlay is already active, route F3 (direct_pin=1) to pin the current
+                    // selection (or upgrade to direct-pin mode before selection), and F1 symmetrically.
+                    if (gActiveOverlayView != nil) {
+                        if (direct_pin != 0) {
+                            [gActiveOverlayView handlePinHotkey];
+                        } else {
+                            [gActiveOverlayView handleRegionHotkey];
+                        }
+                        return;
+                    }
+                    if (gActiveOverlayWin != nil) {
+                        return;
+                    }
+                    // If a capture is still starting asynchronously (SCKit frame in flight),
+                    // upgrade/switch its pending directPin mode instead of dropping the F3 press.
+                    if (gCaptureStarting) {
+                        BOOL wantDirectPin = (direct_pin != 0);
+                        if (gActiveSessionDirectPin != wantDirectPin) {
+                            gActiveSessionDirectPin = wantDirectPin;
+                            gActiveSessionDirectPinSwitched = YES;
+                        }
                         return;
                     }
                     gCaptureStarting = YES;
+                    gActiveSessionDirectPin = (direct_pin != 0);
+                    gActiveSessionDirectPinSwitched = NO;
                     uint64_t sessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
                     gActiveSessionGen = sessionGen;
                     gActiveSessionCancelSnap = cancelSnap;
@@ -2846,6 +2914,8 @@ int32_t tuck_capture_overlay_start(
                     NSScreen *screen = tuckScreenUnderMouse();
                     if (!screen) {
                         gCaptureStarting = NO;
+                        gActiveSessionDirectPin = NO;
+                        gActiveSessionDirectPinSwitched = NO;
                         atomic_store(&gCaptureOverlayActive, false);
                         tuckPushCaptureEvent(@{@"action": @"error", @"message": @"未检测到可用显示器"});
                         return;
@@ -2884,7 +2954,11 @@ int32_t tuck_capture_overlay_start(
                                             return;
                                         }
                                         gCaptureStarting = NO;
+                                        BOOL effectiveDirectPin = gActiveSessionDirectPin;
+                                        BOOL switchedDuringStart = gActiveSessionDirectPinSwitched;
+                                        gActiveSessionDirectPinSwitched = NO;
                                         if (!frozen) {
+                                            gActiveSessionDirectPin = NO;
                                             atomic_store(&gCaptureOverlayActive, false);
                                             if (@available(macOS 10.15, *)) {
                                                 if (!CGPreflightScreenCaptureAccess()) {
@@ -2947,7 +3021,7 @@ int32_t tuck_capture_overlay_start(
                                         view.hostWindow = win;
                                         view.bgImageView = bgView;
                                         view.targetScreen = screen;
-                                        view.directPin = (direct_pin != 0);
+                                        view.directPin = effectiveDirectPin;
                                         view.isDark = (is_dark != 0);
                                         view.autoSnap = (auto_snap != 0);
                                         view.preferredTool = toolStr.length > 0 ? toolStr : @"arrow";
@@ -2958,6 +3032,8 @@ int32_t tuck_capture_overlay_start(
                                             if (gActiveOverlayWin == weakWin || gActiveSessionGen == sessionGen) {
                                                 gActiveOverlayWin = nil;
                                                 gActiveOverlayView = nil;
+                                                gActiveSessionDirectPin = NO;
+                                                gActiveSessionDirectPinSwitched = NO;
                                                 atomic_store(&gCaptureOverlayActive, false);
                                             }
                                         };
@@ -2971,10 +3047,17 @@ int32_t tuck_capture_overlay_start(
                                         [win makeKeyAndOrderFront:nil];
                                         [win orderFrontRegardless];
                                         [win makeFirstResponder:view];
+                                        if (switchedDuringStart) {
+                                            [view showToast:(effectiveDirectPin
+                                                ? @"已切换为直接贴图（框选松手或单击窗口即贴图）"
+                                                : @"已切换为区域截图与标注模式")];
+                                        }
                                     } @catch (NSException *ex) {
                                         (void)ex;
                                         if (gActiveSessionGen == sessionGen) {
                                             gCaptureStarting = NO;
+                                            gActiveSessionDirectPin = NO;
+                                            gActiveSessionDirectPinSwitched = NO;
                                             atomic_store(&gCaptureOverlayActive, false);
                                         }
                                     }
@@ -2985,6 +3068,8 @@ int32_t tuck_capture_overlay_start(
                 } @catch (NSException *ex) {
                     (void)ex;
                     gCaptureStarting = NO;
+                    gActiveSessionDirectPin = NO;
+                    gActiveSessionDirectPinSwitched = NO;
                     atomic_store(&gCaptureOverlayActive, false);
                 }
             }
@@ -3026,6 +3111,8 @@ void tuck_capture_overlay_close(void) {
                 }
                 gActiveSessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
                 gCaptureStarting = NO;
+                gActiveSessionDirectPin = NO;
+                gActiveSessionDirectPinSwitched = NO;
                 if (gActiveOverlayView) {
                     [gActiveOverlayView finishWithAction:@"cancel"];
                 } else if (gActiveOverlayWin) {
@@ -3791,4 +3878,328 @@ char *tuck_pin_poll_event_json(void) {
             return NULL;
         }
     }
+}
+
+// Off-screen isolated verification helper for regression & live AppKit tests:
+// Drives the real production TuckCaptureOverlayWindow, TuckCaptureOverlayView,
+// tuck_capture_overlay_start(), mouse/keyboard NSEvents, and gCaptureEventQueue without
+// ever stealing focus, touching the display, or interfering with any other running app.
+static CGImageRef tuckCreateSyntheticCaptureImage(size_t pxW, size_t pxH) CF_RETURNS_RETAINED {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL, pxW, pxH, 8, pxW * 4, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGContextSetRGBFillColor(ctx, 0.08, 0.14, 0.26, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, pxW, pxH));
+    CGContextSetRGBFillColor(ctx, 0.30, 0.79, 1.00, 1.0);
+    CGContextFillRect(ctx, CGRectMake(24, 24, pxW / 2.0, pxH / 2.0));
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
+static NSDictionary *tuckDrainSingleCaptureEventDict(void) {
+    char *raw = tuck_capture_overlay_poll_event_json();
+    if (!raw) return nil;
+    NSData *d = [NSData dataWithBytes:raw length:strlen(raw)];
+    free(raw);
+    if (!d) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+}
+
+static void tuckDrainAllCaptureEventsAndRemoveTempFiles(void) {
+    for (int i = 0; i < 64; i++) {
+        NSDictionary *ev = tuckDrainSingleCaptureEventDict();
+        if (!ev) break;
+        NSString *p = ev[@"png_path"];
+        if ([p isKindOfClass:[NSString class]] && p.length > 0) {
+            [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
+        }
+    }
+}
+
+static BOOL tuckVerifyPinEventPNGAndCleanup(NSDictionary *ev, int expectLogicalW, int expectLogicalH, int expectPixelW, int expectPixelH) {
+    if (!ev) return NO;
+    if (![ev[@"action"] isEqualToString:@"pin"]) return NO;
+    int lw = [ev[@"logical_w"] intValue];
+    int lh = [ev[@"logical_h"] intValue];
+    int pw = [ev[@"pixel_w"] intValue];
+    int ph = [ev[@"pixel_h"] intValue];
+    NSString *p = [ev[@"png_path"] isKindOfClass:[NSString class]] ? ev[@"png_path"] : @"";
+    NSData *png = (p.length > 0) ? [NSData dataWithContentsOfFile:p] : nil;
+    if (p.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
+    }
+    if (!png || png.length < 32) return NO;
+    const uint8_t *b = (const uint8_t *)png.bytes;
+    BOOL validPNGHeader = (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47);
+    return validPNGHeader && lw == expectLogicalW && lh == expectLogicalH && pw == expectPixelW && ph == expectPixelH;
+}
+
+static TuckCaptureOverlayView *tuckInstallIsolatedOverlay(CGImageRef img, BOOL directPin, TuckCaptureOverlayWindow **outWin) {
+    NSRect frame = NSMakeRect(0, 0, 320, 200);
+    TuckCaptureOverlayWindow *win = [[TuckCaptureOverlayWindow alloc]
+        initWithContentRect:frame
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    win.releasedWhenClosed = NO;
+    NSRect bounds = NSMakeRect(0, 0, 320, 200);
+    TuckCaptureOverlayView *view = [[TuckCaptureOverlayView alloc]
+        initWithFrame:bounds
+          screenImage:img
+         backingScale:2.0
+          snapWindows:@[]];
+    view.hostWindow = win;
+    view.directPin = directPin;
+    view.isDark = YES;
+    view.autoSnap = NO;
+    uint64_t sessionGen = atomic_fetch_add(&gCaptureSessionSeq, 1) + 1;
+    gActiveSessionGen = sessionGen;
+    gActiveSessionCancelSnap = atomic_load(&gCaptureCancelGen);
+    gCaptureStarting = NO;
+    gActiveSessionDirectPin = directPin;
+    gActiveSessionDirectPinSwitched = NO;
+    __weak TuckCaptureOverlayWindow *weakWin = win;
+    view.onClosed = ^{
+        if (gActiveOverlayWin == weakWin || gActiveSessionGen == sessionGen) {
+            gActiveOverlayWin = nil;
+            gActiveOverlayView = nil;
+            gActiveSessionDirectPin = NO;
+            gActiveSessionDirectPinSwitched = NO;
+            atomic_store(&gCaptureOverlayActive, false);
+        }
+    };
+    win.contentView = view;
+    gActiveOverlayWin = win;
+    gActiveOverlayView = view;
+    atomic_store(&gCaptureOverlayActive, true);
+    if (outWin) *outWin = win;
+    return view;
+}
+
+static void tuckSimulateFlippedDrag(TuckCaptureOverlayView *view, TuckCaptureOverlayWindow *win, CGPoint p0, CGPoint p1) {
+    // Convert flipped view coordinates (origin top-left) to NSWindow coordinates (origin bottom-left).
+    CGFloat h = view.bounds.size.height;
+    NSPoint w0 = NSMakePoint(p0.x, h - p0.y);
+    NSPoint w1 = NSMakePoint(p1.x, h - p1.y);
+    NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                       location:w0
+                                  modifierFlags:0
+                                      timestamp:ts
+                                   windowNumber:win.windowNumber
+                                        context:nil
+                                    eventNumber:101
+                                     clickCount:1
+                                       pressure:1.0f];
+    NSEvent *drag = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                       location:w1
+                                  modifierFlags:0
+                                      timestamp:ts + 0.01
+                                   windowNumber:win.windowNumber
+                                        context:nil
+                                    eventNumber:102
+                                     clickCount:1
+                                       pressure:1.0f];
+    NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                     location:w1
+                                modifierFlags:0
+                                    timestamp:ts + 0.02
+                                 windowNumber:win.windowNumber
+                                      context:nil
+                                  eventNumber:103
+                                   clickCount:1
+                                     pressure:0.0f];
+    [view mouseDown:down];
+    [view mouseDragged:drag];
+    [view mouseUp:up];
+}
+
+char *tuck_capture_verify_f1_f3_transition_json(void) {
+    __block char *outCStr = NULL;
+    void (^runBlock)(void) = ^{
+        @autoreleasepool {
+            @try {
+                if (NSApp == nil) {
+                    outCStr = strdup("{\"ok\":false,\"error\":\"NSApp not initialized\"}");
+                    return;
+                }
+                if (gActiveOverlayWin != nil || gActiveOverlayView != nil || gCaptureStarting) {
+                    outCStr = strdup("{\"ok\":false,\"error\":\"capture overlay already active\"}");
+                    return;
+                }
+                CGImageRef img = tuckCreateSyntheticCaptureImage(640, 400);
+                if (!img) {
+                    outCStr = strdup("{\"ok\":false,\"error\":\"failed to create synthetic CGImage\"}");
+                    return;
+                }
+                tuckDrainAllCaptureEventsAndRemoveTempFiles();
+
+                // 1. F1 -> drag select (120x80 pt) -> press F3 via tuck_capture_overlay_start(1, ...) => immediate Pin!
+                BOOL s1 = NO;
+                {
+                    TuckCaptureOverlayWindow *win = nil;
+                    TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, NO, &win);
+                    tuckSimulateFlippedDrag(view, win, CGPointMake(40, 30), CGPointMake(160, 110));
+                    BOOL stillOpenAfterDrag = (tuck_capture_overlay_is_active() != 0 && gActiveOverlayView == view);
+                    tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL closedAfterF3 = (tuck_capture_overlay_is_active() == 0 && gActiveOverlayView == nil && gActiveOverlayWin == nil);
+                    NSDictionary *ev = tuckDrainSingleCaptureEventDict();
+                    s1 = stillOpenAfterDrag && closedAfterF3 && tuckVerifyPinEventPNGAndCleanup(ev, 120, 80, 240, 160);
+                    tuckDrainAllCaptureEventsAndRemoveTempFiles();
+                }
+
+                // 2. F1 -> BEFORE selecting, press F3 => upgrades live overlay to directPin=YES -> drag release pins immediately!
+                BOOL s2 = NO;
+                {
+                    TuckCaptureOverlayWindow *win = nil;
+                    TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, NO, &win);
+                    tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL upgradedInPlace = (tuck_capture_overlay_is_active() != 0 && gActiveOverlayView == view && view.directPin);
+                    tuckSimulateFlippedDrag(view, win, CGPointMake(50, 40), CGPointMake(140, 100));
+                    BOOL closedAfterRelease = (tuck_capture_overlay_is_active() == 0 && gActiveOverlayView == nil);
+                    NSDictionary *ev = tuckDrainSingleCaptureEventDict();
+                    s2 = upgradedInPlace && closedAfterRelease && tuckVerifyPinEventPNGAndCleanup(ev, 90, 60, 180, 120);
+                    tuckDrainAllCaptureEventsAndRemoveTempFiles();
+                }
+
+                // 3. F1 async startup in-flight (gCaptureStarting=YES) -> press F3 => pending directPin upgraded to YES;
+                //    then press F1 => symmetrically downgraded to NO.
+                BOOL s3 = NO;
+                {
+                    gCaptureStarting = YES;
+                    gActiveSessionDirectPin = NO;
+                    gActiveSessionDirectPinSwitched = NO;
+                    atomic_store(&gCaptureOverlayActive, true);
+                    tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL upgradedPending = (gCaptureStarting && gActiveSessionDirectPin && gActiveSessionDirectPinSwitched);
+                    tuck_capture_overlay_start(0, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL downgradedPending = (gCaptureStarting && !gActiveSessionDirectPin && gActiveSessionDirectPinSwitched);
+                    gCaptureStarting = NO;
+                    gActiveSessionDirectPin = NO;
+                    gActiveSessionDirectPinSwitched = NO;
+                    atomic_store(&gCaptureOverlayActive, false);
+                    s3 = upgradedPending && downgradedPending;
+                }
+
+                // 4. F1 -> drag select (100x70 pt) -> direct AppKit keyDown: F3 (keyCode=99 + NSEventModifierFlagFunction) => Pin!
+                BOOL s4 = NO;
+                {
+                    TuckCaptureOverlayWindow *win = nil;
+                    TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, NO, &win);
+                    tuckSimulateFlippedDrag(view, win, CGPointMake(30, 20), CGPointMake(130, 90));
+                    NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+                    NSEvent *f3Ev = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                                     location:NSZeroPoint
+                                                modifierFlags:NSEventModifierFlagFunction
+                                                    timestamp:ts
+                                                 windowNumber:win.windowNumber
+                                                      context:nil
+                                                   characters:@""
+                                  charactersIgnoringModifiers:@""
+                                                    isARepeat:NO
+                                                      keyCode:99];
+                    [view keyDown:f3Ev];
+                    BOOL closedAfterKey = (tuck_capture_overlay_is_active() == 0 && gActiveOverlayView == nil);
+                    NSDictionary *ev = tuckDrainSingleCaptureEventDict();
+                    s4 = closedAfterKey && tuckVerifyPinEventPNGAndCleanup(ev, 100, 70, 200, 140);
+                    tuckDrainAllCaptureEventsAndRemoveTempFiles();
+                }
+
+                // 5. F3 -> BEFORE selecting, press F1 => downgrades to directPin=NO -> drag release stays in annotation mode!
+                BOOL s5 = NO;
+                {
+                    TuckCaptureOverlayWindow *win = nil;
+                    TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, YES, &win);
+                    tuck_capture_overlay_start(0, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL downgraded = (!view.directPin && tuck_capture_overlay_is_active() != 0);
+                    tuckSimulateFlippedDrag(view, win, CGPointMake(40, 40), CGPointMake(120, 90));
+                    BOOL stayedInAnnotateMode = (tuck_capture_overlay_is_active() != 0 && gActiveOverlayView == view);
+                    tuck_capture_overlay_close();
+                    BOOL cleanClosed = (tuck_capture_overlay_is_active() == 0 && gActiveOverlayView == nil);
+                    tuckDrainAllCaptureEventsAndRemoveTempFiles();
+                    s5 = downgraded && stayedInAnnotateMode && cleanClosed;
+                }
+
+                // 6. F1 -> drag select (120x80 pt) -> begin drawing rect annotation -> press F3 mid-draw => commits & Pins!
+                BOOL s6 = NO;
+                {
+                    TuckCaptureOverlayWindow *win = nil;
+                    TuckCaptureOverlayView *view = tuckInstallIsolatedOverlay(img, NO, &win);
+                    tuckSimulateFlippedDrag(view, win, CGPointMake(40, 30), CGPointMake(160, 110));
+                    view.activeTool = @"rect";
+                    CGFloat h = view.bounds.size.height;
+                    NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+                    NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                       location:NSMakePoint(60, h - 50)
+                                                  modifierFlags:0
+                                                      timestamp:ts
+                                                   windowNumber:win.windowNumber
+                                                        context:nil
+                                                    eventNumber:201
+                                                     clickCount:1
+                                                       pressure:1.0f];
+                    NSEvent *drag = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                                       location:NSMakePoint(130, h - 90)
+                                                  modifierFlags:0
+                                                      timestamp:ts + 0.01
+                                                   windowNumber:win.windowNumber
+                                                        context:nil
+                                                    eventNumber:202
+                                                     clickCount:1
+                                                       pressure:1.0f];
+                    [view mouseDown:down];
+                    [view mouseDragged:drag];
+                    tuck_capture_overlay_start(1, 1, 0, "arrow", "#FF5C72", 1);
+                    BOOL closedAfterDrawF3 = (tuck_capture_overlay_is_active() == 0 && gActiveOverlayView == nil);
+                    NSDictionary *ev = tuckDrainSingleCaptureEventDict();
+                    s6 = closedAfterDrawF3 && tuckVerifyPinEventPNGAndCleanup(ev, 120, 80, 240, 160);
+                    tuckDrainAllCaptureEventsAndRemoveTempFiles();
+                }
+
+                CGImageRelease(img);
+                BOOL allOK = s1 && s2 && s3 && s4 && s5 && s6;
+                NSDictionary *report = @{
+                    @"ok": [NSNumber numberWithBool:allOK],
+                    @"f1_selected_then_f3_global_hotkey": [NSNumber numberWithBool:s1],
+                    @"f1_selecting_then_f3_upgrades_direct_pin": [NSNumber numberWithBool:s2],
+                    @"f1_starting_inflight_then_f3_upgrades_pending": [NSNumber numberWithBool:s3],
+                    @"f1_selected_then_f3_keydown_fallback": [NSNumber numberWithBool:s4],
+                    @"f3_selecting_then_f1_downgrades_region": [NSNumber numberWithBool:s5],
+                    @"f1_drawing_then_f3_commits_and_pins": [NSNumber numberWithBool:s6],
+                };
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
+                if (!jsonData) {
+                    outCStr = strdup("{\"ok\":false,\"error\":\"json encode failed\"}");
+                    return;
+                }
+                NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+                outCStr = (jsonStr && jsonStr.UTF8String) ? strdup(jsonStr.UTF8String) : strdup("{\"ok\":false}");
+            } @catch (NSException *ex) {
+                (void)ex;
+                gCaptureStarting = NO;
+                gActiveSessionDirectPin = NO;
+                gActiveSessionDirectPinSwitched = NO;
+                gActiveOverlayView = nil;
+                gActiveOverlayWin = nil;
+                atomic_store(&gCaptureOverlayActive, false);
+                outCStr = strdup("{\"ok\":false,\"error\":\"native exception\"}");
+            }
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        runBlock();
+    } else if (NSApp != nil) {
+        dispatch_sync(dispatch_get_main_queue(), runBlock);
+    } else {
+        return strdup("{\"ok\":false,\"error\":\"NSApp not running\"}");
+    }
+    return outCStr ? outCStr : strdup("{\"ok\":false,\"error\":\"null result\"}");
 }
