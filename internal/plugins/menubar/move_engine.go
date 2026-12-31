@@ -152,6 +152,170 @@ func HasStableConfigIdentity(it LiveMenuItem) bool {
 	return false
 }
 
+// IsHelperProcessIdentity reports whether an identifier (bundle ID, window title, or process name)
+// belongs to a background Electron/Chromium/WebKit/XPC helper subprocess (such as com.electron.lark.helper)
+// that cannot own a genuine user-interactive macOS menu bar status icon.
+// It deliberately does NOT blanket-reject arbitrary "*.helper" bundles such as legitimate VPN companions.
+func IsHelperProcessIdentity(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "com.electron.") && (strings.HasSuffix(low, ".helper") || strings.Contains(low, ".helper.")) {
+		return true
+	}
+	if strings.Contains(low, ".helper.renderer") ||
+		strings.Contains(low, ".helper.gpu") ||
+		strings.Contains(low, ".helper.plugin") ||
+		strings.Contains(low, ".helper.alerts") ||
+		strings.Contains(low, ".helper.network") ||
+		strings.Contains(low, ".helper.utility") ||
+		strings.Contains(low, ".helper.eh") ||
+		strings.Contains(low, ".helper.np") ||
+		strings.Contains(low, "helper (renderer)") ||
+		strings.Contains(low, "helper (gpu)") ||
+		strings.Contains(low, "helper (plugin)") ||
+		strings.Contains(low, "helper (alerts)") ||
+		strings.Contains(low, "helper (network)") ||
+		strings.Contains(low, "helper (utility)") ||
+		strings.HasSuffix(low, ".xpc") ||
+		strings.HasSuffix(low, ".xpcservice") ||
+		strings.Contains(low, "crashpad_handler") ||
+		low == "com.apple.safariplatformsupport.helper" ||
+		strings.HasPrefix(low, "com.apple.webkit.") {
+		return true
+	}
+	return false
+}
+
+// IsTuckOwnItem reports whether a discovered status item belongs to Tuck itself.
+func IsTuckOwnItem(it LiveMenuItem) bool {
+	bid := strings.ToLower(strings.TrimSpace(it.BundleID))
+	if bid == "dev.pocketlake.tuck" || bid == "dev.grinzero.tuck" {
+		return true
+	}
+	app := strings.TrimSpace(it.AppName)
+	if strings.EqualFold(app, "Tuck") {
+		return true
+	}
+	title := strings.ToLower(strings.TrimSpace(it.Title))
+	if strings.Contains(title, "dev.pocketlake.tuck") || strings.Contains(title, "dev.grinzero.tuck.menubar.") {
+		return true
+	}
+	return false
+}
+
+// IsKnownSystemMenuItem reports whether it is a recognized macOS built-in system status widget.
+func IsKnownSystemMenuItem(it LiveMenuItem) bool {
+	switch strings.TrimSpace(it.Title) {
+	case "Clock", "Battery", "BentoBox-0", "WiFi", "Siri", "Spotlight",
+		"Sound", "Display", "Bluetooth", "FocusModes", "NowPlaying",
+		"ScreenMirroring", "AirDrop", "TimeMachine", "VPN", "Weather",
+		"Timer", "FastUserSwitching", "AccessibilityShortcuts", "Hearing",
+		"KeyboardBrightness", "StageManager", "AudioVideoModule",
+		"ScreenCapture", "ScreenSharing":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(it.BundleID)) {
+	case "com.apple.textinputmenuagent", "com.apple.spotlight", "com.apple.systemuiserver":
+		return true
+	}
+	return false
+}
+
+// IsPhantomMenuItem reports whether it is a phantom / hidden-process / self status window
+// that must never appear in Tuck's managed menu bar zones.
+func IsPhantomMenuItem(it LiveMenuItem, snap LiveSnapshot) bool {
+	if IsTuckOwnItem(it) {
+		return true
+	}
+	if IsHelperProcessIdentity(it.BundleID) ||
+		IsHelperProcessIdentity(it.Title) ||
+		IsHelperProcessIdentity(it.Owner) ||
+		IsHelperProcessIdentity(it.AppName) {
+		return true
+	}
+	// Ordered-out / hidden window sitting on the visible side of an on-screen separator
+	// while the menu bar is NOT auto-hidden is never a real visible icon.
+	if !snap.MenuBarAutoHide && snap.SeparatorFound && snap.SeparatorOnScreen &&
+		!it.OnScreen && it.X >= snap.SeparatorX-2 {
+		return true
+	}
+	return false
+}
+
+// FilterPhantomMenuItems removes phantom/hidden-process/empty-on-screen ghost windows first,
+// then deduplicates overlapping windows occupying the same (X, Width) slot using pixel/AX
+// evidence and breaking ties in favor of the higher (newer) WindowID.
+func FilterPhantomMenuItems(items []LiveMenuItem, snap LiveSnapshot, emptyOnScreenWIDs map[uint32]bool) []LiveMenuItem {
+	if len(items) == 0 {
+		return nil
+	}
+	filtered := make([]LiveMenuItem, 0, len(items))
+	for _, it := range items {
+		if IsPhantomMenuItem(it, snap) {
+			continue
+		}
+		// Verified blank on-screen window under Screen Recording permission: draws zero visible
+		// pixels on the actual menu bar, so omit it unless it is a known macOS system widget.
+		if snap.ScreenCaptureAccess && it.OnScreen && it.WindowID != 0 &&
+			emptyOnScreenWIDs[it.WindowID] && !it.HasRealPixels && !IsKnownSystemMenuItem(it) {
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	if len(filtered) <= 1 {
+		return filtered
+	}
+
+	// Deduplicate overlapping windows at the exact same (X, Width) slot within 2pt.
+	// Priority: real pixels > on-screen > resolved non-Control-Center app > known system widget > higher WindowID.
+	itemQuality := func(it LiveMenuItem) int {
+		score := 0
+		if it.HasRealPixels {
+			score += 200
+		}
+		if it.OnScreen {
+			score += 100
+		}
+		bid := strings.ToLower(strings.TrimSpace(it.BundleID))
+		if bid != "" && bid != "com.apple.controlcenter" {
+			score += 50
+		} else {
+			app := strings.ToLower(strings.TrimSpace(it.AppName))
+			if app != "" && app != "control center" {
+				score += 50
+			}
+		}
+		if IsKnownSystemMenuItem(it) {
+			score += 25
+		}
+		return score
+	}
+	betterSlotCandidate := func(cand, prev LiveMenuItem) bool {
+		cq, pq := itemQuality(cand), itemQuality(prev)
+		if cq != pq {
+			return cq > pq
+		}
+		return cand.WindowID > prev.WindowID
+	}
+
+	out := make([]LiveMenuItem, 0, len(filtered))
+	for _, it := range filtered {
+		if len(out) > 0 && it.Width > 0 {
+			prev := out[len(out)-1]
+			if prev.Width > 0 && absInt(it.X-prev.X) <= 2 && absInt(it.Width-prev.Width) <= 2 {
+				if betterSlotCandidate(it, prev) {
+					out[len(out)-1] = it
+				}
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 // IsMoveIntentAlreadySatisfied reports whether the item is already physically in the
 // requested target section and, when an anchor is specified, already immediately adjacent
 // to that anchor on the requested side. Callers skip spacer expansion and Cmd+Drag when true.

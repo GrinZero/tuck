@@ -84,6 +84,7 @@ func (darwinNativeBackend) CaptureIcons(windowIDs []uint32) (IconCaptureResult, 
 		Icons               map[string]struct {
 			PNGB64        string `json:"png_b64"`
 			HasRealPixels bool   `json:"has_real_pixels"`
+			EmptyOnScreen bool   `json:"empty_on_screen"`
 			Source        string `json:"source"`
 		} `json:"icons"`
 	}
@@ -95,7 +96,7 @@ func (darwinNativeBackend) CaptureIcons(windowIDs []uint32) (IconCaptureResult, 
 		Icons:               make(map[uint32]CapturedIcon, len(resp.Icons)),
 	}
 	for k, v := range resp.Icons {
-		id, err := strconv.ParseUint(k, 10, 32);
+		id, err := strconv.ParseUint(k, 10, 32)
 		if err != nil || id == 0 {
 			continue
 		}
@@ -108,6 +109,7 @@ func (darwinNativeBackend) CaptureIcons(windowIDs []uint32) (IconCaptureResult, 
 		res.Icons[uint32(id)] = CapturedIcon{
 			PNGData:       pngBytes,
 			HasRealPixels: v.HasRealPixels,
+			EmptyOnScreen: v.EmptyOnScreen,
 			Source:        v.Source,
 		}
 	}

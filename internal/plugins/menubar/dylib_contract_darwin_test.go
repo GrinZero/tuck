@@ -4,6 +4,9 @@ package menubar_test
 
 import (
 	"encoding/json"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
@@ -25,7 +28,7 @@ func assertJSONKeysAreBooleans(t *testing.T, context string, raw map[string]any,
 
 // TestLiveDylibMenuBarJSONContractUnmarshal executes the real compiled libtuck_sys.dylib
 // read-only JSON probes and verifies every boolean field serializes as a real JSON bool
-// (never 0/1 int) and unmarshals cleanly into Tuck's Go structs.
+// (never 0/1 int) and unmarshals cleanly into Tuck's Go structs, including real live WID capture.
 func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 	// 1. Live geometry snapshot (catches Objective-C @(a || b) -> int 0/1 regression on conflict_detected).
 	rawGeom, err := sysbridge.MenuBarProbeGeometryJSON()
@@ -69,9 +72,19 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawGeom), &snap); err != nil {
 		t.Fatalf("json.Unmarshal into LiveSnapshot failed: %v\nraw=%s", err, rawGeom)
 	}
+	for _, it := range snap.Items {
+		if menubar.IsHelperProcessIdentity(it.BundleID) ||
+			menubar.IsHelperProcessIdentity(it.Title) ||
+			menubar.IsHelperProcessIdentity(it.Owner) {
+			t.Errorf("live geometry probe leaked background helper process: %+v", it)
+		}
+		if menubar.IsTuckOwnItem(it) {
+			t.Errorf("live geometry probe leaked Tuck own status item: %+v", it)
+		}
+	}
 
 	// 2. Live read-only AX identity resolver JSON contract.
-	rawAX, err := sysbridge.MenuBarResolveAXJSON(200)
+	rawAX, err := sysbridge.MenuBarResolveAXJSON(600)
 	if err != nil {
 		t.Fatalf("MenuBarResolveAXJSON failed: %v", err)
 	}
@@ -88,8 +101,25 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 		t.Fatalf("json.Unmarshal resolve_ax failed: %v\nraw=%s", err, rawAX)
 	}
 
-	// 3. Live icon capture contract (empty list = zero pixel capture, verifies envelope bools).
-	rawCap, err := sysbridge.MenuBarCaptureIconsJSON("")
+	// 3. Live icon capture contract with REAL live WIDs + a bogus nonexistent WID (999999999)
+	// verifying that every icon entry serializes real JSON bools AND a NULL CGWindowListCreateImage
+	// capture failure NEVER sets empty_on_screen=true.
+	reqWIDs := make([]string, 0, len(snap.Items)+1)
+	onScreenWIDs := make(map[string]bool)
+	for _, it := range snap.Items {
+		if it.WindowID == 0 {
+			continue
+		}
+		s := strconv.FormatUint(uint64(it.WindowID), 10)
+		reqWIDs = append(reqWIDs, s)
+		if it.OnScreen {
+			onScreenWIDs[s] = true
+		}
+	}
+	const bogusWID = "999999999"
+	reqWIDs = append(reqWIDs, bogusWID)
+
+	rawCap, err := sysbridge.MenuBarCaptureIconsJSON(strings.Join(reqWIDs, ","))
 	if err != nil {
 		t.Fatalf("MenuBarCaptureIconsJSON failed: %v", err)
 	}
@@ -103,16 +133,104 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 		Icons               map[string]struct {
 			PNGB64        string `json:"png_b64"`
 			HasRealPixels bool   `json:"has_real_pixels"`
+			EmptyOnScreen bool   `json:"empty_on_screen"`
 			Source        string `json:"source"`
 		} `json:"icons"`
 	}
 	if err := json.Unmarshal([]byte(rawCap), &capResp); err != nil {
 		t.Fatalf("json.Unmarshal capture_icons failed: %v\nraw=%s", err, rawCap)
 	}
+	if iconsMap, ok := genericCap["icons"].(map[string]any); ok {
+		if len(iconsMap) == 0 {
+			t.Fatalf("capture_icons returned empty icons map for non-empty WIDs %v", reqWIDs)
+		}
+		for wid, v := range iconsMap {
+			if m, ok := v.(map[string]any); ok {
+				assertJSONKeysAreBooleans(t, "capture_icons.icons["+wid+"]", m, []string{"has_real_pixels", "empty_on_screen"})
+			}
+		}
+	}
+	if bogus, ok := capResp.Icons[bogusWID]; !ok {
+		t.Fatalf("capture_icons missing entry for bogus WID %s", bogusWID)
+	} else if bogus.EmptyOnScreen {
+		t.Fatalf("P1-1 regression: failed NULL capture for nonexistent WID %s must NOT set empty_on_screen=true: %+v", bogusWID, bogus)
+	}
+	if capResp.ScreenCaptureAccess {
+		for wid := range onScreenWIDs {
+			ic, ok := capResp.Icons[wid]
+			if !ok {
+				t.Errorf("capture_icons missing entry for live on-screen WID %s", wid)
+				continue
+			}
+			if ic.EmptyOnScreen {
+				t.Errorf("live real on-screen menu bar icon WID %s unexpectedly flagged empty_on_screen=true: %+v", wid, ic)
+			}
+		}
+	}
 
 	// 4. Read-only user idle timer contract (must never touch cursor or return negative duration).
 	idleMs := sysbridge.MenuBarUserIdleMs()
 	if idleMs < 0 {
 		t.Fatalf("MenuBarUserIdleMs returned negative value %d", idleMs)
+	}
+}
+
+// TestLiveDylibNativePhantomFilterRules directly verifies the compiled ObjC production helpers
+// in libtuck_sys.dylib for P1-1 (NULL vs verified transparent vs opaque CGImage),
+// P1-2 (Electron/XPC helpers blocked while legitimate com.vpn.helper preserved), and
+// P1-3 (same-slot on-screen candidates both retained before AX/pixel evidence).
+func TestLiveDylibNativePhantomFilterRules(t *testing.T) {
+	raw, err := sysbridge.MenuBarVerifyPhantomRulesJSON()
+	if err != nil {
+		t.Fatalf("MenuBarVerifyPhantomRulesJSON failed: %v", err)
+	}
+	var res struct {
+		NullPNGPresent         bool            `json:"null_png_present"`
+		NullMarkedEmpty        bool            `json:"null_marked_empty"`
+		TransparentPNGPresent  bool            `json:"transparent_png_present"`
+		TransparentMarkedEmpty bool            `json:"transparent_marked_empty"`
+		OpaquePNGPresent       bool            `json:"opaque_png_present"`
+		OpaqueMarkedEmpty      bool            `json:"opaque_marked_empty"`
+		HelperChecks           map[string]bool `json:"helper_checks"`
+		SameSlotBothOnWIDs     []uint32        `json:"same_slot_both_on_wids"`
+		SameSlotMixedWIDs      []uint32        `json:"same_slot_mixed_wids"`
+	}
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("unmarshal native phantom rules JSON failed: %v\nraw=%s", err, raw)
+	}
+
+	// P1-1 checks
+	if res.NullPNGPresent || res.NullMarkedEmpty {
+		t.Fatalf("P1-1: NULL CGImage must produce png=false, empty=false; got png=%v empty=%v", res.NullPNGPresent, res.NullMarkedEmpty)
+	}
+	if res.TransparentPNGPresent || !res.TransparentMarkedEmpty {
+		t.Fatalf("P1-1: verified 32x32 transparent CGImage must produce png=false, empty=true; got png=%v empty=%v", res.TransparentPNGPresent, res.TransparentMarkedEmpty)
+	}
+	if !res.OpaquePNGPresent || res.OpaqueMarkedEmpty {
+		t.Fatalf("P1-1: opaque 32x32 CGImage must produce png=true, empty=false; got png=%v empty=%v", res.OpaquePNGPresent, res.OpaqueMarkedEmpty)
+	}
+
+	// P1-2 checks
+	wantHelpers := map[string]bool{
+		"electron_lark_helper":       true,
+		"electron_lark_renderer":     true,
+		"helper_network":             true,
+		"safari_autofill_helper":     true,
+		"xpc_service":                true,
+		"vpn_helper_blocked":         false,
+		"onepassword_helper_blocked": false,
+	}
+	for k, want := range wantHelpers {
+		if got := res.HelperChecks[k]; got != want {
+			t.Errorf("P1-2: native helper check %q = %v, want %v (all=%+v)", k, got, want, res.HelperChecks)
+		}
+	}
+
+	// P1-3 checks
+	if !slices.Equal(res.SameSlotBothOnWIDs, []uint32{100, 500}) {
+		t.Fatalf("P1-3: native geometry overlap filter must retain both same-slot on-screen candidates [100 500], got %v", res.SameSlotBothOnWIDs)
+	}
+	if !slices.Equal(res.SameSlotMixedWIDs, []uint32{501}) {
+		t.Fatalf("P1-3: native geometry overlap filter must drop off-screen shadow overlapping on-screen window [501], got %v", res.SameSlotMixedWIDs)
 	}
 }

@@ -56,6 +56,7 @@ var (
 	fnMenuBarClearAXCache  func()
 	fnMenuBarCaptureIcons  func(widsCSV string) uintptr
 	fnMenuBarClearIcons    func()
+	fnMenuBarVerifyRules   func() uintptr
 	fnMenuBarWaitEventJSON func(timeoutMs int32) uintptr
 	fnMenuBarWakeEvents    func()
 	fnMenuBarTrigSeq       func() uint64
@@ -170,6 +171,7 @@ func ensureLoaded() error {
 			{&fnMenuBarClearAXCache, "tuck_menubar_clear_ax_cache", false},
 			{&fnMenuBarCaptureIcons, "tuck_menubar_capture_icons_json", true},
 			{&fnMenuBarClearIcons, "tuck_menubar_clear_icon_cache", false},
+			{&fnMenuBarVerifyRules, "tuck_menubar_verify_phantom_rules_json", false},
 			{&fnMenuBarWaitEventJSON, "tuck_menubar_wait_event_json", true},
 			{&fnMenuBarWakeEvents, "tuck_menubar_wake_events", false},
 			{&fnMenuBarTrigSeq, "tuck_menubar_trigger_seq", true},
@@ -376,6 +378,18 @@ func MenuBarClearIconCache() {
 		return
 	}
 	fnMenuBarClearIcons()
+}
+
+// MenuBarVerifyPhantomRulesJSON runs pure read-only native self-tests against the compiled
+// ObjC pixel-transparency classifier, helper-identifier filter, and same-slot overlap filter.
+func MenuBarVerifyPhantomRulesJSON() (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	if fnMenuBarVerifyRules == nil {
+		return "", fmt.Errorf("tuck_menubar_verify_phantom_rules_json symbol unavailable")
+	}
+	return cstrToGoAndFree(fnMenuBarVerifyRules()), nil
 }
 
 func MenuBarWaitEventJSON(timeoutMs int) (string, error) {
