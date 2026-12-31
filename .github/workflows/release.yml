@@ -62,7 +62,7 @@ jobs:
             echo "TMPDIR=$TUCK_REL_TMP_DIR"
           } >> "$GITHUB_ENV"
 
-      - name: Verify runner toolchain
+      - name: Verify runner toolchain and ensure nsgo CLI
         shell: bash
         run: |
           set -euo pipefail
@@ -72,7 +72,7 @@ jobs:
           echo "PATH   : $PATH"
 
           MISSING=()
-          for tool in clang go nsgo codesign hdiutil ditto plutil gh; do
+          for tool in clang go codesign hdiutil ditto plutil gh; do
             if ! command -v "$tool" >/dev/null 2>&1; then
               MISSING+=("$tool")
             fi
@@ -84,9 +84,26 @@ jobs:
           fi
 
           clang --version | head -n 2
-          go version
-          nsgo version
+          echo "Host Go: $(go version)"
           gh --version | head -n 1
+
+          GO_MOD_VER="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)"
+          NSGO_VER="$(awk '/github\.com\/nsgo-dev\/nsgo[[:space:]]/ { print $2; exit }' go.mod)"
+          GO_TOOLCHAIN="go${GO_MOD_VER}"
+          echo "GOTOOLCHAIN=$GO_TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "Active Go (${GO_TOOLCHAIN}): $(GOTOOLCHAIN="$GO_TOOLCHAIN" go version)"
+
+          TUCK_REL_BIN_DIR="$RUNNER_TEMP/tuck-bin"
+          rm -rf "$TUCK_REL_BIN_DIR"
+          mkdir -p "$TUCK_REL_BIN_DIR"
+          if ! command -v nsgo >/dev/null 2>&1; then
+            echo "nsgo CLI not found on runner PATH; installing github.com/nsgo-dev/nsgo/cmd/nsgo@${NSGO_VER} into $TUCK_REL_BIN_DIR"
+            GOBIN="$TUCK_REL_BIN_DIR" GOTOOLCHAIN="$GO_TOOLCHAIN" go install "github.com/nsgo-dev/nsgo/cmd/nsgo@${NSGO_VER}"
+            echo "$TUCK_REL_BIN_DIR" >> "$GITHUB_PATH"
+            "$TUCK_REL_BIN_DIR/nsgo" version
+          else
+            nsgo version
+          fi
 
       - name: Resolve release metadata
         id: meta
@@ -417,4 +434,4 @@ jobs:
             security delete-keychain "$TEMP_KEYCHAIN" || true
           fi
 
-          rm -rf dist plugins/*/lib "$RUNNER_TEMP/tuck-config" "$RUNNER_TEMP/tuck-tmp" "$RUNNER_TEMP/tuck-signing"*
+          rm -rf dist plugins/*/lib "$RUNNER_TEMP/tuck-config" "$RUNNER_TEMP/tuck-tmp" "$RUNNER_TEMP/tuck-bin" "$RUNNER_TEMP/tuck-signing"*
