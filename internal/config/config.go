@@ -836,7 +836,8 @@ func SaveAtomic(path string, cfg AppConfig) error {
 }
 
 // SaveAtomicAndMark serializes cfg once, writes it atomically to path, and marks watcher
-// with the exact written bytes (zero duplicate serialization, zero shared-map iteration race).
+// with the exact written bytes under Watcher.ioMu so host self-saves never race Watcher.checkOnce
+// while keeping only the single latest saved hash (external reverts to older content always reload).
 func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
 	data, err := MarshalAtomic(cfg)
 	if err != nil {
@@ -849,20 +850,21 @@ func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
-	// Record the exact payload hash before atomic rename so kqueue wakeups immediately recognize
-	// this host-initiated save without racing MarkSaved.
 	if w != nil {
-		w.MarkSavedBytes(data)
+		w.ioMu.Lock()
+		defer w.ioMu.Unlock()
+		w.markSavedBytesLocked(data)
+		if err := os.Rename(tmp, path); err != nil {
+			_ = os.Remove(tmp)
+			w.resyncFromDiskLocked()
+			return fmt.Errorf("rename config: %w", err)
+		}
+		w.recordStatFromDiskLocked()
+		return nil
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		if w != nil {
-			w.resyncFromDisk()
-		}
 		return fmt.Errorf("rename config: %w", err)
-	}
-	if w != nil {
-		w.recordStatFromDisk()
 	}
 	return nil
 }
@@ -875,16 +877,19 @@ type Watcher struct {
 	onChange func(AppConfig)
 	onError  func(error)
 
-	mu          sync.Mutex
-	lastHash    [32]byte
-	hasHash     bool
-	recentSaved map[[32]byte]time.Time
-	lastSize    int64
-	lastMtime   int64
-	hasStat     bool
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	wakeFn      func()
+	// ioMu serializes host SaveAtomicAndMark rename + hash/stat updates against checkOnce reads
+	// so only the single latest hash is needed for self-save deduplication.
+	ioMu      sync.Mutex
+	lastHash  [32]byte
+	hasHash   bool
+	lastSize  int64
+	lastMtime int64
+	hasStat   bool
+
+	wakeMu sync.Mutex
+	wakeFn func()
+	stopCh chan struct{}
+	doneCh chan struct{}
 }
 
 // NewWatcher creates a hot-reload watcher for path.
@@ -893,13 +898,12 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 		interval = 400 * time.Millisecond
 	}
 	w := &Watcher{
-		path:        path,
-		interval:    interval,
-		onChange:    onChange,
-		onError:     onError,
-		recentSaved: make(map[[32]byte]time.Time),
-		stopCh:      make(chan struct{}),
-		doneCh:      make(chan struct{}),
+		path:     path,
+		interval: interval,
+		onChange: onChange,
+		onError:  onError,
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
 	}
 	if info, err := os.Stat(path); err == nil {
 		w.lastSize = info.Size()
@@ -913,54 +917,37 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 	return w
 }
 
-const recentSavedSelfSaveTTL = 2 * time.Second
+func (w *Watcher) markSavedBytesLocked(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	w.lastHash = sha256.Sum256(raw)
+	w.hasHash = true
+}
 
-// MarkSavedBytes records the hash of exact host-serialized bytes without re-marshaling or disk reads.
+// MarkSavedBytes records the single latest hash of host-serialized bytes without re-marshaling or disk reads.
 func (w *Watcher) MarkSavedBytes(raw []byte) {
 	if w == nil || len(raw) == 0 {
 		return
 	}
-	sum := sha256.Sum256(raw)
-	now := time.Now()
-	w.mu.Lock()
-	w.lastHash = sum
-	w.hasHash = true
-	if w.recentSaved == nil {
-		w.recentSaved = make(map[[32]byte]time.Time)
-	}
-	for k, ts := range w.recentSaved {
-		if now.Sub(ts) > recentSavedSelfSaveTTL {
-			delete(w.recentSaved, k)
-		}
-	}
-	w.recentSaved[sum] = now
-	w.mu.Unlock()
+	w.ioMu.Lock()
+	w.markSavedBytesLocked(raw)
+	w.ioMu.Unlock()
 }
 
-func (w *Watcher) recordStatFromDisk() {
-	if w == nil {
-		return
-	}
+func (w *Watcher) recordStatFromDiskLocked() {
 	if info, err := os.Stat(w.path); err == nil {
-		w.mu.Lock()
 		w.lastSize = info.Size()
 		w.lastMtime = info.ModTime().UnixNano()
 		w.hasStat = true
-		w.mu.Unlock()
 	}
 }
 
-func (w *Watcher) resyncFromDisk() {
-	if w == nil {
-		return
-	}
+func (w *Watcher) resyncFromDiskLocked() {
 	if raw, err := os.ReadFile(w.path); err == nil {
-		sum := sha256.Sum256(raw)
-		w.mu.Lock()
-		w.lastHash = sum
+		w.lastHash = sha256.Sum256(raw)
 		w.hasHash = true
-		w.mu.Unlock()
-		w.recordStatFromDisk()
+		w.recordStatFromDiskLocked()
 	}
 }
 
@@ -970,12 +957,15 @@ func (w *Watcher) MarkSaved(cfg AppConfig) {
 	if w == nil {
 		return
 	}
-	if data, err := MarshalAtomic(cfg); err == nil {
-		w.MarkSavedBytes(data)
-		w.recordStatFromDisk()
+	data, err := MarshalAtomic(cfg)
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
+	if err == nil {
+		w.markSavedBytesLocked(data)
+		w.recordStatFromDiskLocked()
 		return
 	}
-	w.resyncFromDisk()
+	w.resyncFromDiskLocked()
 }
 
 // Start begins watching in a background goroutine.
@@ -1000,33 +990,25 @@ func (w *Watcher) watchLoopPoll() {
 }
 
 func (w *Watcher) checkOnce(forceRead bool) {
+	w.ioMu.Lock()
 	info, err := os.Stat(w.path)
 	if err != nil {
+		w.ioMu.Unlock()
 		return
 	}
 	size := info.Size()
 	mtime := info.ModTime().UnixNano()
-	if !forceRead {
-		w.mu.Lock()
-		sameStat := w.hasStat && size == w.lastSize && mtime == w.lastMtime
-		w.mu.Unlock()
-		if sameStat {
-			return
-		}
+	if !forceRead && w.hasStat && size == w.lastSize && mtime == w.lastMtime {
+		w.ioMu.Unlock()
+		return
 	}
 	raw, err := os.ReadFile(w.path)
 	if err != nil {
+		w.ioMu.Unlock()
 		return
 	}
 	sum := sha256.Sum256(raw)
-	now := time.Now()
-	w.mu.Lock()
 	unchanged := w.hasHash && sum == w.lastHash
-	if !unchanged && len(w.recentSaved) > 0 {
-		if ts, ok := w.recentSaved[sum]; ok && now.Sub(ts) <= recentSavedSelfSaveTTL {
-			unchanged = true
-		}
-	}
 	w.lastSize = size
 	w.lastMtime = mtime
 	w.hasStat = true
@@ -1034,7 +1016,7 @@ func (w *Watcher) checkOnce(forceRead bool) {
 		w.lastHash = sum
 		w.hasHash = true
 	}
-	w.mu.Unlock()
+	w.ioMu.Unlock()
 	if unchanged {
 		return
 	}
@@ -1060,9 +1042,9 @@ func (w *Watcher) Stop() {
 	default:
 		close(w.stopCh)
 	}
-	w.mu.Lock()
+	w.wakeMu.Lock()
 	wake := w.wakeFn
-	w.mu.Unlock()
+	w.wakeMu.Unlock()
 	if wake != nil {
 		wake()
 	}

@@ -17,4 +17,4 @@ targets:
   macos_arm64:
     path: lib/macos-arm64/libmouse_dpi.dylib
     format: dylib
-    sha256: "5a0f9f16094c1240f5a4cfcf0beb62d380874be431eb5aa8d048f4af294f6f0e"
+    sha256: "c55da0d7e2f3eeff218527336bdd23dcca5fc77107f71d7704ff1a00b95bb3ff"

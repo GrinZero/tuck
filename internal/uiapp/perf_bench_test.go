@@ -6,12 +6,14 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nativeext"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 
 	"github.com/pocketlake/tuck/assets"
+	"github.com/pocketlake/tuck/internal/config"
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/safety"
 	"github.com/pocketlake/tuck/internal/uiapp"
@@ -184,5 +186,76 @@ func TestSignalComparatorsSuppressNoopFanoutAndDeliverRealChanges(t *testing.T) 
 	app.Settle()
 	if mbRuns.Load() != mbBase+1 {
 		t.Fatalf("expected real MenuBarStatus change to trigger effect once, got %d->%d", mbBase, mbRuns.Load())
+	}
+}
+
+// Regression test for Round-2 P1 #1:
+// A pending debounced snapshot queued before an immediate save (e.g. StopKeepAwake)
+// MUST be cancelled/superseded so it can NEVER flush later and overwrite newer disk state.
+func TestImmediateSaveSupersedesPendingDebouncedSnapshot(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	fb := &uiFakeMenuBarBackend{
+		snap: menubar.LiveSnapshot{
+			DisplayID:            1,
+			ScreenCaptureAccess:  true,
+			AccessibilityTrusted: true,
+			SeparatorFound:       true,
+			SeparatorX:           1020,
+			SeparatorWidth:       26,
+			SeparatorOnScreen:    true,
+			SpacerFound:          true,
+			SpacerX:              1004,
+			SpacerWidth:          16,
+			SpacerOrderValid:     true,
+		},
+	}
+
+	var ctrl *uiapp.Controller
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+			ConfigPath:        cfgPath,
+			PluginDirs:        []string{pluginsDir},
+			SkipTray:          true,
+			SaveDebounce:      80 * time.Millisecond,
+			InitialAppearance: core.AppearanceDark,
+			MenuBarBackend:    fb,
+			ConflictStatus:    safety.ConflictDaemonStatus{Detected: true},
+		})
+		return core.Text{Content: "debounce-order-test"}
+	}, nsgotest.Size(400, 300))
+
+	// 1. Start KeepAwake (immediate save: KeepAwake.Enabled = true).
+	app.PostTest(func() {
+		ctrl.StartKeepAwakeDuration(15)
+	})
+	app.Settle()
+
+	// 2. Queue a debounced MenuBar update capturing KeepAwake.Enabled = true (flushes in 80ms),
+	// then immediately StopKeepAwake (immediate save: KeepAwake.Enabled = false).
+	app.PostTest(func() {
+		ctrl.SetMenuBarSeparatorStyle("dots")
+		ctrl.StopKeepAwake()
+	})
+	app.Settle()
+
+	// 3. Wait well beyond the 80ms debounce window; stale snapshot MUST NOT overwrite KeepAwake.Enabled=false.
+	time.Sleep(180 * time.Millisecond)
+
+	loaded, err := config.EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad(%s): %v", cfgPath, err)
+	}
+	if loaded.KeepAwake().Enabled {
+		t.Fatalf("stale debounced snapshot overwrote StopKeepAwake: persisted KeepAwake.Enabled=true, want false")
+	}
+	if loaded.MenuBar().SeparatorStyle != "dots" {
+		t.Fatalf("immediate save lost prior MenuBar update: SeparatorStyle=%q, want dots", loaded.MenuBar().SeparatorStyle)
 	}
 }

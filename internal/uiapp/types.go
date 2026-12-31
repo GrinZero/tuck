@@ -77,6 +77,7 @@ type LaunchOptions struct {
 	AppBundlePath       string                                                                                             // Optional override for draggable .app bundle path in tests/previews
 	AppRevealer         func(path string)                                                                                  // Optional test hook overriding Reveal-in-Finder click fallback
 	OnOpenMainReady     func(func())                                                                                       // Registers the unified openMain callback with main.go IPC
+	SaveDebounce        time.Duration                                                                                      // Optional override for config save debounce window (defaults to 220ms when !SkipTray)
 }
 
 // DPIRestoreTiming configures settle & retry/backoff delays for DPI reconnect auto-restore.

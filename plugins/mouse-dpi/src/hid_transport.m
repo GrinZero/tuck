@@ -487,7 +487,7 @@ static void md_caps_cache_store(
     uint16_t default_dpi,
     uint16_t cur_dpi
 ) {
-    if (!key || key[0] == '\0' || !caps) return;
+    if (!key || key[0] == '\0' || !hidpp20_caps_valid(caps)) return;
     pthread_mutex_lock(&g_caps_cache_lock);
     md_dpi_caps_cache_entry_t *slot = NULL;
     for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
@@ -535,6 +535,103 @@ static void md_caps_cache_clear_all(void) {
         g_dpi_caps_cache[i].valid = false;
     }
     pthread_mutex_unlock(&g_caps_cache_lock);
+}
+
+/* Finalizes direct-device capability cache state after a DPI write attempt:
+ * ONLY updates cache when readback verification succeeded and caps are valid;
+ * otherwise explicitly evicts the entry so failed re-probes never poison cache. */
+static void md_caps_cache_finalize_write(
+    BOOL allow_cache,
+    const char *cache_key,
+    BOOL readback_verified,
+    uint8_t feat_idx,
+    uint8_t feat_ver,
+    bool onboard_profiles,
+    const hidpp_dpi_caps_t *caps,
+    uint16_t default_dpi,
+    uint16_t current_dpi
+) {
+    if (!allow_cache || !cache_key || cache_key[0] == '\0') {
+        return;
+    }
+    if (readback_verified && hidpp20_caps_valid(caps)) {
+        md_caps_cache_store(cache_key, feat_idx, feat_ver, onboard_profiles, caps, default_dpi, current_dpi);
+    } else {
+        md_caps_cache_evict(cache_key);
+    }
+}
+
+typedef struct {
+    BOOL (*reprobe)(void *ctx, uint8_t *feat_idx, uint8_t *feat_ver, BOOL *onboard_profiles,
+                    hidpp_dpi_caps_t *caps, uint16_t *cur_dpi, uint16_t *def_dpi);
+    BOOL (*write_and_readback)(void *ctx, uint8_t feat_idx, uint16_t snapped,
+                               BOOL *out_readback_parsed, uint16_t *out_verified_cur, uint16_t *out_verified_def);
+    void *ctx;
+} md_dpi_retry_ops_t;
+
+/* Shared mismatch-retry state machine (used both by md_set_hidpp_dpi and native self-test):
+ * - Evicts stale cache entry immediately.
+ * - Resets readbackParsed/readbackVerified BEFORE re-probing.
+ * - Probes into isolated temporary structs so partial/failed hidpp20_parse_dpi_list memset
+ *   can never zero or corrupt caller caps.
+ * - Commits retry state & cache ONLY when re-probe + write + readback verification ALL succeed. */
+static BOOL md_retry_set_dpi_after_mismatch(
+    const char *cache_key,
+    uint16_t requested_dpi,
+    uint8_t *io_feat_idx,
+    uint8_t *io_feat_ver,
+    BOOL *io_onboard_profiles,
+    hidpp_dpi_caps_t *io_caps,
+    uint16_t *io_cur_dpi,
+    uint16_t *io_def_dpi,
+    uint16_t *io_snapped,
+    BOOL *io_readback_parsed,
+    uint16_t *io_verified_cur,
+    uint16_t *io_verified_def,
+    const md_dpi_retry_ops_t *ops
+) {
+    md_caps_cache_evict(cache_key);
+    /* Reset prior mismatched readback state BEFORE re-probing so failed re-probe never reuses it. */
+    *io_readback_parsed = NO;
+    *io_verified_cur = 0;
+
+    uint8_t retryFeatIdx = 0;
+    uint8_t retryFeatVer = 0;
+    BOOL retryOnboard = NO;
+    hidpp_dpi_caps_t retryCaps;
+    memset(&retryCaps, 0, sizeof(retryCaps));
+    uint16_t retryCur = 0;
+    uint16_t retryDef = 0;
+
+    if (!ops || !ops->reprobe || !ops->write_and_readback) {
+        return NO;
+    }
+    if (!ops->reprobe(ops->ctx, &retryFeatIdx, &retryFeatVer, &retryOnboard, &retryCaps, &retryCur, &retryDef) ||
+        !hidpp20_caps_valid(&retryCaps)) {
+        return NO;
+    }
+
+    *io_feat_idx = retryFeatIdx;
+    *io_feat_ver = retryFeatVer;
+    *io_onboard_profiles = retryOnboard;
+    *io_caps = retryCaps;
+    *io_cur_dpi = retryCur;
+    *io_def_dpi = retryDef;
+    *io_snapped = hidpp20_snap_dpi(&retryCaps, requested_dpi);
+    *io_verified_def = retryDef;
+
+    BOOL rbParsed = NO;
+    uint16_t vCur = 0;
+    uint16_t vDef = retryDef;
+    if (!ops->write_and_readback(ops->ctx, retryFeatIdx, *io_snapped, &rbParsed, &vCur, &vDef)) {
+        *io_readback_parsed = NO;
+        *io_verified_cur = 0;
+        return NO;
+    }
+    *io_readback_parsed = rbParsed;
+    *io_verified_cur = vCur;
+    *io_verified_def = vDef;
+    return rbParsed && (vCur == *io_snapped);
 }
 
 static BOOL query_dpi_on_open_device(
@@ -999,6 +1096,75 @@ NSDictionary *md_list_hidpp_devices_result(void) {
     }
 }
 
+typedef struct {
+    IOHIDDeviceRef dev;
+    uint8_t dev_idx;
+    NSString * __strong *err;
+    NSString * __strong *rb_err;
+} md_live_retry_ctx_t;
+
+static BOOL md_live_retry_reprobe(
+    void *ctx,
+    uint8_t *feat_idx,
+    uint8_t *feat_ver,
+    BOOL *onboard_profiles,
+    hidpp_dpi_caps_t *caps,
+    uint16_t *cur_dpi,
+    uint16_t *def_dpi
+) {
+    md_live_retry_ctx_t *r = (md_live_retry_ctx_t *)ctx;
+    NSString *localErr = nil;
+    BOOL ok = query_dpi_on_open_device(r->dev, r->dev_idx, feat_idx, feat_ver, onboard_profiles, caps, cur_dpi, def_dpi, &localErr);
+    if (localErr && r->err) {
+        *(r->err) = localErr;
+    }
+    return ok;
+}
+
+static BOOL md_live_retry_write_and_readback(
+    void *ctx,
+    uint8_t feat_idx,
+    uint16_t snapped,
+    BOOL *out_readback_parsed,
+    uint16_t *out_verified_cur,
+    uint16_t *out_verified_def
+) {
+    md_live_retry_ctx_t *r = (md_live_retry_ctx_t *)ctx;
+    uint8_t setParams[3] = {
+        0x00,
+        (uint8_t)(snapped >> 8),
+        (uint8_t)(snapped & 0xFF)
+    };
+    uint8_t frame[HIDPP_LONG_LEN];
+    NSString *writeErr = nil;
+    if (!hidpp_exchange(r->dev, r->dev_idx, feat_idx, 0x03, setParams, 3, frame, &writeErr)) {
+        if (writeErr && r->err) {
+            *(r->err) = writeErr;
+        }
+        return NO;
+    }
+    uint8_t sensor0[1] = { 0x00 };
+    BOOL rbParsed = NO;
+    uint16_t vCur = 0;
+    uint16_t vDef = *out_verified_def;
+    for (int rbTry = 0; rbTry < 2; rbTry++) {
+        if (rbTry > 0) usleep(40000);
+        NSString *localRbErr = nil;
+        if (hidpp_exchange(r->dev, r->dev_idx, feat_idx, 0x02, sensor0, 1, frame, &localRbErr) &&
+            hidpp20_parse_sensor_dpi(frame, NULL, &vCur, &vDef)) {
+            rbParsed = YES;
+            if (vCur == snapped) break;
+        }
+        if (localRbErr && r->rb_err) {
+            *(r->rb_err) = localRbErr;
+        }
+    }
+    *out_readback_parsed = rbParsed;
+    *out_verified_cur = vCur;
+    *out_verified_def = vDef;
+    return YES;
+}
+
 NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi) {
     pthread_mutex_lock(&g_hid_io_lock);
     @autoreleasepool {
@@ -1195,11 +1361,23 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
         uint8_t frame[HIDPP_LONG_LEN];
         BOOL writeOK = hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err);
         if (!writeOK && usedCache) {
-            /* Cache miss/stale after sleep or topology shift: evict & retry once via full discovery. */
+            /* Cache miss/stale after sleep or topology shift: evict & retry once via isolated temps. */
             md_caps_cache_evict(cacheKey);
             usedCache = NO;
             err = nil;
-            if (query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
+            uint8_t retryFeatIdx = 0, retryFeatVer = 0;
+            BOOL retryOnboard = NO;
+            hidpp_dpi_caps_t retryCaps;
+            memset(&retryCaps, 0, sizeof(retryCaps));
+            uint16_t retryCur = 0, retryDef = 0;
+            if (query_dpi_on_open_device(chosenDev, chosenIdx, &retryFeatIdx, &retryFeatVer, &retryOnboard, &retryCaps, &retryCur, &retryDef, &err) &&
+                hidpp20_caps_valid(&retryCaps)) {
+                featIdx = retryFeatIdx;
+                featVer = retryFeatVer;
+                onboardProfiles = retryOnboard;
+                caps = retryCaps;
+                curDpi = retryCur;
+                defDpi = retryDef;
                 snapped = hidpp20_snap_dpi(&caps, requestedDpi);
                 setParams[1] = (uint8_t)(snapped >> 8);
                 setParams[2] = (uint8_t)(snapped & 0xFF);
@@ -1207,6 +1385,9 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             }
         }
         if (!writeOK) {
+            if (allowCache) {
+                md_caps_cache_evict(cacheKey);
+            }
             hidpp_session_detach(chosenDev);
             IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
             IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
@@ -1242,35 +1423,35 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
         }
 
         BOOL readbackVerified = readbackParsed && (verifiedCur == snapped);
+        uint16_t fallbackReportDpi = readbackParsed ? verifiedCur : curDpi;
         if (!readbackVerified && usedCache) {
-            /* Cached caps/range might be stale (e.g. swapped device without serial): evict, re-probe & rewrite once. */
-            md_caps_cache_evict(cacheKey);
+            /* Cached caps/range might be stale: evict, reset readbackParsed, re-probe into isolated temps & retry once. */
             usedCache = NO;
             err = nil;
-            if (query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
-                snapped = hidpp20_snap_dpi(&caps, requestedDpi);
-                setParams[1] = (uint8_t)(snapped >> 8);
-                setParams[2] = (uint8_t)(snapped & 0xFF);
-                if (hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err)) {
-                    readbackParsed = NO;
-                    verifiedCur = 0;
-                    verifiedDef = defDpi;
-                    for (int rbTry = 0; rbTry < 2; rbTry++) {
-                        if (rbTry > 0) usleep(40000);
-                        if (hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x02, sensor0, 1, frame, &rbErr) &&
-                            hidpp20_parse_sensor_dpi(frame, NULL, &verifiedCur, &verifiedDef)) {
-                            readbackParsed = YES;
-                            if (verifiedCur == snapped) break;
-                        }
-                    }
-                    readbackVerified = readbackParsed && (verifiedCur == snapped);
-                }
-            }
+            md_live_retry_ctx_t retryCtx = {
+                .dev = chosenDev,
+                .dev_idx = chosenIdx,
+                .err = &err,
+                .rb_err = &rbErr
+            };
+            md_dpi_retry_ops_t retryOps = {
+                .reprobe = md_live_retry_reprobe,
+                .write_and_readback = md_live_retry_write_and_readback,
+                .ctx = &retryCtx
+            };
+            readbackVerified = md_retry_set_dpi_after_mismatch(
+                cacheKey, requestedDpi,
+                &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi,
+                &snapped, &readbackParsed, &verifiedCur, &verifiedDef,
+                &retryOps
+            );
         }
-        uint16_t reportDpi = readbackParsed ? verifiedCur : curDpi;
-        if (allowCache && readbackParsed) {
-            md_caps_cache_store(cacheKey, featIdx, featVer, onboardProfiles ? true : false, &caps, verifiedDef, verifiedCur);
-        }
+        uint16_t reportDpi = readbackParsed ? verifiedCur : fallbackReportDpi;
+        md_caps_cache_finalize_write(
+            allowCache, cacheKey, readbackVerified,
+            featIdx, featVer, onboardProfiles ? true : false,
+            &caps, verifiedDef, verifiedCur
+        );
 
         NSMutableDictionary *devDict = build_device_dict(
             chosenDev, chosenIdx, YES, featIdx, featVer, onboardProfiles,
@@ -1585,4 +1766,136 @@ void md_monitor_stop(void) {
         CFRelease(rl);
     }
     pthread_join(th, NULL);
+}
+
+/* Pure side-effect-free self-test exercising the real capability cache & mismatch-retry state machine:
+ * 1. Rejects zeroed/invalid hidpp_dpi_caps_t in md_caps_cache_store.
+ * 2. When cached write readback mismatches and re-probe fails (after hidpp20_parse_dpi_list zeroes
+ *    out_caps on an empty payload), readbackParsed is reset, caller caps stay intact, and cache
+ *    is evicted and NEVER repopulated with stale or zeroed caps.
+ * 3. When cached write readback mismatches and re-probe succeeds but rewrite fails, cache stays evicted.
+ * 4. When cached write readback mismatches and re-probe + rewrite + readback all succeed, cache is
+ *    updated cleanly with the new validated caps. */
+typedef struct {
+    int mode; /* 0 = reprobe fails after zeroing caps, 1 = reprobe ok / write fails, 2 = reprobe+write+readback ok */
+} md_selftest_retry_ctx_t;
+
+static BOOL md_selftest_reprobe(
+    void *ctx,
+    uint8_t *feat_idx,
+    uint8_t *feat_ver,
+    BOOL *onboard_profiles,
+    hidpp_dpi_caps_t *caps,
+    uint16_t *cur_dpi,
+    uint16_t *def_dpi
+) {
+    md_selftest_retry_ctx_t *st = (md_selftest_retry_ctx_t *)ctx;
+    if (st->mode == 0) {
+        /* Simulate hidpp20_parse_dpi_list zeroing out_caps then failing on empty bytes. */
+        uint8_t empty[15] = {0};
+        (void)hidpp20_parse_dpi_list(empty, sizeof(empty), caps);
+        return NO;
+    }
+    uint8_t new_list[15] = { 0x01, 0x90, 0xE0, 0x64, 0x0F, 0xA0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; /* 400..4000 step 100 */
+    if (!hidpp20_parse_dpi_list(new_list, sizeof(new_list), caps)) {
+        return NO;
+    }
+    *feat_idx = 0x0B;
+    *feat_ver = 0x02;
+    *onboard_profiles = YES;
+    *cur_dpi = 800;
+    *def_dpi = 1000;
+    return YES;
+}
+
+static BOOL md_selftest_write_and_readback(
+    void *ctx,
+    uint8_t feat_idx,
+    uint16_t snapped,
+    BOOL *out_readback_parsed,
+    uint16_t *out_verified_cur,
+    uint16_t *out_verified_def
+) {
+    (void)feat_idx;
+    md_selftest_retry_ctx_t *st = (md_selftest_retry_ctx_t *)ctx;
+    if (st->mode == 1) {
+        return NO;
+    }
+    *out_readback_parsed = YES;
+    *out_verified_cur = snapped;
+    *out_verified_def = 1000;
+    return YES;
+}
+
+BOOL md_run_caps_cache_self_test(void) {
+    const char *testKey = "SELFTEST:046D:B027:UNIT|M575|BLE#255";
+    md_caps_cache_evict(testKey);
+
+    /* 1. Zeroed caps must be rejected by md_caps_cache_store. */
+    hidpp_dpi_caps_t zeroCaps;
+    memset(&zeroCaps, 0, sizeof(zeroCaps));
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &zeroCaps, 800, 800);
+    md_dpi_caps_cache_entry_t probe;
+    if (md_caps_cache_copy(testKey, &probe)) {
+        md_caps_cache_evict(testKey);
+        return NO;
+    }
+
+    /* Seed valid stale caps (100..2000 step 50). */
+    uint8_t old_list[15] = { 0x00, 0x64, 0xE0, 0x32, 0x07, 0xD0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    hidpp_dpi_caps_t oldCaps;
+    if (!hidpp20_parse_dpi_list(old_list, sizeof(old_list), &oldCaps)) {
+        return NO;
+    }
+
+    /* 2. Mismatched readback (readbackParsed=YES initially) + failed re-probe must NOT store stale or zeroed caps. */
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &oldCaps, 400, 400);
+    uint8_t featIdx = 0x09, featVer = 0x01;
+    BOOL onboard = NO;
+    hidpp_dpi_caps_t caps = oldCaps;
+    uint16_t curDpi = 400, defDpi = 400, snapped = 1200, vCur = 800, vDef = 400;
+    BOOL rbParsed = YES;
+    md_selftest_retry_ctx_t ctx0 = { .mode = 0 };
+    md_dpi_retry_ops_t ops0 = { .reprobe = md_selftest_reprobe, .write_and_readback = md_selftest_write_and_readback, .ctx = &ctx0 };
+    BOOL verified0 = md_retry_set_dpi_after_mismatch(
+        testKey, 1200, &featIdx, &featVer, &onboard, &caps, &curDpi, &defDpi,
+        &snapped, &rbParsed, &vCur, &vDef, &ops0
+    );
+    md_caps_cache_finalize_write(YES, testKey, verified0, featIdx, featVer, onboard ? true : false, &caps, vDef, vCur);
+    if (verified0 || rbParsed || !hidpp20_caps_valid(&caps) || md_caps_cache_copy(testKey, &probe)) {
+        md_caps_cache_evict(testKey);
+        return NO;
+    }
+
+    /* 3. Re-probe succeeds but rewrite fails -> cache must remain evicted. */
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &oldCaps, 400, 400);
+    rbParsed = YES;
+    vCur = 800;
+    md_selftest_retry_ctx_t ctx1 = { .mode = 1 };
+    md_dpi_retry_ops_t ops1 = { .reprobe = md_selftest_reprobe, .write_and_readback = md_selftest_write_and_readback, .ctx = &ctx1 };
+    BOOL verified1 = md_retry_set_dpi_after_mismatch(
+        testKey, 2400, &featIdx, &featVer, &onboard, &caps, &curDpi, &defDpi,
+        &snapped, &rbParsed, &vCur, &vDef, &ops1
+    );
+    md_caps_cache_finalize_write(YES, testKey, verified1, featIdx, featVer, onboard ? true : false, &caps, vDef, vCur);
+    if (verified1 || rbParsed || md_caps_cache_copy(testKey, &probe)) {
+        md_caps_cache_evict(testKey);
+        return NO;
+    }
+
+    /* 4. Re-probe + rewrite + readback all succeed -> cache must store new validated caps (max 4000, dpi 2400). */
+    md_caps_cache_store(testKey, 0x09, 0x01, false, &oldCaps, 400, 400);
+    rbParsed = YES;
+    vCur = 800;
+    md_selftest_retry_ctx_t ctx2 = { .mode = 2 };
+    md_dpi_retry_ops_t ops2 = { .reprobe = md_selftest_reprobe, .write_and_readback = md_selftest_write_and_readback, .ctx = &ctx2 };
+    BOOL verified2 = md_retry_set_dpi_after_mismatch(
+        testKey, 2400, &featIdx, &featVer, &onboard, &caps, &curDpi, &defDpi,
+        &snapped, &rbParsed, &vCur, &vDef, &ops2
+    );
+    md_caps_cache_finalize_write(YES, testKey, verified2, featIdx, featVer, onboard ? true : false, &caps, vDef, vCur);
+    BOOL ok = verified2 && rbParsed && md_caps_cache_copy(testKey, &probe) &&
+              probe.feat_idx == 0x0B && probe.caps.max_dpi == 4000 && probe.last_known_dpi == 2400;
+    md_caps_cache_evict(testKey);
+    return ok;
 }

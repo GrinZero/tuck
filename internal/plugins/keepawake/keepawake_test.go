@@ -206,3 +206,112 @@ func TestKeepAwakeACPluggedWhileActiveDoesNotSpuriouslyRestartAfterStop(t *testi
 		t.Fatalf("Case C: genuine battery->AC transition while inactive failed to auto-enable: %+v held=%d", p.Status(), mock.HeldCount())
 	}
 }
+
+type blockingReleasePowerBackend struct {
+	mu             sync.Mutex
+	nextID         uint32
+	held           map[uint32]string
+	acquireCount   int
+	power          keepawake.PowerInfo
+	releaseStarted chan struct{}
+	allowRelease   chan struct{}
+	releaseOnce    sync.Once
+}
+
+func (b *blockingReleasePowerBackend) Acquire(assertionType, _ string) (uint32, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextID++
+	b.acquireCount++
+	b.held[b.nextID] = assertionType
+	return b.nextID, nil
+}
+
+func (b *blockingReleasePowerBackend) Release(id uint32) error {
+	b.releaseOnce.Do(func() {
+		close(b.releaseStarted)
+		<-b.allowRelease
+	})
+	b.mu.Lock()
+	delete(b.held, id)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *blockingReleasePowerBackend) ReadPowerInfo() keepawake.PowerInfo {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.power
+}
+
+func (b *blockingReleasePowerBackend) SnapshotCounts() (held int, acquires int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.held), b.acquireCount
+}
+
+// Regression test for Round-2 P1 #3:
+// While manual Stop() is blocked inside backend.Release(), concurrent EvaluatePowerGuards()
+// ticks seeing AC plugged in MUST NOT observe !active with stale prevAC=false and restart KeepAwake.
+func TestKeepAwakeManualStopReleaseWindowNeverRestartsOnConcurrentACCheck(t *testing.T) {
+	backend := &blockingReleasePowerBackend{
+		nextID:         200,
+		held:           make(map[uint32]string),
+		power:          keepawake.PowerInfo{HasBattery: true, BatteryPercent: 85, OnACPower: false},
+		releaseStarted: make(chan struct{}),
+		allowRelease:   make(chan struct{}),
+	}
+	p := keepawake.NewWithIntervals(plugin.HostCallbacks{}, backend, 15*time.Millisecond, 10*time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	cfg := config.DefaultKeepAwakeConfig()
+	cfg.LowBatteryDisable = false
+	cfg.AutoEnableOnAC = true
+	raw, _ := json.Marshal(cfg)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	if err := p.StartDuration(15); err != nil {
+		t.Fatalf("StartDuration: %v", err)
+	}
+
+	// Plug in AC power, then immediately initiate manual Stop() which pauses inside Release().
+	backend.mu.Lock()
+	backend.power.OnACPower = true
+	backend.mu.Unlock()
+
+	stopDone := make(chan struct{})
+	go func() {
+		p.Stop("manual-during-ac-race")
+		close(stopDone)
+	}()
+
+	select {
+	case <-backend.releaseStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Stop() to enter backend.Release()")
+	}
+
+	// Hammer concurrent EvaluatePowerGuards() calls (plus fast 10ms ticker ticks) while Stop() is mid-Release.
+	var evalWG sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		evalWG.Add(1)
+		go func() {
+			defer evalWG.Done()
+			p.EvaluatePowerGuards()
+		}()
+	}
+	time.Sleep(45 * time.Millisecond)
+
+	// Allow Release() to complete and wait for Stop + concurrent checks to drain.
+	close(backend.allowRelease)
+	<-stopDone
+	evalWG.Wait()
+	time.Sleep(60 * time.Millisecond)
+
+	held, acquires := backend.SnapshotCounts()
+	if p.Status().Active || held != 0 || acquires != 1 {
+		t.Fatalf("manual Stop() was preempted by AC power guard: active=%v held=%d acquires=%d (want false, 0, 1)",
+			p.Status().Active, held, acquires)
+	}
+}

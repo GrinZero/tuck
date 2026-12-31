@@ -45,16 +45,16 @@ func (w *Watcher) watchLoop() {
 		}}
 		_, _ = syscall.Kevent(kq, trig, nil, nil)
 	}
-	w.mu.Lock()
+	w.wakeMu.Lock()
 	w.wakeFn = wake
-	w.mu.Unlock()
+	w.wakeMu.Unlock()
 	defer func() {
 		wakeMu.Lock()
 		kqOpen = false
 		wakeMu.Unlock()
-		w.mu.Lock()
+		w.wakeMu.Lock()
 		w.wakeFn = nil
-		w.mu.Unlock()
+		w.wakeMu.Unlock()
 	}()
 
 	// If Stop() was called before wakeFn was installed, exit immediately.
@@ -251,7 +251,7 @@ func (w *Watcher) watchLoop() {
 		}
 		rearmDir()
 		rearmFile()
-		force := fileEvent || dirInvalidated || (dirIno != 0 && dirIno != prevDirIno) || (fileIno != 0 && fileIno != prevFileIno)
+		force := n > 0 || fileEvent || dirInvalidated || (dirIno != 0 && dirIno != prevDirIno) || (fileIno != 0 && fileIno != prevFileIno)
 		w.checkOnce(force)
 	}
 }

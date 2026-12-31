@@ -67,7 +67,12 @@ type Plugin struct {
 	backend   PowerBackend
 	nowFn     func() time.Time
 
-	mu                  sync.Mutex
+	// opMu serializes lifecycle and power-guard transitions (StartDuration, Stop,
+	// EvaluatePowerGuards, ApplyConfig, countdown expiry) so a concurrent AC power tick
+	// can never race inside Stop() while Release() is running and spuriously restart KeepAwake.
+	// Status() and non-expiring AddMinutes() only take mu so UI reads never block on IOKit.
+	opMu sync.Mutex
+	mu   sync.Mutex
 	state               plugin.PluginState
 	cfg                 config.KeepAwakeConfig
 	active              bool
@@ -189,6 +194,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	}
 	next.Normalize()
 
+	p.opMu.Lock()
 	p.mu.Lock()
 	prev := p.cfg
 	p.cfg = next
@@ -198,16 +204,28 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 		prev.LowBatteryDisable != next.LowBatteryDisable || prev.LowBatteryThreshold != next.LowBatteryThreshold
 	p.mu.Unlock()
 
+	var (
+		reacqErr error
+		notify   bool
+		listener func(Status)
+	)
 	if needReacquire {
-		if err := p.reacquireAssertion(); err != nil {
-			return err
+		reacqErr, notify, listener = p.reacquireAssertionLocked()
+	}
+	if reacqErr == nil && needPowerEval {
+		evalNotify, evalListener := p.evaluatePowerGuardsLocked()
+		if evalNotify {
+			notify = true
+			listener = evalListener
 		}
 	}
-	if needPowerEval {
-		p.EvaluatePowerGuards()
-	}
+	p.opMu.Unlock()
+
 	p.wakeTickerLoop()
-	return nil
+	if notify && listener != nil {
+		listener(p.Status())
+	}
+	return reacqErr
 }
 
 func (p *Plugin) Invoke(method string, input []byte) ([]byte, error) {
@@ -242,17 +260,19 @@ func (p *Plugin) Invoke(method string, input []byte) ([]byte, error) {
 }
 
 func (p *Plugin) Close() error {
-	p.Stop("插件关闭，已释放电源断言")
 	activePluginsMu.Lock()
 	delete(activePlugins, p)
 	activePluginsMu.Unlock()
 
+	// Stop the background ticker goroutine first so no final EvaluatePowerGuards tick
+	// can race past Close()'s final Stop() and re-acquire an assertion.
 	select {
 	case <-p.stopCh:
 	default:
 		close(p.stopCh)
 	}
 	<-p.doneCh
+	p.Stop("插件关闭，已释放电源断言")
 	return nil
 }
 
@@ -270,6 +290,18 @@ func (p *Plugin) desiredAssertionType(cfg config.KeepAwakeConfig, pwr PowerInfo)
 
 // StartDuration activates KeepAwake for durationMinutes (0 means indefinite ∞).
 func (p *Plugin) StartDuration(durationMinutes int) error {
+	p.opMu.Lock()
+	err, notify, listener := p.startDurationLocked(durationMinutes)
+	p.opMu.Unlock()
+
+	p.wakeTickerLoop()
+	if notify && listener != nil {
+		listener(p.Status())
+	}
+	return err
+}
+
+func (p *Plugin) startDurationLocked(durationMinutes int) (error, bool, func(Status)) {
 	pwr := p.backend.ReadPowerInfo()
 
 	p.mu.Lock()
@@ -281,13 +313,12 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 		p.lowBatteryTriggered = true
 		p.lastMessage = msg
 		listener := p.onStatusChange
-		wasActive := p.active
 		p.mu.Unlock()
-		p.Stop(msg)
-		if !wasActive && listener != nil {
-			listener(p.Status())
+		_, stopListener := p.stopLocked(msg)
+		if stopListener != nil {
+			listener = stopListener
 		}
-		return nil
+		return nil, true, listener
 	}
 
 	oldID := p.assertionID
@@ -308,10 +339,7 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 		p.lastMessage = "创建 IOKit 电源断言失败：" + err.Error()
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
-		return err
+		return err, true, listener
 	}
 
 	now := p.nowFn()
@@ -338,12 +366,7 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	}
 	listener := p.onStatusChange
 	p.mu.Unlock()
-
-	p.wakeTickerLoop()
-	if listener != nil {
-		listener(p.Status())
-	}
-	return nil
+	return nil, true, listener
 }
 
 // AddMinutes extends an active timed session (or starts a new timed session if inactive).
@@ -375,6 +398,17 @@ func (p *Plugin) AddMinutes(minutes int) {
 
 // Stop releases the IOKit assertion immediately and returns to standby.
 func (p *Plugin) Stop(reason string) {
+	p.opMu.Lock()
+	wasActive, listener := p.stopLocked(reason)
+	p.opMu.Unlock()
+
+	p.wakeTickerLoop()
+	if wasActive && listener != nil {
+		listener(p.Status())
+	}
+}
+
+func (p *Plugin) stopLocked(reason string) (bool, func(Status)) {
 	p.mu.Lock()
 	oldID := p.assertionID
 	p.assertionID = 0
@@ -397,25 +431,22 @@ func (p *Plugin) Stop(reason string) {
 	if oldID != 0 {
 		_ = p.backend.Release(oldID)
 	}
-	// When AutoEnableOnAC is enabled, snapshot live AC state upon stopping so plugging in AC
-	// while active (or just before Stop/expiry) can never falsely trigger a post-stop restart.
+	// Snapshot live AC state while still holding opMu so no concurrent EvaluatePowerGuards
+	// tick can observe !active with stale prevAC=false and spuriously re-acquire an assertion.
 	if wasActive && autoAC {
 		pwr := p.backend.ReadPowerInfo()
 		p.mu.Lock()
 		p.power = pwr
 		p.mu.Unlock()
 	}
-	p.wakeTickerLoop()
-	if wasActive && listener != nil {
-		listener(p.Status())
-	}
+	return wasActive, listener
 }
 
-func (p *Plugin) reacquireAssertion() error {
+func (p *Plugin) reacquireAssertionLocked() (error, bool, func(Status)) {
 	p.mu.Lock()
 	if !p.active {
 		p.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
 	oldID := p.assertionID
 	p.assertionID = 0
@@ -429,18 +460,15 @@ func (p *Plugin) reacquireAssertion() error {
 	assertType, kind := p.desiredAssertionType(cfg, pwr)
 	id, err := p.backend.Acquire(assertType, "Tuck KeepAwake Active")
 	if err != nil {
-		p.Stop("切换电源断言失败：" + err.Error())
-		return err
+		wasActive, listener := p.stopLocked("切换电源断言失败：" + err.Error())
+		return err, wasActive, listener
 	}
 	p.mu.Lock()
 	p.assertionID = id
 	p.assertionKind = kind
 	listener := p.onStatusChange
 	p.mu.Unlock()
-	if listener != nil {
-		listener(p.Status())
-	}
-	return nil
+	return nil, true, listener
 }
 
 // StepSecond advances countdown by 1 second (called by background ticker or unit tests).
@@ -460,11 +488,43 @@ func (p *Plugin) StepSecond() {
 		return
 	}
 	p.mu.Unlock()
-	p.Stop("倒计时归零，已恢复系统休眠策略")
+
+	p.opMu.Lock()
+	p.mu.Lock()
+	shouldExpire := p.active && !p.indefinite && p.remainingSeconds <= 1
+	p.mu.Unlock()
+	var (
+		wasActive bool
+		listener  func(Status)
+	)
+	if shouldExpire {
+		wasActive, listener = p.stopLocked("倒计时归零，已恢复系统休眠策略")
+	}
+	p.opMu.Unlock()
+
+	if shouldExpire {
+		p.wakeTickerLoop()
+		if wasActive && listener != nil {
+			listener(p.Status())
+		}
+	}
 }
 
 // EvaluatePowerGuards refreshes battery/AC info and enforces low-battery stop and AC auto-enable.
 func (p *Plugin) EvaluatePowerGuards() {
+	p.opMu.Lock()
+	notify, listener := p.evaluatePowerGuardsLocked()
+	p.opMu.Unlock()
+
+	if notify {
+		p.wakeTickerLoop()
+		if listener != nil {
+			listener(p.Status())
+		}
+	}
+}
+
+func (p *Plugin) evaluatePowerGuardsLocked() (bool, func(Status)) {
 	pwr := p.backend.ReadPowerInfo()
 	p.mu.Lock()
 	prevAC := p.power.OnACPower
@@ -477,12 +537,14 @@ func (p *Plugin) EvaluatePowerGuards() {
 		p.mu.Lock()
 		p.lowBatteryTriggered = true
 		p.mu.Unlock()
-		p.Stop(fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold))
-		return
+		wasActive, listener := p.stopLocked(fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold))
+		return wasActive, listener
 	}
 	if !active && cfg.AutoEnableOnAC && pwr.OnACPower && !prevAC {
-		_ = p.StartDuration(cfg.DefaultDurationMin)
+		_, notify, listener := p.startDurationLocked(cfg.DefaultDurationMin)
+		return notify, listener
 	}
+	return false, nil
 }
 
 func (p *Plugin) wakeTickerLoop() {

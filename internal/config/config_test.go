@@ -464,3 +464,63 @@ func TestSaveAtomicAndMarkConcurrentMapSafety(t *testing.T) {
 		t.Fatalf("expected 0 self-save reloads with SaveAtomicAndMark, got %d", gotReloads)
 	}
 }
+
+// Regression test for Round-2 P1 #2:
+// After host self-saves A and then self-saves B, an immediate external edit reverting
+// config.json back to A (within milliseconds) MUST still trigger hot reload instead of
+// being swallowed by a historical self-save hash set.
+func TestWatcherReloadsExternalRevertToPriorSelfSavedContent(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfgA, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad failed: %v", err)
+	}
+
+	reloadedCh := make(chan AppConfig, 4)
+	w := NewWatcher(cfgPath, 30*time.Millisecond, func(c AppConfig) {
+		select {
+		case reloadedCh <- c:
+		default:
+		}
+	}, nil)
+	w.Start()
+	defer w.Stop()
+
+	// Host self-saves A.
+	scA := cfgA.SideChord()
+	scA.Slots.UpTap = "cmd+1"
+	cfgA.SetSideChord(scA)
+	if err := SaveAtomicAndMark(cfgPath, cfgA, w); err != nil {
+		t.Fatalf("SaveAtomicAndMark(A): %v", err)
+	}
+
+	// Host self-saves B.
+	cfgB := cfgA.Clone()
+	scB := cfgB.SideChord()
+	scB.Slots.UpTap = "cmd+2"
+	cfgB.SetSideChord(scB)
+	if err := SaveAtomicAndMark(cfgPath, cfgB, w); err != nil {
+		t.Fatalf("SaveAtomicAndMark(B): %v", err)
+	}
+
+	// Ensure neither host self-save triggered an external reload.
+	select {
+	case unexpected := <-reloadedCh:
+		t.Fatalf("unexpected self-save reload: %+v", unexpected.SideChord())
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Immediately (well inside 2s) revert config.json externally back to exact content A.
+	if err := SaveAtomic(cfgPath, cfgA); err != nil {
+		t.Fatalf("external SaveAtomic(A): %v", err)
+	}
+
+	select {
+	case updated := <-reloadedCh:
+		if got := updated.SideChord().Slots.UpTap; got != "cmd+1" {
+			t.Fatalf("external revert to A reloaded wrong UpTap=%q, want cmd+1", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watcher swallowed external revert to prior self-saved config A")
+	}
+}

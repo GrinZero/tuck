@@ -313,14 +313,15 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 			DiscreteOK       bool `json:"discrete_ok"`
 			DiscreteSnap1100 int  `json:"discrete_snap_1100"`
 			ErrorMatchOK     bool `json:"error_match_ok"`
+			CapsCacheRetryOK bool `json:"caps_cache_retry_ok"`
 		}
 		if err := json.Unmarshal(codecRaw, &codec); err != nil {
 			t.Fatalf("unmarshal test_codec: %v (raw=%s)", err, string(codecRaw))
 		}
 		if !codec.M575OK || codec.M575Snap1120 != 1100 || codec.M575Snap1130 != 1150 ||
 			codec.M575SnapLow != 100 || codec.M575SnapHigh != 2000 ||
-			!codec.DiscreteOK || codec.DiscreteSnap1100 != 1200 || !codec.ErrorMatchOK {
-			t.Fatalf("HID++ 2.0 codec self-test failed: %+v", codec)
+			!codec.DiscreteOK || codec.DiscreteSnap1100 != 1200 || !codec.ErrorMatchOK || !codec.CapsCacheRetryOK {
+			t.Fatalf("HID++ 2.0 codec & caps-cache retry self-test failed: %+v", codec)
 		}
 
 		var listRaw []byte

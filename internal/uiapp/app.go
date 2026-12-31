@@ -53,6 +53,8 @@ type Controller struct {
 	keepAwakePlugin *keepawake.Plugin
 
 	mu                 sync.Mutex
+	saveDiskMu         sync.Mutex
+	saveGen            uint64
 	dpiOpMu            sync.Mutex
 	appCfg             config.AppConfig
 	frontmostSnap      plugin.FrontmostSnapshot
@@ -552,6 +554,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			c.saveTimer.Stop()
 			c.saveTimer = nil
 		}
+		c.saveGen++
 		pendingCfg := c.pendingSaveCfg
 		c.pendingSaveCfg = nil
 		wins := make([]*core.Window, 0, len(c.pinWindows))
@@ -566,7 +569,9 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.mu.Unlock()
 
 		if pendingCfg != nil {
+			c.saveDiskMu.Lock()
 			_ = config.SaveAtomicAndMark(c.opts.ConfigPath, *pendingCfg, c.watcher)
+			c.saveDiskMu.Unlock()
 		}
 		for _, w := range wins {
 			if w != nil {
@@ -1509,7 +1514,7 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 		}
 	}
 	c.KeepAwakeConfig.Set(kc)
-	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, cfgCopy, c.watcher)
+	c.saveConfigNow(cfgCopy)
 	c.appendLog(fmt.Sprintf("已开启防休眠（%s）", keepAwakeDurationLabel(minutes)))
 }
 
@@ -1535,7 +1540,7 @@ func (c *Controller) StopKeepAwake() {
 	c.mu.Unlock()
 
 	c.KeepAwakeConfig.Set(kc)
-	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, cfgCopy, c.watcher)
+	c.saveConfigNow(cfgCopy)
 	c.appendLog("已停止防休眠并释放 IOKit 电源断言")
 }
 
@@ -1554,7 +1559,7 @@ func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig),
 		_ = c.keepAwakePlugin.ApplyConfig(raw)
 		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
 	}
-	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, cfgCopy, c.watcher)
+	c.saveConfigNow(cfgCopy)
 	c.appendLog(note)
 }
 
@@ -2505,6 +2510,13 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	prevRescue := c.appCfg.RescueHotkey
 	prevCC := c.appCfg.Capture()
 	c.appCfg = cfg.Clone()
+	// External config reload supersedes any older queued debounced save.
+	c.saveGen++
+	if c.saveTimer != nil {
+		c.saveTimer.Stop()
+		c.saveTimer = nil
+	}
+	c.pendingSaveCfg = nil
 	c.mu.Unlock()
 
 	c.LaunchHidden.Set(cfg.LaunchHidden)
@@ -2535,30 +2547,66 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appendLog("检测到配置文件变更，已自动热更新")
 }
 
-func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
-	if c.opts.SkipTray {
-		c.mu.Lock()
-		isolated := cfg.Clone()
-		c.mu.Unlock()
-		_ = config.SaveAtomicAndMark(c.opts.ConfigPath, isolated, c.watcher)
+// saveConfigNow persists cfg immediately, cancelling and superseding any older debounced
+// snapshot via a monotonic saveGen serialized under saveDiskMu so stale snapshots can never
+// overwrite newer state on disk.
+func (c *Controller) saveConfigNow(cfg config.AppConfig) {
+	c.mu.Lock()
+	c.saveGen++
+	gen := c.saveGen
+	if c.saveTimer != nil {
+		c.saveTimer.Stop()
+		c.saveTimer = nil
+	}
+	c.pendingSaveCfg = nil
+	isolated := cfg.Clone()
+	c.mu.Unlock()
+
+	c.saveDiskMu.Lock()
+	defer c.saveDiskMu.Unlock()
+	c.mu.Lock()
+	stale := c.saveGen != gen
+	c.mu.Unlock()
+	if stale {
 		return
 	}
+	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, isolated, c.watcher)
+}
+
+func (c *Controller) flushPendingSave(expectedGen uint64) {
+	c.saveDiskMu.Lock()
+	defer c.saveDiskMu.Unlock()
 	c.mu.Lock()
+	if c.saveGen != expectedGen || c.pendingSaveCfg == nil {
+		c.mu.Unlock()
+		return
+	}
+	toSave := *c.pendingSaveCfg
+	c.pendingSaveCfg = nil
+	c.saveTimer = nil
+	c.mu.Unlock()
+	_ = config.SaveAtomicAndMark(c.opts.ConfigPath, toSave, c.watcher)
+}
+
+func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
+	delay := c.opts.SaveDebounce
+	if delay <= 0 {
+		if c.opts.SkipTray {
+			c.saveConfigNow(cfg)
+			return
+		}
+		delay = 220 * time.Millisecond
+	}
+	c.mu.Lock()
+	c.saveGen++
+	gen := c.saveGen
 	isolated := cfg.Clone()
 	c.pendingSaveCfg = &isolated
 	if c.saveTimer != nil {
 		c.saveTimer.Stop()
 	}
-	c.saveTimer = time.AfterFunc(220*time.Millisecond, func() {
-		c.mu.Lock()
-		toSave := c.pendingSaveCfg
-		c.pendingSaveCfg = nil
-		c.saveTimer = nil
-		c.mu.Unlock()
-		if toSave == nil {
-			return
-		}
-		_ = config.SaveAtomicAndMark(c.opts.ConfigPath, *toSave, c.watcher)
+	c.saveTimer = time.AfterFunc(delay, func() {
+		c.flushPendingSave(gen)
 	})
 	c.mu.Unlock()
 }

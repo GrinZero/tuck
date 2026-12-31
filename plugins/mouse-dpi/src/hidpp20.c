@@ -170,6 +170,16 @@ bool hidpp20_parse_dpi_list(
     return true;
 }
 
+bool hidpp20_caps_valid(const hidpp_dpi_caps_t *caps) {
+    if (!caps) {
+        return false;
+    }
+    if (caps->is_range) {
+        return caps->min_dpi > 0 && caps->max_dpi >= caps->min_dpi && caps->step > 0;
+    }
+    return caps->discrete_count > 0 && caps->discrete_values[0] > 0;
+}
+
 uint16_t hidpp20_snap_dpi(const hidpp_dpi_caps_t *caps, uint16_t requested_dpi) {
     if (!caps) {
         return requested_dpi;
