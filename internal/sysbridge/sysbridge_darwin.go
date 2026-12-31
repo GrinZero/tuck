@@ -48,6 +48,7 @@ var (
 
 	fnMenuBarSetCtrl       func(enabled, collapsed int32, style, trigger string)
 	fnMenuBarSetCtrlV2     func(enabled, hiddenCollapsed, alwaysHiddenEnabled, alwaysHiddenCollapsed, showDragMarkers int32, style, trigger string, hoverDelayMs int32, generation uint64)
+	fnMenuBarSetSepExp     func(expanded int32)
 	fnMenuBarSanitizePos   func()
 	fnMenuBarListJSON      func() uintptr
 	fnMenuBarListJSONEx    func(includeIcons int32) uintptr
@@ -163,6 +164,7 @@ func ensureLoaded() error {
 			{&fnIOPSReadPower, "tuck_iops_read_power", true},
 			{&fnMenuBarSetCtrl, "tuck_menubar_set_controller", true},
 			{&fnMenuBarSetCtrlV2, "tuck_menubar_set_controller_v2", true},
+			{&fnMenuBarSetSepExp, "tuck_menubar_set_separator_expanded", false},
 			{&fnMenuBarSanitizePos, "tuck_menubar_sanitize_positions", false},
 			{&fnMenuBarListJSON, "tuck_menubar_list_items_json", true},
 			{&fnMenuBarListJSONEx, "tuck_menubar_list_items_json_ex", false},
@@ -327,6 +329,13 @@ func MenuBarSetControllerV2(enabled, hiddenCollapsed, alwaysHiddenEnabled, alway
 		generation,
 	)
 	return nil
+}
+
+func MenuBarSetSeparatorExpanded(expanded bool) {
+	if err := ensureLoaded(); err != nil || fnMenuBarSetSepExp == nil {
+		return
+	}
+	fnMenuBarSetSepExp(boolToInt32(expanded))
 }
 
 func MenuBarSanitizePositions() {

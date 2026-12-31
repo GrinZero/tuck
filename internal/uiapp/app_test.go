@@ -610,3 +610,42 @@ func TestThreeZoneConflictReadOnlyTuckBarAndSettingsUI(t *testing.T) {
 		}
 	})
 }
+
+func TestMenuBarSeparatorUIUsesWhaleDefaultAndTwoChoices(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	var ctrl *uiapp.Controller
+
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+			ConfigPath:        cfgPath,
+			SkipTray:          true,
+			InitialAppearance: core.AppearanceDark,
+			InitialPage:       uiapp.PageMenuBar,
+		})
+		return uiapp.SettingsRootView(cx, ctrl)
+	}, nsgotest.Size(1040, 660))
+	app.Settle()
+
+	if got := ctrl.MenuBarConfig.Get().SeparatorStyle; got != "whale" {
+		t.Fatalf("default MenuBar SeparatorStyle = %q, want whale", got)
+	}
+	if app.Find("id:menubar-sep-whale") == nil {
+		t.Fatalf("expected menubar-sep-whale button to exist on PageMenuBar")
+	}
+	if app.Find("id:menubar-sep-chevron") == nil {
+		t.Fatalf("expected menubar-sep-chevron button to exist on PageMenuBar")
+	}
+	app.WaitForGone("id:menubar-sep-dots", 50*time.Millisecond)
+
+	// Switching to chevron and back to whale works cleanly.
+	app.Press("id:menubar-sep-chevron")
+	app.Settle()
+	if got := ctrl.MenuBarConfig.Get().SeparatorStyle; got != "chevron" {
+		t.Fatalf("after clicking chevron, SeparatorStyle = %q, want chevron", got)
+	}
+	app.Press("id:menubar-sep-whale")
+	app.Settle()
+	if got := ctrl.MenuBarConfig.Get().SeparatorStyle; got != "whale" {
+		t.Fatalf("after clicking whale, SeparatorStyle = %q, want whale", got)
+	}
+}

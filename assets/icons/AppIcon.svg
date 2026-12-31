@@ -1,36 +1,160 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-<title>Tuck · Whale</title>
+<title>Tuck · Whale · Deep Fluke</title>
 <defs>
-<filter id="soft" x="-200" y="-200" width="1424" height="1424" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="6"/></filter>
-<filter id="cast" x="-200" y="-200" width="1424" height="1424" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="16"/></filter>
-<filter id="bloom" x="-200" y="-200" width="1424" height="1424" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="34"/></filter>
-<clipPath id="stage"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="#000" /></clipPath>
-<clipPath id="head"><path d="M146 985 C140 829 137 738 162 646 C201 495 320 420 512 420 C704 420 823 495 862 646 C887 738 884 829 878 985Z" fill="#000" /></clipPath>
-<radialGradient id="base" cx="0.26" cy="-0.18" r="1.2"><stop offset="0%" stop-color="#E7FAFF" stop-opacity="1"/><stop offset="36%" stop-color="#A4E9FF" stop-opacity="1"/><stop offset="68%" stop-color="#55BCFE" stop-opacity="1"/><stop offset="100%" stop-color="#2665D6" stop-opacity="1"/></radialGradient>
-<radialGradient id="coat" cx="0.25" cy="-0.14" r="1.08"><stop offset="0%" stop-color="#265680" stop-opacity="1"/><stop offset="28%" stop-color="#143455" stop-opacity="1"/><stop offset="69%" stop-color="#0B1F39" stop-opacity="1"/><stop offset="100%" stop-color="#061026" stop-opacity="1"/></radialGradient>
-<linearGradient id="trim" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#66BDE4" stop-opacity="1"/><stop offset="13%" stop-color="#387AAE" stop-opacity="1"/><stop offset="31%" stop-color="#18436B" stop-opacity="1"/><stop offset="100%" stop-color="#0C2145" stop-opacity="1"/></linearGradient>
-<linearGradient id="light" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#EDFFFF" stop-opacity="1"/><stop offset="56%" stop-color="#AAF4FF" stop-opacity="1"/><stop offset="100%" stop-color="#56CBFF" stop-opacity="1"/></linearGradient>
-<linearGradient id="bill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#FFF799" stop-opacity="1"/><stop offset="48%" stop-color="#FFC34E" stop-opacity="1"/><stop offset="100%" stop-color="#FF9337" stop-opacity="1"/></linearGradient>
-<linearGradient id="rim" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#FFFFFF" stop-opacity=".62"/><stop offset="9%" stop-color="#FFFFFF" stop-opacity=".25"/><stop offset="42%" stop-color="#FFFFFF" stop-opacity=".04"/><stop offset="85%" stop-color="#FFFFFF" stop-opacity=".025"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity=".16"/></linearGradient>
-<linearGradient id="baseShadow" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#000000" stop-opacity="0"/><stop offset="74%" stop-color="#000000" stop-opacity="0"/><stop offset="100%" stop-color="#000000" stop-opacity=".38"/></linearGradient>
+  <filter id="soft-v2D" x="-200" y="-200" width="1424" height="1424" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="6"/></filter>
+  <filter id="cast-v2D" x="-200" y="-200" width="1424" height="1424" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="16"/></filter>
+  <filter id="bloom-v2D" x="-200" y="-200" width="1424" height="1424" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="34"/></filter>
+  <clipPath id="stage-v2D"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="#000"/></clipPath>
+  <clipPath id="body-v2D"><path d="
+  M 378 960
+  C 416 804 456 644 446 534
+  C 374 504 282 486 196 446
+  C 158 428 144 402 162 378
+  C 208 318 308 272 406 298
+  C 464 314 500 356 516 408
+  C 542 350 584 298 652 276
+  C 748 244 844 276 878 326
+  C 894 350 882 376 844 398
+  C 754 450 660 482 588 524
+  C 568 634 590 796 634 960 Z
+" fill="#000"/></clipPath>
+  <!-- Exact Tuck glacial sky gradient matching Cue's cx=0.26 cy=-0.18 r=1.2 luminous stage -->
+  <radialGradient id="base-v2D" cx="0.26" cy="-0.18" r="1.2" fx="0.26" fy="-0.18">
+    <stop offset="0%" stop-color="#E7FAFF"/>
+    <stop offset="36%" stop-color="#A4E9FF"/>
+    <stop offset="68%" stop-color="#55BCFE"/>
+    <stop offset="100%" stop-color="#1E62D4"/>
+  </radialGradient>
+  <!-- Exact dark matte ocean-obsidian coat matching Cue's forest-obsidian coat -->
+  <radialGradient id="coat-v2D" cx="0.25" cy="-0.14" r="1.08" fx="0.25" fy="-0.14">
+    <stop offset="0%" stop-color="#285884"/>
+    <stop offset="28%" stop-color="#153558"/>
+    <stop offset="69%" stop-color="#0B1F3A"/>
+    <stop offset="100%" stop-color="#061026"/>
+  </radialGradient>
+  <!-- Exact inner optical rim stroke matching Cue's #trim -->
+  <linearGradient id="trim-v2D" x1="0" x2="0" y1="0" y2="1">
+    <stop offset="0%" stop-color="#76CBF0"/>
+    <stop offset="16%" stop-color="#3C7FB5"/>
+    <stop offset="38%" stop-color="#19446E"/>
+    <stop offset="100%" stop-color="#091C3B"/>
+  </linearGradient>
+  <!-- Exact glowing vertical pill eye & luminous accent gradient matching Cue's #iris -->
+  <linearGradient id="light-v2D" x1="0" x2="0" y1="0" y2="1">
+    <stop offset="0%" stop-color="#F0FFFF"/>
+    <stop offset="56%" stop-color="#B0F5FF"/>
+    <stop offset="100%" stop-color="#56CCFF"/>
+  </linearGradient>
+  <linearGradient id="belly-v2D" x1="0" x2="0" y1="0" y2="1">
+    <stop offset="0%" stop-color="#D8FAFF" stop-opacity="0.96"/>
+    <stop offset="52%" stop-color="#8AE6FF" stop-opacity="0.92"/>
+    <stop offset="100%" stop-color="#4BB8F8" stop-opacity="0.88"/>
+  </linearGradient>
+  <linearGradient id="rim-v2D" x1="0" x2="0" y1="0" y2="1">
+    <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+    <stop offset="9%" stop-color="#FFFFFF" stop-opacity="0.25"/>
+    <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    <stop offset="85%" stop-color="#FFFFFF" stop-opacity="0.025"/>
+    <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+  </linearGradient>
+  <linearGradient id="baseShadow-v2D" x1="0" x2="0" y1="0" y2="1">
+    <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+    <stop offset="74%" stop-color="#000000" stop-opacity="0"/>
+    <stop offset="100%" stop-color="#000000" stop-opacity="0.38"/>
+  </linearGradient>
+  
 </defs>
-<g filter="url(#cast)" opacity="0.19"><g transform="translate(0 16)"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="#121C27" /></g></g>
-<g filter="url(#soft)" opacity="0.14"><g transform="translate(0 4)"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="#121C27" /></g></g>
-<g clip-path="url(#stage)">
-<rect x="80" y="80" width="864" height="864" fill="url(#base)"/>
-<g filter="url(#bloom)" opacity="0.35"><g transform="translate(8 20)"><path d="M146 985 C140 829 137 738 162 646 C201 495 320 420 512 420 C704 420 823 495 862 646 C887 738 884 829 878 985Z" fill="#0E5299" /></g></g>
-<g filter="url(#soft)" opacity="0.16"><g transform="translate(2 5)"><path d="M146 985 C140 829 137 738 162 646 C201 495 320 420 512 420 C704 420 823 495 862 646 C887 738 884 829 878 985Z" fill="#0E5299" /></g></g>
-<path d="M146 985 C140 829 137 738 162 646 C201 495 320 420 512 420 C704 420 823 495 862 646 C887 738 884 829 878 985Z" fill="url(#coat)" />
-<g clip-path="url(#head)">
-<path d="M146 985 C140 829 137 738 162 646 C201 495 320 420 512 420 C704 420 823 495 862 646 C887 738 884 829 878 985Z" fill="none" stroke="url(#trim)" stroke-width="10" stroke-linejoin="round"/>
-<g filter="url(#cast)" opacity="0.2"><g transform="translate(0 0)"><path d="M146 985 C140 829 137 738 162 646 C201 495 320 420 512 420 C704 420 823 495 862 646 C887 738 884 829 878 985Z" fill="none" stroke="#50D4FF" stroke-width="19" stroke-linejoin="round"/></g></g>
-</g>
-<g filter="url(#cast)" opacity="0.13"><g transform="translate(0 0)"><rect x="315" y="548" width="98" height="174" rx="49" fill="#50D4FF"/><g transform="translate(1024 0) scale(-1 1)"><rect x="315" y="548" width="98" height="174" rx="49" fill="#50D4FF"/></g></g></g>
-<rect x="314" y="545" width="100" height="178" rx="50" fill="#090F1A"/><g transform="translate(1024 0) scale(-1 1)"><rect x="314" y="545" width="100" height="178" rx="50" fill="#090F1A"/></g>
-<rect x="315" y="548" width="98" height="174" rx="49" fill="url(#light)"/><g transform="translate(1024 0) scale(-1 1)"><rect x="315" y="548" width="98" height="174" rx="49" fill="url(#light)"/></g>
-<g filter="url(#cast)" opacity="0.22"><g transform="translate(0 6)"><path d="M497 363 C476 315 447 293 397 302 C352 310 341 252 377 230 C418 205 476 239 505 285 Q511 296 517 284 C545 228 619 184 663 228 C691 257 672 304 631 298 C588 290 549 318 527 363 Q512 392 497 363Z" fill="#0E5299" /></g></g>
-<path d="M497 363 C476 315 447 293 397 302 C352 310 341 252 377 230 C418 205 476 239 505 285 Q511 296 517 284 C545 228 619 184 663 228 C691 257 672 304 631 298 C588 290 549 318 527 363 Q512 392 497 363Z" fill="url(#coat)" />
-<path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="none" stroke="url(#baseShadow)" stroke-width="13" stroke-linejoin="round"/>
-<g transform="translate(3 3) scale(.99414)"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="none" stroke="url(#rim)" stroke-width="5" stroke-linejoin="round"/></g>
+<!-- Squircle outer drop shadows (identical to Cue) -->
+<g filter="url(#cast-v2D)" opacity="0.19"><g transform="translate(0 16)"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="#121C27"/></g></g>
+<g filter="url(#soft-v2D)" opacity="0.14"><g transform="translate(0 4)"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="#121C27"/></g></g>
+<g clip-path="url(#stage-v2D)">
+  <rect x="80" y="80" width="864" height="864" fill="url(#base-v2D)"/>
+  <!-- Character ambient cast shadows on cyan sky (identical to Cue) -->
+  <g filter="url(#bloom-v2D)" opacity="0.35"><g transform="translate(8 20)"><path d="
+  M 378 960
+  C 416 804 456 644 446 534
+  C 374 504 282 486 196 446
+  C 158 428 144 402 162 378
+  C 208 318 308 272 406 298
+  C 464 314 500 356 516 408
+  C 542 350 584 298 652 276
+  C 748 244 844 276 878 326
+  C 894 350 882 376 844 398
+  C 754 450 660 482 588 524
+  C 568 634 590 796 634 960 Z
+" fill="#0D4F96"/></g></g>
+  <g filter="url(#soft-v2D)" opacity="0.16"><g transform="translate(2 5)"><path d="
+  M 378 960
+  C 416 804 456 644 446 534
+  C 374 504 282 486 196 446
+  C 158 428 144 402 162 378
+  C 208 318 308 272 406 298
+  C 464 314 500 356 516 408
+  C 542 350 584 298 652 276
+  C 748 244 844 276 878 326
+  C 894 350 882 376 844 398
+  C 754 450 660 482 588 524
+  C 568 634 590 796 634 960 Z
+" fill="#0D4F96"/></g></g>
+  <!-- Main dark ocean-obsidian whale silhouette -->
+  <path d="
+  M 378 960
+  C 416 804 456 644 446 534
+  C 374 504 282 486 196 446
+  C 158 428 144 402 162 378
+  C 208 318 308 272 406 298
+  C 464 314 500 356 516 408
+  C 542 350 584 298 652 276
+  C 748 244 844 276 878 326
+  C 894 350 882 376 844 398
+  C 754 450 660 482 588 524
+  C 568 634 590 796 634 960 Z
+" fill="url(#coat-v2D)"/>
+  <!-- Clipped inner optical rim + belly/detail layers -->
+  <g clip-path="url(#body-v2D)">
+    
+    <!-- Subtle inner optical ridge echoing Cue's sculptural shading -->
+    <path d="M 516 416 C 520 538 518 712 508 930" fill="none" stroke="#7AE4FF" stroke-width="6" opacity="0.34"/>
+  
+    <path d="
+  M 378 960
+  C 416 804 456 644 446 534
+  C 374 504 282 486 196 446
+  C 158 428 144 402 162 378
+  C 208 318 308 272 406 298
+  C 464 314 500 356 516 408
+  C 542 350 584 298 652 276
+  C 748 244 844 276 878 326
+  C 894 350 882 376 844 398
+  C 754 450 660 482 588 524
+  C 568 634 590 796 634 960 Z
+" fill="none" stroke="url(#trim-v2D)" stroke-width="10" stroke-linejoin="round"/>
+    <g filter="url(#cast-v2D)" opacity="0.20"><path d="
+  M 378 960
+  C 416 804 456 644 446 534
+  C 374 504 282 486 196 446
+  C 158 428 144 402 162 378
+  C 208 318 308 272 406 298
+  C 464 314 500 356 516 408
+  C 542 350 584 298 652 276
+  C 748 244 844 276 878 326
+  C 894 350 882 376 844 398
+  C 754 450 660 482 588 524
+  C 568 634 590 796 634 960 Z
+" fill="none" stroke="#54D6FF" stroke-width="19" stroke-linejoin="round"/></g>
+  </g>
+  <!-- Eyes & Foreground glowing elements -->
+  
+    <!-- Luminous Cue-Style Glowing Tidal Wave Bar slicing cleanly across lower tailstock -->
+    <g filter="url(#cast-v2D)" opacity="0.22">
+      <path d="M 218 758 C 354 718 486 786 644 748 C 722 730 772 738 814 752" fill="none" stroke="#50D4FF" stroke-width="34" stroke-linecap="round"/>
+    </g>
+    <path d="M 218 758 C 354 718 486 786 644 748 C 722 730 772 738 814 752" fill="none" stroke="#08162D" stroke-width="34" stroke-linecap="round"/>
+    <path d="M 218 758 C 354 718 486 786 644 748 C 722 730 772 738 814 752" fill="none" stroke="url(#light-v2D)" stroke-width="24" stroke-linecap="round"/>
+    <path d="M 334 824 C 440 806 558 842 680 818" fill="none" stroke="url(#light-v2D)" stroke-width="14" stroke-linecap="round" opacity="0.72"/>
+  
+  <!-- Squircle bottom inner shadow & crisp white glass rim (identical to Cue) -->
+  <path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="none" stroke="url(#baseShadow-v2D)" stroke-width="13" stroke-linejoin="round"/>
+  <g transform="translate(3 3) scale(.99414)"><path d="M512 100 H629 C727 100 776 100 826 128 C855 144 880 169 896 198 C924 248 924 297 924 395 V629 C924 727 924 776 896 826 C880 855 855 880 826 896 C776 924 727 924 629 924 H395 C297 924 248 924 198 896 C169 880 144 855 128 826 C100 776 100 727 100 629 V395 C100 297 100 248 128 198 C144 169 169 144 198 128 C248 100 297 100 395 100 Z" fill="none" stroke="url(#rim-v2D)" stroke-width="5" stroke-linejoin="round"/></g>
 </g>
 </svg>

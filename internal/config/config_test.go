@@ -792,3 +792,41 @@ func TestSaveAtomicAndMarkIfAbortsStaleRenameAfterExternalEditDuringSync(t *test
 		}
 	})
 }
+
+func TestMenuBarSeparatorStyleDefaultWhaleAndLegacyCompat(t *testing.T) {
+	def := DefaultMenuBarConfig()
+	if def.SeparatorStyle != "whale" {
+		t.Fatalf("DefaultMenuBarConfig().SeparatorStyle = %q, want %q", def.SeparatorStyle, "whale")
+	}
+
+	appDef := DefaultAppConfig()
+	if got := appDef.MenuBar().SeparatorStyle; got != "whale" {
+		t.Fatalf("DefaultAppConfig().MenuBar().SeparatorStyle = %q, want %q", got, "whale")
+	}
+
+	// Unknown or empty separator styles normalize cleanly to default "whale".
+	for _, raw := range []string{"", "unknown", "classic"} {
+		mc := DefaultMenuBarConfig()
+		mc.SeparatorStyle = raw
+		mc.Normalize()
+		if mc.SeparatorStyle != "whale" {
+			t.Fatalf("Normalize(%q) = %q, want %q", raw, mc.SeparatorStyle, "whale")
+		}
+	}
+
+	// Legacy user configs ("chevron" and "dots") deserialize and remain valid without error.
+	for _, legacy := range []string{"chevron", "dots", "whale"} {
+		cfgPath := filepath.Join(t.TempDir(), "config-"+legacy+".json")
+		raw := `{"schema_version":3,"plugins":{"` + brand.MenuBarPluginID + `":{"enabled":true,"config":{"separator_style":"` + legacy + `"}}}}`
+		if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("write legacy config %q: %v", legacy, err)
+		}
+		loaded, err := EnsureAndLoad(cfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad(%q) failed: %v", legacy, err)
+		}
+		if got := loaded.MenuBar().SeparatorStyle; got != legacy {
+			t.Fatalf("legacy SeparatorStyle=%q normalized to %q, want %q", legacy, got, legacy)
+		}
+	}
+}

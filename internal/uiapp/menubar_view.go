@@ -1149,9 +1149,8 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 						p := paletteFor(ctrl.IsDark.Get())
 						return core.Style{Padding: core.All(3), CornerRadius: 9, Background: p.WellBg, BorderWidth: 1, BorderColor: p.Line, Gap: 2}
 					},
-					sepBtn("chevron", "<"),
-					sepBtn("dots", "•••"),
 					sepBtn("whale", "鲸尾"),
+					sepBtn("chevron", "<"),
 				),
 			),
 		),

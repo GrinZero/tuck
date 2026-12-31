@@ -1314,7 +1314,17 @@ func (p *Plugin) OpenTuckBar(anchorX, anchorY int, displayID uint32) {
 	p.mu.Unlock()
 
 	p.captureVisibleIconsAsync(gen)
+	p.syncSeparatorExpandedVisual(true)
 	p.notifyStatus(listener)
+}
+
+func (p *Plugin) syncSeparatorExpandedVisual(expanded bool) {
+	type separatorVisualBackend interface {
+		SetSeparatorExpanded(expanded bool)
+	}
+	if b, ok := p.backend.(separatorVisualBackend); ok {
+		b.SetSeparatorExpanded(expanded)
+	}
 }
 
 // CloseTuckBar dismisses the floating Tuck Bar panel cleanly.
@@ -1327,6 +1337,7 @@ func (p *Plugin) CloseTuckBar() {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 	if wasOpen {
+		p.syncSeparatorExpandedVisual(false)
 		p.notifyStatus(listener)
 	}
 }
@@ -1344,6 +1355,7 @@ func (p *Plugin) NotifyTuckBarHiddenByBlur() {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 	if wasOpen {
+		p.syncSeparatorExpandedVisual(false)
 		p.notifyStatus(listener)
 	}
 }

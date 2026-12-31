@@ -231,7 +231,7 @@ func DefaultMenuBarConfig() MenuBarConfig {
 		HoverDelayMs:        250,
 		AutoCollapse:        true,
 		AutoCollapseSec:     5,
-		SeparatorStyle:      "chevron",
+		SeparatorStyle:      "whale",
 		AlwaysHiddenEnabled: true,
 		AlwaysVisible:       []string{},
 		HiddenItems:         []string{},
@@ -264,9 +264,9 @@ func (c *MenuBarConfig) Normalize() {
 		c.AutoCollapseSec = 60
 	}
 	switch c.SeparatorStyle {
-	case "chevron", "dots", "whale":
+	case "whale", "chevron", "dots":
 	default:
-		c.SeparatorStyle = "chevron"
+		c.SeparatorStyle = "whale"
 	}
 	seen := make(map[string]struct{})
 	dedupe := func(in []string) []string {

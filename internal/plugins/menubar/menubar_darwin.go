@@ -32,6 +32,10 @@ func (darwinNativeBackend) SetController(state ControllerState) error {
 	)
 }
 
+func (darwinNativeBackend) SetSeparatorExpanded(expanded bool) {
+	sysbridge.MenuBarSetSeparatorExpanded(expanded)
+}
+
 func (darwinNativeBackend) ProbeGeometry() (LiveSnapshot, error) {
 	raw, err := sysbridge.MenuBarProbeGeometryJSON()
 	if err != nil {

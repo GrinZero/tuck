@@ -108,6 +108,19 @@ static NSStatusItem *gTuckAHSpacerItem = nil;
 
 static NSString *gTuckInstalledTrigger = nil;
 static NSString *gTuckAppliedStyle = nil;
+static BOOL gTuckHasAppliedSeparatorOnce = NO;
+static BOOL gTuckLastSeparatorCollapsed = YES;
+static BOOL gTuckLastShowDragMarkers = NO;
+static BOOL gTuckTuckBarExpanded = NO;
+static NSTrackingArea *gTuckSeparatorTrackingArea = nil;
+static dispatch_source_t gTuckWhaleAnimTimer = nil;
+static CFAbsoluteTime gTuckWhaleAnimStartAt = 0;
+static double gTuckWhaleAnimDuration = 0.42;
+static double gTuckWhaleAnimFromCollapsed = 1.0;
+static double gTuckWhaleAnimToCollapsed = 1.0;
+static BOOL gTuckWhaleAnimIsHoverPulse = NO;
+static NSImage *gTuckWhaleStaticLeftImg = nil;
+static NSImage *gTuckWhaleStaticRightImg = nil;
 static BOOL gTuckWorkspaceObserversInstalled = NO;
 static BOOL gTuckLeaveBarMonitorActive = NO;
 static BOOL gTuckMouseWasInBar = NO;
@@ -256,8 +269,14 @@ static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
     [gTuckScreenMetricsLock unlock];
 }
 
+// Forward declarations for native Swept Breach whale-tail separator renderer & animation control.
+static void tuckStopWhaleAnimTimer(void);
+static void tuckStartWhaleHoverPulse(void);
+
 @interface TuckMenuBarButtonTarget : NSObject
 - (void)onSeparatorClick:(id)sender;
+- (void)mouseEntered:(NSEvent *)event;
+- (void)mouseExited:(NSEvent *)event;
 @end
 
 @implementation TuckMenuBarButtonTarget
@@ -281,9 +300,324 @@ static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
         }
     }
 }
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    @autoreleasepool {
+        @try {
+            tuckStartWhaleHoverPulse();
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+}
 @end
 
 static TuckMenuBarButtonTarget *gTuckSeparatorTarget = nil;
+
+static inline double tuckClampD(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline double tuckLerpD(double a, double b, double t) {
+    return a + (b - a) * t;
+}
+
+static inline double tuckEaseOutCubicD(double t) {
+    t = tuckClampD(t, 0.0, 1.0);
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
+static inline double tuckSpringOutD(double t, double damping, double freq) {
+    t = tuckClampD(t, 0.0, 1.0);
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return 1.0 - exp(-damping * t) * cos(freq * t);
+}
+
+static BOOL tuckReduceMotionEnabled(void) {
+    NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    if (ws && [ws respondsToSelector:@selector(accessibilityDisplayShouldReduceMotion)]) {
+        return ws.accessibilityDisplayShouldReduceMotion;
+    }
+    return NO;
+}
+
+// Draws Tuck's Swept Breach humpback whale fluke (V2 Option 2) centered around (0, 0).
+static void tuckAddSweptBreachFlukePath(CGContextRef ctx, CGFloat spread, CGFloat flex) {
+    const CGFloat s = spread;
+    const CGFloat fx = flex * 2.5;
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, -3.8 + fx * 0.5, 7.6);
+    CGContextAddCurveToPoint(ctx, -2.6 + fx * 0.3, 4.4, -1.8 + fx * 0.15, 2.0, -2.2, 0.2);
+    CGContextAddCurveToPoint(ctx, -4.8 * s, -0.3, -8.6 * s, 0.1, -11.8 * s, -1.7);
+    CGContextAddCurveToPoint(ctx, -12.5 * s, -2.1, -12.3 * s, -2.9, -11.4 * s, -3.7);
+    CGContextAddCurveToPoint(ctx, -8.2 * s, -6.5, -3.7 * s, -6.9, -0.9 * s, -3.8);
+    CGContextAddLineToPoint(ctx, 0.0, -2.1);
+    CGContextAddLineToPoint(ctx, 0.9 * s, -3.8);
+    CGContextAddCurveToPoint(ctx, 3.7 * s, -6.9, 8.2 * s, -6.5, 11.4 * s, -3.7);
+    CGContextAddCurveToPoint(ctx, 12.3 * s, -2.9, 12.5 * s, -2.1, 11.8 * s, -1.7);
+    CGContextAddCurveToPoint(ctx, 8.6 * s, 0.1, 4.8 * s, -0.3, 2.2, 0.2);
+    CGContextAddCurveToPoint(ctx, 1.8 + fx * 0.15, 2.0, 2.6 + fx * 0.3, 4.4, 3.8 + fx * 0.5, 7.6);
+    CGContextClosePath(ctx);
+}
+
+// Exported production CoreGraphics renderer for the Swept Breach whale-tail separator.
+// Expects a top-left-origin (flipped) CGContext of size (width x height).
+// Used by both live NSStatusBarButton template rendering and isolated native verification.
+void tuck_menubar_draw_whale_tail_cg(
+    CGContextRef ctx,
+    CGFloat width,
+    CGFloat height,
+    double from_collapsed,
+    double to_collapsed,
+    double progress,
+    double hover_pulse,
+    int32_t dark_mode
+) {
+    if (!ctx || width <= 0.0 || height <= 0.0) {
+        return;
+    }
+
+    const double p = tuckClampD(progress, 0.0, 1.0);
+    const double hp = tuckClampD(hover_pulse, 0.0, 1.0);
+    const double fromDir = (from_collapsed > 0.5) ? -1.0 : 1.0; // -1 = Left (collapsed), +1 = Right (expanded)
+    const double toDir = (to_collapsed > 0.5) ? -1.0 : 1.0;
+    const BOOL isTransition = (fabs(fromDir - toDir) > 0.5) && (p < 1.0);
+
+    const double leftAng = -0.56;  // -32 deg clear leftward sweep
+    const double rightAng = 0.56;  // +32 deg clear rightward sweep (64 deg total contrast)
+    const CGFloat seaY = 6.9;
+
+    double dir = toDir;
+    double ty = 0.4;
+    double spread = 1.02;
+    double waveAmp = 0.32;
+    double wavePhase = 0.0;
+    double dropP = -1.0;
+    double dropDir = toDir;
+    double extraAng = 0.0;
+
+    if (isTransition) {
+        double sp = tuckSpringOutD(p, 6.0, 11.5);
+        dir = tuckLerpD(fromDir, toDir, sp);
+        double mid = sin(tuckClampD(p / 0.78, 0.0, 1.0) * M_PI);
+        ty = 0.4 - 2.3 * mid;
+        spread = 1.02 + 0.12 * mid;
+        waveAmp = tuckLerpD(2.0, 0.32, tuckEaseOutCubicD(p));
+        wavePhase = p * 10.5;
+        if (p >= 0.18 && p <= 0.96) {
+            dropP = (p - 0.18) / 0.78;
+        }
+    } else if (hp > 0.001 && hp < 0.999) {
+        double env = sin(hp * M_PI);
+        ty = 0.4 - 1.05 * env;
+        extraAng = sin(hp * M_PI * 2.0) * 0.065 * env;
+        spread = 1.02 + 0.04 * env;
+        waveAmp = 0.32 + 0.55 * env;
+        wavePhase = hp * 7.5;
+    }
+
+    double normDir = (dir + 1.0) * 0.5;
+    double ang = tuckLerpD(leftAng, rightAng, normDir) + extraAng;
+    double tx = tuckLerpD(-1.8, 1.8, normDir);
+    double flex = tuckClampD(dir, -1.25, 1.25) * 1.05;
+
+    CGContextSaveGState(ctx);
+    CGContextSetAllowsAntialiasing(ctx, true);
+    CGContextSetShouldAntialias(ctx, true);
+
+    CGFloat scale = fmin(width / 28.0, height / 22.0);
+    CGContextTranslateCTM(ctx, width * 0.5, height * 0.5);
+    CGContextScaleCTM(ctx, scale, scale);
+
+    CGFloat inkR = dark_mode ? 0.957 : 0.0;
+    CGFloat inkG = dark_mode ? 0.973 : 0.0;
+    CGFloat inkB = dark_mode ? 1.000 : 0.0;
+
+    // 1. Fluke silhouette clipped cleanly above the tidal waterline.
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx, CGRectMake(-16.0, -14.0, 32.0, seaY + 14.2));
+    CGContextTranslateCTM(ctx, (CGFloat)tx, (CGFloat)(ty + 3.2));
+    CGContextRotateCTM(ctx, (CGFloat)ang);
+    CGContextTranslateCTM(ctx, 0.0, -3.2);
+    CGContextScaleCTM(ctx, 0.86, 0.86);
+    CGContextSetRGBFillColor(ctx, inkR, inkG, inkB, 1.0);
+    tuckAddSweptBreachFlukePath(ctx, (CGFloat)spread, (CGFloat)flex);
+    CGContextFillPath(ctx);
+    CGContextRestoreGState(ctx);
+
+    // 2. Two minimal geometric water droplets arcing cleanly during transition peak.
+    if (dropP > 0.0 && dropP < 1.0) {
+        double da = sin(dropP * M_PI) * 0.86;
+        double eOut = tuckEaseOutCubicD(dropP);
+        CGFloat d1x = (CGFloat)(dropDir * tuckLerpD(3.5, 11.5, eOut));
+        CGFloat d1y = (CGFloat)(tuckLerpD(1.0, -6.2, dropP) + 4.8 * dropP * dropP);
+        CGFloat d1r = (CGFloat)tuckLerpD(1.15, 0.50, dropP);
+        CGFloat d2x = (CGFloat)(dropDir * tuckLerpD(1.5, 8.2, eOut));
+        CGFloat d2y = (CGFloat)(tuckLerpD(2.5, -4.4, dropP) + 4.0 * dropP * dropP);
+        CGFloat d2r = (CGFloat)tuckLerpD(0.95, 0.40, dropP);
+
+        CGContextSaveGState(ctx);
+        CGContextSetRGBFillColor(ctx, inkR, inkG, inkB, (CGFloat)da);
+        CGContextFillEllipseInRect(ctx, CGRectMake(d1x - d1r, d1y - d1r, d1r * 2.0, d1r * 2.0));
+        CGContextFillEllipseInRect(ctx, CGRectMake(d2x - d2r, d2y - d2r, d2r * 2.0, d2r * 2.0));
+        CGContextRestoreGState(ctx);
+    }
+
+    // 3. Calm / rippling horizontal tidal waterline.
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx, inkR, inkG, inkB, 1.0);
+    CGContextSetLineWidth(ctx, 1.55);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextBeginPath(ctx);
+    for (int i = 0; i <= 23; i++) {
+        double x = -11.5 + (double)i;
+        double env = cos((x / 11.5) * (M_PI * 0.5));
+        double y = (double)seaY + sin(x * 0.55 + wavePhase) * waveAmp * env;
+        if (i == 0) {
+            CGContextMoveToPoint(ctx, (CGFloat)x, (CGFloat)y);
+        } else {
+            CGContextAddLineToPoint(ctx, (CGFloat)x, (CGFloat)y);
+        }
+    }
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    CGContextRestoreGState(ctx);
+}
+
+static NSImage *tuckCreateWhaleTailTemplateImage(
+    double fromCollapsed,
+    double toCollapsed,
+    double progress,
+    double hoverPulse
+) {
+    NSSize sz = NSMakeSize(26.0, 18.0);
+    NSImage *img = [NSImage imageWithSize:sz flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
+        CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+        if (!ctx) return NO;
+        tuck_menubar_draw_whale_tail_cg(
+            ctx,
+            dstRect.size.width,
+            dstRect.size.height,
+            fromCollapsed,
+            toCollapsed,
+            progress,
+            hoverPulse,
+            0
+        );
+        return YES;
+    }];
+    img.template = YES;
+    return img;
+}
+
+static NSImage *tuckCachedStaticWhaleTailImage(BOOL collapsed) {
+    if (collapsed) {
+        if (!gTuckWhaleStaticLeftImg) {
+            gTuckWhaleStaticLeftImg = tuckCreateWhaleTailTemplateImage(1.0, 1.0, 1.0, 0.0);
+        }
+        return gTuckWhaleStaticLeftImg;
+    }
+    if (!gTuckWhaleStaticRightImg) {
+        gTuckWhaleStaticRightImg = tuckCreateWhaleTailTemplateImage(0.0, 0.0, 1.0, 0.0);
+    }
+    return gTuckWhaleStaticRightImg;
+}
+
+static void tuckStopWhaleAnimTimer(void) {
+    if (gTuckWhaleAnimTimer != nil) {
+        dispatch_source_cancel(gTuckWhaleAnimTimer);
+        gTuckWhaleAnimTimer = nil;
+    }
+    gTuckWhaleAnimIsHoverPulse = NO;
+}
+
+static void tuckClearSeparatorTrackingArea(void) {
+    if (gTuckSeparatorTrackingArea != nil && gTuckSeparatorItem && gTuckSeparatorItem.button) {
+        [gTuckSeparatorItem.button removeTrackingArea:gTuckSeparatorTrackingArea];
+    }
+    gTuckSeparatorTrackingArea = nil;
+}
+
+static void tuckInstallSeparatorTrackingArea(NSStatusBarButton *btn) {
+    if (!btn || !gTuckSeparatorTarget) return;
+    tuckClearSeparatorTrackingArea();
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    gTuckSeparatorTrackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:gTuckSeparatorTarget userInfo:nil];
+    [btn addTrackingArea:gTuckSeparatorTrackingArea];
+}
+
+static void tuckRunWhaleAnim(double fromCollapsed, double toCollapsed, double durationSec, BOOL isHoverPulse) {
+    tuckStopWhaleAnimTimer();
+    if (!gTuckSeparatorItem || !gTuckSeparatorItem.button) return;
+    if (tuckReduceMotionEnabled()) {
+        gTuckSeparatorItem.button.image = tuckCachedStaticWhaleTailImage(toCollapsed > 0.5);
+        return;
+    }
+
+    gTuckWhaleAnimStartAt = CFAbsoluteTimeGetCurrent();
+    gTuckWhaleAnimDuration = durationSec > 0.05 ? durationSec : 0.42;
+    gTuckWhaleAnimFromCollapsed = fromCollapsed;
+    gTuckWhaleAnimToCollapsed = toCollapsed;
+    gTuckWhaleAnimIsHoverPulse = isHoverPulse;
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!timer) {
+        gTuckSeparatorItem.button.image = tuckCachedStaticWhaleTailImage(toCollapsed > 0.5);
+        return;
+    }
+    gTuckWhaleAnimTimer = timer;
+    uint64_t intervalNs = (uint64_t)llround(1000000000.0 / 60.0);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, intervalNs, 1000000ULL);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool {
+            @try {
+                if (gTuckWhaleAnimTimer != timer || !gTuckSeparatorItem || !gTuckSeparatorItem.button ||
+                    !gTuckAppliedStyle || ![gTuckAppliedStyle isEqualToString:@"whale"] || gTuckLastShowDragMarkers) {
+                    tuckStopWhaleAnimTimer();
+                    return;
+                }
+                double elapsed = CFAbsoluteTimeGetCurrent() - gTuckWhaleAnimStartAt;
+                double p = tuckClampD(elapsed / gTuckWhaleAnimDuration, 0.0, 1.0);
+                if (p >= 1.0) {
+                    gTuckSeparatorItem.button.image = tuckCachedStaticWhaleTailImage(gTuckWhaleAnimToCollapsed > 0.5);
+                    tuckStopWhaleAnimTimer();
+                    return;
+                }
+                if (gTuckWhaleAnimIsHoverPulse) {
+                    gTuckSeparatorItem.button.image = tuckCreateWhaleTailTemplateImage(
+                        gTuckWhaleAnimToCollapsed, gTuckWhaleAnimToCollapsed, 1.0, p);
+                } else {
+                    gTuckSeparatorItem.button.image = tuckCreateWhaleTailTemplateImage(
+                        gTuckWhaleAnimFromCollapsed, gTuckWhaleAnimToCollapsed, p, 0.0);
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+                tuckStopWhaleAnimTimer();
+            }
+        }
+    });
+    dispatch_resume(timer);
+}
+
+static void tuckStartWhaleHoverPulse(void) {
+    if (!atomic_load(&gTuckMenuBarEnabled)) return;
+    if (!gTuckAppliedStyle || ![gTuckAppliedStyle isEqualToString:@"whale"]) return;
+    if (gTuckLastShowDragMarkers) return;
+    if (tuckReduceMotionEnabled()) return;
+    // Do not interrupt an active Left <-> Right transition animation.
+    if (gTuckWhaleAnimTimer != nil && !gTuckWhaleAnimIsHoverPulse) return;
+    double cur = gTuckLastSeparatorCollapsed ? 1.0 : 0.0;
+    tuckRunWhaleAnim(cur, cur, 0.28, YES);
+}
 
 static NSString *tuckSeparatorTitle(const char *style, int32_t collapsed, int32_t showDragMarkers) {
     if (showDragMarkers) {
@@ -293,9 +627,49 @@ static NSString *tuckSeparatorTitle(const char *style, int32_t collapsed, int32_
         return collapsed ? @"•••" : @"•";
     }
     if (style && strcmp(style, "whale") == 0) {
-        return collapsed ? @"⋖" : @"⋗";
+        return @"";
     }
     return collapsed ? @"‹" : @"›";
+}
+
+static void tuckApplySeparatorVisual(
+    NSStatusBarButton *btn,
+    NSString *styleStr,
+    BOOL collapsed,
+    BOOL showDragMarkers,
+    BOOL allowAnimate
+) {
+    if (!btn) return;
+    BOOL useWhaleImage = (!showDragMarkers && [styleStr isEqualToString:@"whale"]);
+    BOOL prevCollapsed = gTuckLastSeparatorCollapsed;
+    BOOL prevWasWhale = (gTuckAppliedStyle != nil && [gTuckAppliedStyle isEqualToString:@"whale"] && !gTuckLastShowDragMarkers);
+
+    gTuckAppliedStyle = [styleStr copy];
+    gTuckLastSeparatorCollapsed = collapsed;
+    gTuckLastShowDragMarkers = showDragMarkers;
+
+    if (useWhaleImage) {
+        btn.title = @"";
+        btn.imagePosition = NSImageOnly;
+        BOOL shouldAnim = allowAnimate && gTuckHasAppliedSeparatorOnce && prevWasWhale &&
+                          (prevCollapsed != collapsed) && !tuckReduceMotionEnabled();
+        if (shouldAnim) {
+            tuckRunWhaleAnim(prevCollapsed ? 1.0 : 0.0, collapsed ? 1.0 : 0.0, 0.42, NO);
+        } else {
+            tuckStopWhaleAnimTimer();
+            btn.image = tuckCachedStaticWhaleTailImage(collapsed);
+        }
+    } else {
+        tuckStopWhaleAnimTimer();
+        btn.image = nil;
+        btn.imagePosition = NSNoImage;
+        NSString *wantTitle = tuckSeparatorTitle(styleStr.UTF8String, collapsed ? 1 : 0, showDragMarkers ? 1 : 0);
+        if (![btn.title isEqualToString:wantTitle]) {
+            btn.title = wantTitle;
+        }
+        btn.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    }
+    gTuckHasAppliedSeparatorOnce = YES;
 }
 
 static BOOL tuckIsPointInAnyMenuBarBand(NSPoint cocoaPt) {
@@ -718,6 +1092,7 @@ static void tuckCreateStatusItems(NSStatusBar *bar, BOOL alwaysHiddenEnabled) {
         gTuckSeparatorItem.button.target = gTuckSeparatorTarget;
         gTuckSeparatorItem.button.action = @selector(onSeparatorClick:);
         gTuckSeparatorItem.button.toolTip = @"Tuck 顶栏收纳（点击展开/收起隐藏图标）";
+        tuckInstallSeparatorTrackingArea(gTuckSeparatorItem.button);
     }
     if (gTuckSpacerItem == nil) {
         gTuckSpacerItem = [bar statusItemWithLength:0.0];
@@ -845,7 +1220,7 @@ void tuck_menubar_set_controller_v2(
     uint64_t generation
 ) {
     @autoreleasepool {
-        NSString *styleStr = (style ? [NSString stringWithUTF8String:style] : nil) ?: @"chevron";
+        NSString *styleStr = (style ? [NSString stringWithUTF8String:style] : nil) ?: @"whale";
         NSString *triggerStr = (trigger ? [NSString stringWithUTF8String:trigger] : nil) ?: @"click";
         if (hover_delay_ms < 100) hover_delay_ms = 250;
         if (hover_delay_ms > 1200) hover_delay_ms = 1200;
@@ -883,6 +1258,8 @@ void tuck_menubar_set_controller_v2(
                         atomic_store(&gTuckHiddenCollapsed, false);
                         atomic_store(&gTuckAlwaysHiddenEnabled, false);
                         atomic_store(&gTuckAlwaysHiddenCollapsed, false);
+                        tuckStopWhaleAnimTimer();
+                        tuckClearSeparatorTrackingArea();
                         tuckClearTriggerMonitors();
                         tuckClearAuxMonitors();
                         tuckClearWorkspaceObservers();
@@ -895,6 +1272,8 @@ void tuck_menubar_set_controller_v2(
                         atomic_store(&gTuckAHSepWindowNumber, 0);
                         atomic_store(&gTuckAHSpacerWindowNumber, 0);
                         gTuckAppliedStyle = nil;
+                        gTuckHasAppliedSeparatorOnce = NO;
+                        gTuckTuckBarExpanded = NO;
                         tuckPushMenuBarEvent(@{
                             @"type": @"applied",
                             @"generation": @(generation),
@@ -909,15 +1288,15 @@ void tuck_menubar_set_controller_v2(
                     }
                     tuckCreateStatusItems(bar, always_hidden_enabled != 0);
 
-                    NSString *wantTitle = tuckSeparatorTitle(styleStr.UTF8String, hidden_collapsed, show_drag_markers);
+                    BOOL visualCollapsed = (hidden_collapsed != 0) && !gTuckTuckBarExpanded;
                     if (gTuckSeparatorItem.button) {
-                        if (![gTuckSeparatorItem.button.title isEqualToString:wantTitle]) {
-                            gTuckSeparatorItem.button.title = wantTitle;
-                        }
-                        if (gTuckAppliedStyle == nil || ![gTuckAppliedStyle isEqualToString:styleStr]) {
-                            gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-                            gTuckAppliedStyle = [styleStr copy];
-                        }
+                        tuckApplySeparatorVisual(
+                            gTuckSeparatorItem.button,
+                            styleStr,
+                            visualCollapsed,
+                            show_drag_markers != 0,
+                            YES
+                        );
                     }
 
                     CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
@@ -953,14 +1332,21 @@ void tuck_menubar_set_controller_v2(
                             [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
                             [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
                             [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
+                            tuckStopWhaleAnimTimer();
+                            tuckClearSeparatorTrackingArea();
                             if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
                             if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
                             if (gTuckSpacerItem) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
                             if (gTuckSeparatorItem) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
                             tuckCreateStatusItems(bar, always_hidden_enabled != 0);
                             if (gTuckSeparatorItem.button) {
-                                gTuckSeparatorItem.button.title = wantTitle;
-                                gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+                                tuckApplySeparatorVisual(
+                                    gTuckSeparatorItem.button,
+                                    styleStr,
+                                    visualCollapsed,
+                                    show_drag_markers != 0,
+                                    NO
+                                );
                             }
                             if (gTuckSpacerItem) {
                                 gTuckSpacerItem.length = wantSpacerLen;
@@ -1001,6 +1387,38 @@ void tuck_menubar_set_controller_v2(
 
 void tuck_menubar_set_controller(int32_t enabled, int32_t collapsed, const char *style, const char *trigger) {
     tuck_menubar_set_controller_v2(enabled, collapsed, 0, 1, 0, style, trigger, 250, 0);
+}
+
+void tuck_menubar_set_separator_expanded(int32_t expanded) {
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            @try {
+                if (NSApp == nil || !atomic_load(&gTuckMenuBarEnabled)) {
+                    return;
+                }
+                gTuckTuckBarExpanded = (expanded != 0);
+                if (!gTuckSeparatorItem || !gTuckSeparatorItem.button) {
+                    return;
+                }
+                NSString *styleStr = gTuckAppliedStyle ?: @"whale";
+                BOOL visualCollapsed = atomic_load(&gTuckHiddenCollapsed) && !gTuckTuckBarExpanded;
+                tuckApplySeparatorVisual(
+                    gTuckSeparatorItem.button,
+                    styleStr,
+                    visualCollapsed,
+                    gTuckLastShowDragMarkers,
+                    YES
+                );
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 // =========================================================================
