@@ -666,7 +666,7 @@ func DefaultAppConfig() AppConfig {
 	cfg := AppConfig{
 		SchemaVersion: 3,
 		LaunchHidden:  true,
-		ShowTrayTitle: true,
+		ShowTrayTitle: false,
 		RescueHotkey:  brand.DefaultRescueHotkey,
 		Plugins:       make(map[string]PluginRecord),
 	}

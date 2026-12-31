@@ -17,6 +17,9 @@ func TestDefaultsAndSlotParsing(t *testing.T) {
 	cfg := DefaultAppConfig()
 	sc := cfg.SideChord()
 
+	if cfg.ShowTrayTitle {
+		t.Fatal("new configurations should show only the tray icon by default")
+	}
 	if sc.LiveCapture {
 		t.Fatalf("LiveCapture must default to false for safe isolation")
 	}
