@@ -4,6 +4,7 @@ package sysbridge
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,28 @@ import (
 
 	"github.com/ebitengine/purego"
 )
+
+const maxClipboardPNGBytes = 256 << 20 // 256 MiB safety cap against corrupt native lengths
+
+func registerSymbol(fptr any, lib uintptr, name string) error {
+	sym, err := purego.Dlsym(lib, name)
+	if err != nil || sym == 0 {
+		if err != nil {
+			return fmt.Errorf("dlsym %s: %w", name, err)
+		}
+		return fmt.Errorf("dlsym %s: symbol address is zero", name)
+	}
+	var regErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				regErr = fmt.Errorf("register %s: %v", name, r)
+			}
+		}()
+		purego.RegisterFunc(fptr, sym)
+	}()
+	return regErr
+}
 
 var (
 	loadOnce sync.Once
@@ -122,53 +145,64 @@ func ensureLoaded() error {
 			}
 			return
 		}
-		purego.RegisterLibFunc(&fnIOPMAcquire, lib, "tuck_iopm_acquire")
-		purego.RegisterLibFunc(&fnIOPMRelease, lib, "tuck_iopm_release")
-		purego.RegisterLibFunc(&fnIOPSReadPower, lib, "tuck_iops_read_power")
-		purego.RegisterLibFunc(&fnMenuBarSetCtrl, lib, "tuck_menubar_set_controller")
-		purego.RegisterLibFunc(&fnMenuBarSetCtrlV2, lib, "tuck_menubar_set_controller_v2")
-		purego.RegisterLibFunc(&fnMenuBarSanitizePos, lib, "tuck_menubar_sanitize_positions")
-		purego.RegisterLibFunc(&fnMenuBarListJSON, lib, "tuck_menubar_list_items_json")
-		purego.RegisterLibFunc(&fnMenuBarListJSONEx, lib, "tuck_menubar_list_items_json_ex")
-		purego.RegisterLibFunc(&fnMenuBarProbeGeomJSON, lib, "tuck_menubar_probe_geometry_json")
-		purego.RegisterLibFunc(&fnMenuBarResolveAXJSON, lib, "tuck_menubar_resolve_ax_json")
-		purego.RegisterLibFunc(&fnMenuBarCaptureIcons, lib, "tuck_menubar_capture_icons_json")
-		purego.RegisterLibFunc(&fnMenuBarClearIcons, lib, "tuck_menubar_clear_icon_cache")
-		purego.RegisterLibFunc(&fnMenuBarWaitEventJSON, lib, "tuck_menubar_wait_event_json")
-		purego.RegisterLibFunc(&fnMenuBarWakeEvents, lib, "tuck_menubar_wake_events")
-		purego.RegisterLibFunc(&fnMenuBarTrigSeq, lib, "tuck_menubar_trigger_seq")
-		purego.RegisterLibFunc(&fnMenuBarMouseInBar, lib, "tuck_menubar_is_mouse_in_bar")
-		purego.RegisterLibFunc(&fnMenuBarUserIdleMs, lib, "tuck_menubar_user_idle_ms")
-		purego.RegisterLibFunc(&fnMenuBarCmdDrag, lib, "tuck_menubar_cmd_drag")
-		purego.RegisterLibFunc(&fnMenuBarCmdDragEx, lib, "tuck_menubar_cmd_drag_ex")
-		purego.RegisterLibFunc(&fnMenuBarClickAt, lib, "tuck_menubar_click_at")
-		purego.RegisterLibFunc(&fnCapturePreflight, lib, "tuck_capture_preflight_access")
-		purego.RegisterLibFunc(&fnCaptureRequest, lib, "tuck_capture_request_access")
-		purego.RegisterLibFunc(&fnCaptureListJSON, lib, "tuck_capture_list_windows_json")
-		purego.RegisterLibFunc(&fnCaptureCopyPNG, lib, "tuck_capture_copy_png_clipboard")
-		purego.RegisterLibFunc(&fnCaptureCopyText, lib, "tuck_capture_copy_text_clipboard")
-		purego.RegisterLibFunc(&fnCaptureReadPNG, lib, "tuck_capture_read_png_clipboard")
-		purego.RegisterLibFunc(&fnFreeCString, lib, "tuck_free_cstring")
-		purego.RegisterLibFunc(&fnFreeBuffer, lib, "tuck_free_buffer")
-		purego.RegisterLibFunc(&fnOverlayStart, lib, "tuck_capture_overlay_start")
-		purego.RegisterLibFunc(&fnOverlaySetDark, lib, "tuck_capture_overlay_set_dark")
-		purego.RegisterLibFunc(&fnOverlayClose, lib, "tuck_capture_overlay_close")
-		purego.RegisterLibFunc(&fnOverlayIsActive, lib, "tuck_capture_overlay_is_active")
-		purego.RegisterLibFunc(&fnOverlayPollEvent, lib, "tuck_capture_overlay_poll_event_json")
-		purego.RegisterLibFunc(&fnPinShow, lib, "tuck_pin_show")
-		purego.RegisterLibFunc(&fnPinUpdate, lib, "tuck_pin_update")
-		purego.RegisterLibFunc(&fnPinSetAllDark, lib, "tuck_pin_set_all_dark")
-		purego.RegisterLibFunc(&fnPinClose, lib, "tuck_pin_close")
-		purego.RegisterLibFunc(&fnPinCloseAll, lib, "tuck_pin_close_all")
-		purego.RegisterLibFunc(&fnPinPollEvent, lib, "tuck_pin_poll_event_json")
-		purego.RegisterLibFunc(&fnPermAXTrusted, lib, "tuck_permission_accessibility_trusted")
-		purego.RegisterLibFunc(&fnPermAXRequest, lib, "tuck_permission_request_accessibility")
-		purego.RegisterLibFunc(&fnPermIMStatus, lib, "tuck_permission_input_monitoring_status")
-		purego.RegisterLibFunc(&fnPermIMRequest, lib, "tuck_permission_request_input_monitoring")
-		purego.RegisterLibFunc(&fnAppBundlePath, lib, "tuck_app_bundle_path_cstring")
-		purego.RegisterLibFunc(&fnProbeFileURLPBJSON, lib, "tuck_probe_file_url_pasteboard_json")
-		purego.RegisterLibFunc(&fnInstallAppDragSource, lib, "tuck_drag_install_app_source_support")
-		purego.RegisterLibFunc(&fnVerifyLiveCapsuleDrg, lib, "tuck_verify_live_capsule_drag_json")
+		symbols := []struct {
+			fptr     any
+			name     string
+			required bool
+		}{
+			{&fnIOPMAcquire, "tuck_iopm_acquire", true},
+			{&fnIOPMRelease, "tuck_iopm_release", true},
+			{&fnIOPSReadPower, "tuck_iops_read_power", true},
+			{&fnMenuBarSetCtrl, "tuck_menubar_set_controller", true},
+			{&fnMenuBarSetCtrlV2, "tuck_menubar_set_controller_v2", true},
+			{&fnMenuBarSanitizePos, "tuck_menubar_sanitize_positions", false},
+			{&fnMenuBarListJSON, "tuck_menubar_list_items_json", true},
+			{&fnMenuBarListJSONEx, "tuck_menubar_list_items_json_ex", false},
+			{&fnMenuBarProbeGeomJSON, "tuck_menubar_probe_geometry_json", true},
+			{&fnMenuBarResolveAXJSON, "tuck_menubar_resolve_ax_json", true},
+			{&fnMenuBarCaptureIcons, "tuck_menubar_capture_icons_json", true},
+			{&fnMenuBarClearIcons, "tuck_menubar_clear_icon_cache", false},
+			{&fnMenuBarWaitEventJSON, "tuck_menubar_wait_event_json", true},
+			{&fnMenuBarWakeEvents, "tuck_menubar_wake_events", false},
+			{&fnMenuBarTrigSeq, "tuck_menubar_trigger_seq", true},
+			{&fnMenuBarMouseInBar, "tuck_menubar_is_mouse_in_bar", false},
+			{&fnMenuBarUserIdleMs, "tuck_menubar_user_idle_ms", false},
+			{&fnMenuBarCmdDrag, "tuck_menubar_cmd_drag", true},
+			{&fnMenuBarCmdDragEx, "tuck_menubar_cmd_drag_ex", false},
+			{&fnMenuBarClickAt, "tuck_menubar_click_at", true},
+			{&fnCapturePreflight, "tuck_capture_preflight_access", true},
+			{&fnCaptureRequest, "tuck_capture_request_access", true},
+			{&fnCaptureListJSON, "tuck_capture_list_windows_json", true},
+			{&fnCaptureCopyPNG, "tuck_capture_copy_png_clipboard", true},
+			{&fnCaptureCopyText, "tuck_capture_copy_text_clipboard", true},
+			{&fnCaptureReadPNG, "tuck_capture_read_png_clipboard", true},
+			{&fnFreeCString, "tuck_free_cstring", true},
+			{&fnFreeBuffer, "tuck_free_buffer", true},
+			{&fnOverlayStart, "tuck_capture_overlay_start", true},
+			{&fnOverlaySetDark, "tuck_capture_overlay_set_dark", true},
+			{&fnOverlayClose, "tuck_capture_overlay_close", true},
+			{&fnOverlayIsActive, "tuck_capture_overlay_is_active", true},
+			{&fnOverlayPollEvent, "tuck_capture_overlay_poll_event_json", true},
+			{&fnPinShow, "tuck_pin_show", true},
+			{&fnPinUpdate, "tuck_pin_update", true},
+			{&fnPinSetAllDark, "tuck_pin_set_all_dark", true},
+			{&fnPinClose, "tuck_pin_close", true},
+			{&fnPinCloseAll, "tuck_pin_close_all", true},
+			{&fnPinPollEvent, "tuck_pin_poll_event_json", true},
+			{&fnPermAXTrusted, "tuck_permission_accessibility_trusted", false},
+			{&fnPermAXRequest, "tuck_permission_request_accessibility", false},
+			{&fnPermIMStatus, "tuck_permission_input_monitoring_status", false},
+			{&fnPermIMRequest, "tuck_permission_request_input_monitoring", false},
+			{&fnAppBundlePath, "tuck_app_bundle_path_cstring", false},
+			{&fnProbeFileURLPBJSON, "tuck_probe_file_url_pasteboard_json", false},
+			{&fnInstallAppDragSource, "tuck_drag_install_app_source_support", false},
+			{&fnVerifyLiveCapsuleDrg, "tuck_verify_live_capsule_drag_json", false},
+		}
+		for _, s := range symbols {
+			if err := registerSymbol(s.fptr, lib, s.name); err != nil && s.required && loadErr == nil {
+				loadErr = fmt.Errorf("libtuck_sys.dylib missing required symbol %s: %w", s.name, err)
+			}
+		}
 	})
 	return loadErr
 }
@@ -204,6 +238,9 @@ func IOPMAcquire(assertionType, reason string) (uint32, error) {
 	if err := ensureLoaded(); err != nil {
 		return 0, err
 	}
+	if fnIOPMAcquire == nil {
+		return 0, fmt.Errorf("tuck_iopm_acquire symbol unavailable")
+	}
 	var outID uint32
 	rc := fnIOPMAcquire(assertionType, reason, &outID)
 	if rc != 0 {
@@ -219,6 +256,9 @@ func IOPMRelease(assertionID uint32) error {
 	if err := ensureLoaded(); err != nil {
 		return err
 	}
+	if fnIOPMRelease == nil {
+		return fmt.Errorf("tuck_iopm_release symbol unavailable")
+	}
 	rc := fnIOPMRelease(assertionID)
 	if rc != 0 {
 		return fmt.Errorf("IOPMAssertionRelease returned 0x%x", uint32(rc))
@@ -227,7 +267,7 @@ func IOPMRelease(assertionID uint32) error {
 }
 
 func IOPSReadPower() (hasBattery bool, percent int, onAC bool) {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnIOPSReadPower == nil {
 		return false, 100, true
 	}
 	var hb, pct, ac int32
@@ -241,7 +281,7 @@ func BridgeError() error {
 }
 
 func MenuBarSetController(enabled, collapsed bool, style, trigger string) {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnMenuBarSetCtrl == nil {
 		return
 	}
 	fnMenuBarSetCtrl(boolToInt32(enabled), boolToInt32(collapsed), style, trigger)
@@ -250,6 +290,9 @@ func MenuBarSetController(enabled, collapsed bool, style, trigger string) {
 func MenuBarSetControllerV2(enabled, hiddenCollapsed, alwaysHiddenEnabled, alwaysHiddenCollapsed, showDragMarkers bool, style, trigger string, hoverDelayMs int, generation uint64) error {
 	if err := ensureLoaded(); err != nil {
 		return err
+	}
+	if fnMenuBarSetCtrlV2 == nil {
+		return fmt.Errorf("tuck_menubar_set_controller_v2 symbol unavailable")
 	}
 	fnMenuBarSetCtrlV2(
 		boolToInt32(enabled),
@@ -276,6 +319,9 @@ func MenuBarProbeGeometryJSON() (string, error) {
 	if err := ensureLoaded(); err != nil {
 		return "", err
 	}
+	if fnMenuBarProbeGeomJSON == nil {
+		return "", fmt.Errorf("tuck_menubar_probe_geometry_json symbol unavailable")
+	}
 	return cstrToGoAndFree(fnMenuBarProbeGeomJSON()), nil
 }
 
@@ -283,12 +329,18 @@ func MenuBarResolveAXJSON(timeoutMs int) (string, error) {
 	if err := ensureLoaded(); err != nil {
 		return "", err
 	}
+	if fnMenuBarResolveAXJSON == nil {
+		return "", fmt.Errorf("tuck_menubar_resolve_ax_json symbol unavailable")
+	}
 	return cstrToGoAndFree(fnMenuBarResolveAXJSON(int32(timeoutMs))), nil
 }
 
 func MenuBarCaptureIconsJSON(widsCSV string) (string, error) {
 	if err := ensureLoaded(); err != nil {
 		return "", err
+	}
+	if fnMenuBarCaptureIcons == nil {
+		return "", fmt.Errorf("tuck_menubar_capture_icons_json symbol unavailable")
 	}
 	return cstrToGoAndFree(fnMenuBarCaptureIcons(widsCSV)), nil
 }
@@ -303,6 +355,9 @@ func MenuBarClearIconCache() {
 func MenuBarWaitEventJSON(timeoutMs int) (string, error) {
 	if err := ensureLoaded(); err != nil {
 		return "", err
+	}
+	if fnMenuBarWaitEventJSON == nil {
+		return "", fmt.Errorf("tuck_menubar_wait_event_json symbol unavailable")
 	}
 	return cstrToGoAndFree(fnMenuBarWaitEventJSON(int32(timeoutMs))), nil
 }
@@ -325,11 +380,14 @@ func MenuBarListItemsJSONEx(includeIcons bool) string {
 	if fnMenuBarListJSONEx != nil {
 		return cstrToGoAndFree(fnMenuBarListJSONEx(boolToInt32(includeIcons)))
 	}
+	if fnMenuBarListJSON == nil {
+		return `{"screen_capture_access":false,"accessibility_trusted":false,"items":[]}`
+	}
 	return cstrToGoAndFree(fnMenuBarListJSON())
 }
 
 func MenuBarTriggerSeq() uint64 {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnMenuBarTrigSeq == nil {
 		return 0
 	}
 	return fnMenuBarTrigSeq()
@@ -362,8 +420,10 @@ func MenuBarCmdDragEx(fromX, fromY, toX, toY, steps int) error {
 	var rc int32
 	if fnMenuBarCmdDragEx != nil {
 		rc = fnMenuBarCmdDragEx(int32(fromX), int32(fromY), int32(toX), int32(toY), int32(steps))
-	} else {
+	} else if fnMenuBarCmdDrag != nil {
 		rc = fnMenuBarCmdDrag(int32(fromX), int32(toX))
+	} else {
+		return fmt.Errorf("tuck_menubar_cmd_drag symbol unavailable")
 	}
 	if rc == -10 {
 		return fmt.Errorf("user_intervened")
@@ -378,6 +438,9 @@ func MenuBarClickAt(x, y int) error {
 	if err := ensureLoaded(); err != nil {
 		return err
 	}
+	if fnMenuBarClickAt == nil {
+		return fmt.Errorf("tuck_menubar_click_at symbol unavailable")
+	}
 	rc := fnMenuBarClickAt(int32(x), int32(y))
 	if rc != 0 {
 		return fmt.Errorf("click-at returned %d", rc)
@@ -386,21 +449,21 @@ func MenuBarClickAt(x, y int) error {
 }
 
 func CapturePreflightAccess() bool {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnCapturePreflight == nil {
 		return false
 	}
 	return fnCapturePreflight() != 0
 }
 
 func CaptureRequestAccess() bool {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnCaptureRequest == nil {
 		return false
 	}
 	return fnCaptureRequest() != 0
 }
 
 func CaptureListWindowsJSON() string {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnCaptureListJSON == nil {
 		return "[]"
 	}
 	return cstrToGoAndFree(fnCaptureListJSON())
@@ -412,6 +475,9 @@ func CaptureCopyPNGClipboard(pngBytes []byte) error {
 	}
 	if err := ensureLoaded(); err != nil {
 		return err
+	}
+	if fnCaptureCopyPNG == nil {
+		return fmt.Errorf("tuck_capture_copy_png_clipboard symbol unavailable")
 	}
 	ok := fnCaptureCopyPNG(uintptr(unsafe.Pointer(&pngBytes[0])), uint64(len(pngBytes)))
 	runtime.KeepAlive(pngBytes)
@@ -425,6 +491,9 @@ func CaptureCopyTextClipboard(text string) error {
 	if err := ensureLoaded(); err != nil {
 		return err
 	}
+	if fnCaptureCopyText == nil {
+		return fmt.Errorf("tuck_capture_copy_text_clipboard symbol unavailable")
+	}
 	if fnCaptureCopyText(text) == 0 {
 		return fmt.Errorf("failed to write text to NSPasteboard")
 	}
@@ -435,11 +504,17 @@ func CaptureReadPNGClipboard() ([]byte, error) {
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if fnCaptureReadPNG == nil {
+		return nil, fmt.Errorf("tuck_capture_read_png_clipboard symbol unavailable")
+	}
 	var outLen uint64
 	ptr := fnCaptureReadPNG(&outLen)
-	if ptr == 0 || outLen == 0 {
+	if ptr == 0 || outLen == 0 || outLen > maxClipboardPNGBytes {
 		if ptr != 0 && fnFreeBuffer != nil {
 			fnFreeBuffer(ptr)
+		}
+		if outLen > maxClipboardPNGBytes {
+			return nil, fmt.Errorf("clipboard PNG exceeds safety limit (%d bytes)", outLen)
 		}
 		return nil, fmt.Errorf("no PNG image in NSPasteboard")
 	}
@@ -464,6 +539,9 @@ func CaptureOverlayStart(directPin, isDark, autoSnap bool, defaultTool, defaultC
 	if err := ensureLoaded(); err != nil {
 		return err
 	}
+	if fnOverlayStart == nil {
+		return fmt.Errorf("tuck_capture_overlay_start symbol unavailable")
+	}
 	rc := fnOverlayStart(
 		boolToInt32(directPin),
 		boolToInt32(isDark),
@@ -479,28 +557,28 @@ func CaptureOverlayStart(directPin, isDark, autoSnap bool, defaultTool, defaultC
 }
 
 func CaptureOverlaySetDark(isDark bool) {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnOverlaySetDark == nil {
 		return
 	}
 	fnOverlaySetDark(boolToInt32(isDark))
 }
 
 func CaptureOverlayClose() {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnOverlayClose == nil {
 		return
 	}
 	fnOverlayClose()
 }
 
 func CaptureOverlayIsActive() bool {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnOverlayIsActive == nil {
 		return false
 	}
 	return fnOverlayIsActive() != 0
 }
 
 func CaptureOverlayPollEventJSON() string {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnOverlayPollEvent == nil {
 		return ""
 	}
 	return cstrToGoAndFree(fnOverlayPollEvent())
@@ -512,6 +590,13 @@ func PinShow(pinID, title string, pngBytes []byte, logicalW, logicalH int, scree
 	}
 	if err := ensureLoaded(); err != nil {
 		return err
+	}
+	if fnPinShow == nil {
+		return fmt.Errorf("tuck_pin_show symbol unavailable")
+	}
+	if math.IsNaN(screenX) || math.IsInf(screenX, 0) || math.IsNaN(screenY) || math.IsInf(screenY, 0) {
+		screenX, screenY = 0, 0
+		hasOrigin = false
 	}
 	rc := fnPinShow(
 		pinID,
@@ -535,35 +620,35 @@ func PinShow(pinID, title string, pngBytes []byte, logicalW, logicalH int, scree
 }
 
 func PinUpdate(pinID string, visible bool, scalePct, opacityPct int, isDark bool) {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnPinUpdate == nil {
 		return
 	}
 	fnPinUpdate(pinID, boolToInt32(visible), int32(scalePct), int32(opacityPct), boolToInt32(isDark))
 }
 
 func PinSetAllDark(isDark bool) {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnPinSetAllDark == nil {
 		return
 	}
 	fnPinSetAllDark(boolToInt32(isDark))
 }
 
 func PinClose(pinID string) {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnPinClose == nil {
 		return
 	}
 	fnPinClose(pinID)
 }
 
 func PinCloseAll() {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnPinCloseAll == nil {
 		return
 	}
 	fnPinCloseAll()
 }
 
 func PinPollEventJSON() string {
-	if err := ensureLoaded(); err != nil {
+	if err := ensureLoaded(); err != nil || fnPinPollEvent == nil {
 		return ""
 	}
 	return cstrToGoAndFree(fnPinPollEvent())
@@ -642,6 +727,12 @@ func VerifyLiveCapsuleDragJSON(testID string, dragDx, dragDy float64) (string, e
 	}
 	if fnVerifyLiveCapsuleDrg == nil {
 		return "", fmt.Errorf("tuck_verify_live_capsule_drag_json symbol unavailable")
+	}
+	if math.IsNaN(dragDx) || math.IsInf(dragDx, 0) {
+		dragDx = 0
+	}
+	if math.IsNaN(dragDy) || math.IsInf(dragDy, 0) {
+		dragDy = 0
 	}
 	return cstrToGoAndFree(fnVerifyLiveCapsuleDrg(testID, dragDx, dragDy)), nil
 }

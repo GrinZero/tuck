@@ -1,6 +1,7 @@
 package whale3d_test
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/pocketlake/tuck/assets"
@@ -79,5 +80,128 @@ func TestProceduralScenePropsAndQAInvariants(t *testing.T) {
 	}
 	if steamCount != 3 {
 		t.Fatalf("expected 3 steam pearls on KeepAwake coffee cup, got %d", steamCount)
+	}
+}
+
+func makeTestGLB(jsonChunk, binChunk []byte) []byte {
+	pad4 := func(b []byte, fill byte) []byte {
+		out := append([]byte(nil), b...)
+		for len(out)%4 != 0 {
+			out = append(out, fill)
+		}
+		return out
+	}
+	jc := pad4(jsonChunk, ' ')
+	bc := pad4(binChunk, 0)
+	totalLen := 12 + 8 + len(jc)
+	if len(bc) > 0 {
+		totalLen += 8 + len(bc)
+	}
+	buf := make([]byte, 0, totalLen)
+	hdr := make([]byte, 12)
+	binary.LittleEndian.PutUint32(hdr[0:4], 0x46546C67)
+	binary.LittleEndian.PutUint32(hdr[4:8], 2)
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(totalLen))
+	buf = append(buf, hdr...)
+
+	ch := make([]byte, 8)
+	binary.LittleEndian.PutUint32(ch[0:4], uint32(len(jc)))
+	binary.LittleEndian.PutUint32(ch[4:8], 0x4E4F534A)
+	buf = append(buf, ch...)
+	buf = append(buf, jc...)
+	if len(bc) > 0 {
+		binary.LittleEndian.PutUint32(ch[0:4], uint32(len(bc)))
+		binary.LittleEndian.PutUint32(ch[4:8], 0x004E4942)
+		buf = append(buf, ch...)
+		buf = append(buf, bc...)
+	}
+	return buf
+}
+
+func TestParseGLBMalformedInputsNeverPanic(t *testing.T) {
+	// 1. Overflowing uint32 jsonLen chunk header (previously caused int(20+jsonLen) wrap/panic on 32-bit or OOB slice).
+	overflowJSON := make([]byte, 24)
+	binary.LittleEndian.PutUint32(overflowJSON[0:4], 0x46546C67)
+	binary.LittleEndian.PutUint32(overflowJSON[4:8], 2)
+	binary.LittleEndian.PutUint32(overflowJSON[8:12], 24)
+	binary.LittleEndian.PutUint32(overflowJSON[12:16], 0xFFFFFFFF)
+	binary.LittleEndian.PutUint32(overflowJSON[16:20], 0x4E4F534A)
+
+	// 2. Overflowing uint32 binLen chunk header.
+	validTinyJSON := []byte(`{"nodes":[]}`)
+	overflowBin := makeTestGLB(validTinyJSON, nil)
+	binHdr := make([]byte, 8)
+	binary.LittleEndian.PutUint32(binHdr[0:4], 0xFFFFFFFF)
+	binary.LittleEndian.PutUint32(binHdr[4:8], 0x004E4942)
+	overflowBin = append(overflowBin, binHdr...)
+
+	// 3. Out-of-range bufferView / negative offsets / absurd count / small byteStride / out-of-bounds indices.
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"nil", nil},
+		{"short", []byte("glTF")},
+		{"bad_magic", make([]byte, 32)},
+		{"overflow_json_len", overflowJSON},
+		{"overflow_bin_len", overflowBin},
+		{"invalid_json", makeTestGLB([]byte(`{broken`), nil)},
+		{
+			"bad_buffer_view_index",
+			makeTestGLB([]byte(`{
+				"accessors":[
+					{"bufferView":99,"componentType":5126,"count":3,"type":"VEC3"},
+					{"bufferView":0,"componentType":5125,"count":3,"type":"SCALAR"}
+				],
+				"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0},"indices":1}]}]
+			}`), make([]byte, 64)),
+		},
+		{
+			"negative_offset_and_absurd_count",
+			makeTestGLB([]byte(`{
+				"bufferViews":[{"byteOffset":-16,"byteLength":64}],
+				"accessors":[
+					{"bufferView":0,"byteOffset":-4,"componentType":5126,"count":99999999,"type":"VEC3"},
+					{"bufferView":0,"componentType":5125,"count":3,"type":"SCALAR"}
+				],
+				"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0},"indices":1}]}]
+			}`), make([]byte, 64)),
+		},
+		{
+			"stride_smaller_than_element",
+			makeTestGLB([]byte(`{
+				"bufferViews":[{"byteOffset":0,"byteLength":64,"byteStride":2}],
+				"accessors":[
+					{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+					{"bufferView":0,"componentType":5125,"count":3,"type":"SCALAR"}
+				],
+				"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0},"indices":1}]}]
+			}`), make([]byte, 64)),
+		},
+		{
+			"out_of_bounds_vertex_index",
+			makeTestGLB([]byte(`{
+				"bufferViews":[{"byteOffset":0,"byteLength":36},{"byteOffset":36,"byteLength":12}],
+				"accessors":[
+					{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+					{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}
+				],
+				"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0},"indices":1}]}]
+			}`), func() []byte {
+				b := make([]byte, 48)
+				binary.LittleEndian.PutUint32(b[36:40], 0)
+				binary.LittleEndian.PutUint32(b[40:44], 1)
+				binary.LittleEndian.PutUint32(b[44:48], 999) // OOB vertex index
+				return b
+			}()),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := whale3d.ParseGLB(tc.data); err == nil {
+				t.Fatalf("expected error for malformed GLB %q, got nil", tc.name)
+			}
+		})
 	}
 }

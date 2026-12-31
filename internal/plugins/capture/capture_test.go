@@ -6,9 +6,11 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/pocketlake/tuck/internal/config"
@@ -274,5 +276,61 @@ func TestCaptureAnnotationsPinLifecycleAndSwatches(t *testing.T) {
 		if err != nil || pbCfg.Width != 840 || pbCfg.Height != 520 {
 			t.Fatalf("clipboard PNG dims = %dx%d err=%v, want 840x520", pbCfg.Width, pbCfg.Height, err)
 		}
+	}
+}
+
+func TestCaptureStabilityNilAndNonFiniteBoundaries(t *testing.T) {
+	if _, err := capture.EncodeImage(nil, "png"); err == nil {
+		t.Fatalf("expected error from EncodeImage(nil)")
+	}
+
+	p := capture.New(plugin.HostCallbacks{})
+	defer func() { _ = p.Close() }()
+	p.SetStatusListener(func(capture.Status) {
+		panic("simulated capture listener panic")
+	})
+
+	if _, err := p.AddPin("nil-img", nil); err == nil {
+		t.Fatalf("expected error from AddPin(title, nil)")
+	}
+
+	// Valid tiny 2x2 PNG with NaN/Inf coords & absurd dimensions must sanitize cleanly.
+	tiny := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	tinyPNG, err := capture.EncodeImage(tiny, "png")
+	if err != nil {
+		t.Fatalf("EncodeImage tiny: %v", err)
+	}
+	pin, err := p.AddPinFromPNG("edge", tinyPNG, 999999, -50, math.NaN(), math.Inf(1), true)
+	if err != nil {
+		t.Fatalf("AddPinFromPNG with non-finite coords failed: %v", err)
+	}
+	if pin.HasOrigin || pin.Width > 16384 || pin.Height <= 0 {
+		t.Fatalf("expected sanitized pin origin/dimensions, got %+v", pin)
+	}
+
+	// RenderAnnotatedImageScaled with nil src, NaN/Inf scale, and extreme/non-finite annotations must never panic or hang.
+	if out := capture.RenderAnnotatedImageScaled(nil, capture.Rect2D{W: 10, H: 10}, nil, 1.0); out == nil {
+		t.Fatalf("expected non-nil fallback image for nil src")
+	}
+	base := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	extremeAnns := []capture.Annotation{
+		{Tool: capture.ToolRect, ColorHex: "bad", StrokeWidth: math.NaN(), Start: capture.Point2D{X: math.NaN(), Y: 0}, End: capture.Point2D{X: 1e9, Y: 1e9}},
+		{Tool: capture.ToolEllipse, ColorHex: "#FF0000", StrokeWidth: 500, Start: capture.Point2D{X: -1e7, Y: -1e7}, End: capture.Point2D{X: 1e7, Y: 1e7}},
+		{Tool: capture.ToolArrow, ColorHex: "#00FF00", StrokeWidth: math.Inf(1), Start: capture.Point2D{X: -50000, Y: 0}, End: capture.Point2D{X: 50000, Y: 50000}},
+		{Tool: capture.ToolPen, ColorHex: "#0000FF", StrokeWidth: 2, Points: []capture.Point2D{{X: math.NaN(), Y: 0}, {X: 10, Y: 10}, {X: 1e8, Y: -1e8}}},
+		{Tool: capture.ToolMosaic, ColorHex: "#FFFFFF", StrokeWidth: 0, Start: capture.Point2D{X: -1e6, Y: -1e6}, End: capture.Point2D{X: 1e6, Y: 1e6}},
+		{Tool: capture.ToolText, ColorHex: "#FFFFFF", StrokeWidth: 3, Start: capture.Point2D{X: 5, Y: 5}, Text: strings.Repeat("LONGTEXT", 200)},
+		{Tool: capture.ToolNumber, ColorHex: "#FFFFFF", StrokeWidth: 3, Start: capture.Point2D{X: 20, Y: 20}, Number: -99},
+	}
+	out := capture.RenderAnnotatedImageScaled(base, capture.Rect2D{X: -10, Y: -10, W: 120, H: 120}, extremeAnns, math.NaN())
+	if out == nil || out.Bounds().Dx() <= 0 || out.Bounds().Dy() <= 0 {
+		t.Fatalf("unexpected rendered output for extreme annotations: %v", out)
+	}
+
+	// GeneratePreviewCanvas clamps zero/negative and absurdly large dimensions cleanly.
+	smallPrev := capture.GeneratePreviewCanvas(0, -10, true)
+	bigPrev := capture.GeneratePreviewCanvas(99999, 99999, false)
+	if smallPrev.Bounds().Dx() < 16 || bigPrev.Bounds().Dx() > 4096 || bigPrev.Bounds().Dy() > 4096 {
+		t.Fatalf("GeneratePreviewCanvas failed to clamp bounds: small=%v big=%v", smallPrev.Bounds(), bigPrev.Bounds())
 	}
 }

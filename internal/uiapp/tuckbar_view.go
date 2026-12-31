@@ -1,7 +1,6 @@
 package uiapp
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -396,12 +395,15 @@ func firstDisplayRune(s string) string {
 }
 
 func truncateLabel(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
 	rs := []rune(strings.TrimSpace(s))
 	if len(rs) <= maxRunes {
 		return string(rs)
 	}
-	if maxRunes <= 1 {
-		return fmt.Sprintf("%c", rs[0])
+	if maxRunes == 1 {
+		return string(rs[:1])
 	}
 	return string(rs[:maxRunes-1]) + "…"
 }

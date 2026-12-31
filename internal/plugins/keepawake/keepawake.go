@@ -3,6 +3,7 @@ package keepawake
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -68,6 +69,8 @@ type Plugin struct {
 	nowFn     func() time.Time
 
 	mu                  sync.Mutex
+	closed              bool
+	opGen               uint64
 	state               plugin.PluginState
 	cfg                 config.KeepAwakeConfig
 	active              bool
@@ -82,8 +85,9 @@ type Plugin struct {
 	lastMessage         string
 	onStatusChange      func(Status)
 
-	stopCh chan struct{}
-	doneCh chan struct{}
+	closeOnce sync.Once
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 }
 
 // Meta returns declarative metadata for the KeepAwake plugin.
@@ -222,17 +226,32 @@ func (p *Plugin) Invoke(method string, input []byte) ([]byte, error) {
 	}
 }
 
+func (p *Plugin) notifyListener(fn func(Status)) {
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] keepawake status listener recovered panic: %v\n", r)
+		}
+	}()
+	fn(p.Status())
+}
+
 func (p *Plugin) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.opGen++
+	p.mu.Unlock()
+
 	p.Stop("插件关闭，已释放电源断言")
 	activePluginsMu.Lock()
 	delete(activePlugins, p)
 	activePluginsMu.Unlock()
 
-	select {
-	case <-p.stopCh:
-	default:
+	p.closeOnce.Do(func() {
 		close(p.stopCh)
-	}
+	})
 	<-p.doneCh
 	return nil
 }
@@ -254,6 +273,10 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	pwr := p.backend.ReadPowerInfo()
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return fmt.Errorf("keepawake plugin closed")
+	}
 	p.power = pwr
 	cfg := p.cfg
 	// Check low battery protection before acquiring assertion.
@@ -265,12 +288,14 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 		wasActive := p.active
 		p.mu.Unlock()
 		p.Stop(msg)
-		if !wasActive && listener != nil {
-			listener(p.Status())
+		if !wasActive {
+			p.notifyListener(listener)
 		}
 		return nil
 	}
 
+	p.opGen++
+	gen := p.opGen
 	oldID := p.assertionID
 	p.assertionID = 0
 	p.mu.Unlock()
@@ -283,20 +308,27 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	id, err := p.backend.Acquire(assertType, "Tuck KeepAwake Active")
 	if err != nil {
 		p.mu.Lock()
-		p.active = false
-		p.state = plugin.StateDeactivated
-		p.assertionKind = "none"
-		p.lastMessage = "创建 IOKit 电源断言失败：" + err.Error()
+		if !p.closed && p.opGen == gen {
+			p.active = false
+			p.state = plugin.StateDeactivated
+			p.assertionKind = "none"
+			p.lastMessage = "创建 IOKit 电源断言失败：" + err.Error()
+		}
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyListener(listener)
 		return err
 	}
 
 	now := p.nowFn()
 	p.mu.Lock()
+	if p.closed || p.opGen != gen {
+		p.mu.Unlock()
+		if id != 0 {
+			_ = p.backend.Release(id)
+		}
+		return nil
+	}
 	p.assertionID = id
 	p.assertionKind = kind
 	p.active = true
@@ -320,9 +352,7 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyListener(listener)
 	return nil
 }
 
@@ -332,6 +362,10 @@ func (p *Plugin) AddMinutes(minutes int) {
 		return
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	active := p.active
 	indef := p.indefinite
 	if active && !indef {
@@ -342,9 +376,7 @@ func (p *Plugin) AddMinutes(minutes int) {
 		p.lastMessage = fmt.Sprintf("已延长 %d 分钟", minutes)
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyListener(listener)
 		return
 	}
 	p.mu.Unlock()
@@ -356,6 +388,7 @@ func (p *Plugin) AddMinutes(minutes int) {
 // Stop releases the IOKit assertion immediately and returns to standby.
 func (p *Plugin) Stop(reason string) {
 	p.mu.Lock()
+	p.opGen++
 	oldID := p.assertionID
 	p.assertionID = 0
 	wasActive := p.active
@@ -376,17 +409,19 @@ func (p *Plugin) Stop(reason string) {
 	if oldID != 0 {
 		_ = p.backend.Release(oldID)
 	}
-	if wasActive && listener != nil {
-		listener(p.Status())
+	if wasActive {
+		p.notifyListener(listener)
 	}
 }
 
 func (p *Plugin) reacquireAssertion() error {
 	p.mu.Lock()
-	if !p.active {
+	if p.closed || !p.active {
 		p.mu.Unlock()
 		return nil
 	}
+	p.opGen++
+	gen := p.opGen
 	oldID := p.assertionID
 	p.assertionID = 0
 	cfg := p.cfg
@@ -403,20 +438,25 @@ func (p *Plugin) reacquireAssertion() error {
 		return err
 	}
 	p.mu.Lock()
+	if p.closed || !p.active || p.opGen != gen {
+		p.mu.Unlock()
+		if id != 0 {
+			_ = p.backend.Release(id)
+		}
+		return nil
+	}
 	p.assertionID = id
 	p.assertionKind = kind
 	listener := p.onStatusChange
 	p.mu.Unlock()
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyListener(listener)
 	return nil
 }
 
 // StepSecond advances countdown by 1 second (called by background ticker or unit tests).
 func (p *Plugin) StepSecond() {
 	p.mu.Lock()
-	if !p.active || p.indefinite {
+	if p.closed || !p.active || p.indefinite {
 		p.mu.Unlock()
 		return
 	}
@@ -424,9 +464,7 @@ func (p *Plugin) StepSecond() {
 		p.remainingSeconds--
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyListener(listener)
 		return
 	}
 	p.mu.Unlock()
@@ -435,8 +473,19 @@ func (p *Plugin) StepSecond() {
 
 // EvaluatePowerGuards refreshes battery/AC info and enforces low-battery stop and AC auto-enable.
 func (p *Plugin) EvaluatePowerGuards() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+
 	pwr := p.backend.ReadPowerInfo()
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	prevAC := p.power.OnACPower
 	p.power = pwr
 	cfg := p.cfg
@@ -457,18 +506,31 @@ func (p *Plugin) EvaluatePowerGuards() {
 
 func (p *Plugin) tickerLoop() {
 	defer close(p.doneCh)
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] keepawake ticker recovered panic: %v\n", r)
+		}
+	}()
 	secTicker := time.NewTicker(1 * time.Second)
 	pwrTicker := time.NewTicker(10 * time.Second)
 	defer secTicker.Stop()
 	defer pwrTicker.Stop()
+	runSafe := func(fn func()) {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] keepawake tick recovered panic: %v\n", r)
+			}
+		}()
+		fn()
+	}
 	for {
 		select {
 		case <-p.stopCh:
 			return
 		case <-secTicker.C:
-			p.StepSecond()
+			runSafe(p.StepSecond)
 		case <-pwrTicker.C:
-			p.EvaluatePowerGuards()
+			runSafe(p.EvaluatePowerGuards)
 		}
 	}
 }

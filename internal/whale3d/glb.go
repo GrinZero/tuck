@@ -139,25 +139,27 @@ func ParseGLB(data []byte) (*Scene, error) {
 		return nil, fmt.Errorf("unsupported glb version: %d", ver)
 	}
 
-	jsonLen := int(binary.LittleEndian.Uint32(data[12:16]))
+	jsonLenU32 := binary.LittleEndian.Uint32(data[12:16])
 	jsonType := binary.LittleEndian.Uint32(data[16:20])
-	if jsonType != 0x4E4F534A || 20+jsonLen > len(data) {
+	if jsonType != 0x4E4F534A || uint64(20)+uint64(jsonLenU32) > uint64(len(data)) {
 		return nil, fmt.Errorf("invalid glb JSON chunk")
 	}
+	jsonLen := int(jsonLenU32)
 	var doc gltfDoc
 	if err := json.Unmarshal(data[20:20+jsonLen], &doc); err != nil {
 		return nil, fmt.Errorf("decode glb JSON: %w", err)
 	}
 
 	binOffset := 20 + jsonLen
-	if binOffset+8 > len(data) {
+	if uint64(binOffset)+8 > uint64(len(data)) {
 		return nil, fmt.Errorf("missing glb BIN chunk")
 	}
-	binLen := int(binary.LittleEndian.Uint32(data[binOffset : binOffset+4]))
+	binLenU32 := binary.LittleEndian.Uint32(data[binOffset : binOffset+4])
 	binType := binary.LittleEndian.Uint32(data[binOffset+4 : binOffset+8])
-	if binType != 0x004E4942 || binOffset+8+binLen > len(data) {
+	if binType != 0x004E4942 || uint64(binOffset)+8+uint64(binLenU32) > uint64(len(data)) {
 		return nil, fmt.Errorf("invalid glb BIN chunk")
 	}
+	binLen := int(binLenU32)
 	bin := data[binOffset+8 : binOffset+8+binLen]
 
 	out := &Scene{
@@ -222,6 +224,44 @@ func ParseGLB(data []byte) (*Scene, error) {
 		}
 	}
 
+	const maxAccessorCount = 10_000_000
+	validateAccessorSpan := func(accIdx int, acc gltfAccessor, elemSize int) (base int, stride int, err error) {
+		if acc.Count < 0 || acc.Count > maxAccessorCount {
+			return 0, 0, fmt.Errorf("accessor %d invalid count %d", accIdx, acc.Count)
+		}
+		if acc.BufferView < 0 || acc.BufferView >= len(doc.BufferViews) {
+			return 0, 0, fmt.Errorf("accessor %d bufferView %d out of range", accIdx, acc.BufferView)
+		}
+		bv := doc.BufferViews[acc.BufferView]
+		if bv.ByteOffset < 0 || acc.ByteOffset < 0 || bv.ByteStride < 0 {
+			return 0, 0, fmt.Errorf("accessor %d negative offset or stride", accIdx)
+		}
+		stride = bv.ByteStride
+		if stride == 0 {
+			stride = elemSize
+		}
+		if stride < elemSize {
+			return 0, 0, fmt.Errorf("accessor %d stride %d smaller than element size %d", accIdx, stride, elemSize)
+		}
+		base64 := int64(bv.ByteOffset) + int64(acc.ByteOffset)
+		if base64 < 0 || base64 > int64(len(bin)) {
+			return 0, 0, fmt.Errorf("accessor %d base offset out of BIN bounds", accIdx)
+		}
+		if acc.Count > 0 {
+			lastEnd := base64 + int64(acc.Count-1)*int64(stride) + int64(elemSize)
+			if lastEnd < base64 || lastEnd > int64(len(bin)) {
+				return 0, 0, fmt.Errorf("accessor %d out of BIN bounds", accIdx)
+			}
+			if bv.ByteLength > 0 {
+				bvEnd := int64(bv.ByteOffset) + int64(bv.ByteLength)
+				if lastEnd > bvEnd {
+					return 0, 0, fmt.Errorf("accessor %d exceeds bufferView length", accIdx)
+				}
+			}
+		}
+		return int(base64), stride, nil
+	}
+
 	readVec3 := func(accIdx int) ([][3]float32, error) {
 		if accIdx < 0 || accIdx >= len(doc.Accessors) {
 			return nil, fmt.Errorf("accessor %d out of range", accIdx)
@@ -230,18 +270,13 @@ func ParseGLB(data []byte) (*Scene, error) {
 		if acc.ComponentType != 5126 || acc.Type != "VEC3" {
 			return nil, fmt.Errorf("accessor %d expected float32 VEC3, got comp=%d type=%s", accIdx, acc.ComponentType, acc.Type)
 		}
-		bv := doc.BufferViews[acc.BufferView]
-		stride := bv.ByteStride
-		if stride == 0 {
-			stride = 12
+		base, stride, err := validateAccessorSpan(accIdx, acc, 12)
+		if err != nil {
+			return nil, err
 		}
-		base := bv.ByteOffset + acc.ByteOffset
 		res := make([][3]float32, acc.Count)
 		for k := 0; k < acc.Count; k++ {
 			off := base + k*stride
-			if off+12 > len(bin) {
-				return nil, fmt.Errorf("accessor %d out of BIN bounds", accIdx)
-			}
 			res[k][0] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off : off+4]))
 			res[k][1] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off+4 : off+8]))
 			res[k][2] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off+8 : off+12]))
@@ -254,48 +289,38 @@ func ParseGLB(data []byte) (*Scene, error) {
 			return nil, fmt.Errorf("index accessor %d out of range", accIdx)
 		}
 		acc := doc.Accessors[accIdx]
-		bv := doc.BufferViews[acc.BufferView]
-		base := bv.ByteOffset + acc.ByteOffset
+		var elemSize int
+		switch acc.ComponentType {
+		case 5123: // UNSIGNED_SHORT
+			elemSize = 2
+		case 5125: // UNSIGNED_INT
+			elemSize = 4
+		case 5121: // UNSIGNED_BYTE
+			elemSize = 1
+		default:
+			return nil, fmt.Errorf("unsupported index component type %d", acc.ComponentType)
+		}
+		base, stride, err := validateAccessorSpan(accIdx, acc, elemSize)
+		if err != nil {
+			return nil, err
+		}
 		res := make([]uint32, acc.Count)
 		switch acc.ComponentType {
 		case 5123: // UNSIGNED_SHORT
-			stride := bv.ByteStride
-			if stride == 0 {
-				stride = 2
-			}
 			for k := 0; k < acc.Count; k++ {
 				off := base + k*stride
-				if off+2 > len(bin) {
-					return nil, fmt.Errorf("uint16 index out of bounds")
-				}
 				res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
 			}
 		case 5125: // UNSIGNED_INT
-			stride := bv.ByteStride
-			if stride == 0 {
-				stride = 4
-			}
 			for k := 0; k < acc.Count; k++ {
 				off := base + k*stride
-				if off+4 > len(bin) {
-					return nil, fmt.Errorf("uint32 index out of bounds")
-				}
 				res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
 			}
 		case 5121: // UNSIGNED_BYTE
-			stride := bv.ByteStride
-			if stride == 0 {
-				stride = 1
-			}
 			for k := 0; k < acc.Count; k++ {
 				off := base + k*stride
-				if off+1 > len(bin) {
-					return nil, fmt.Errorf("uint8 index out of bounds")
-				}
 				res[k] = uint32(bin[off])
 			}
-		default:
-			return nil, fmt.Errorf("unsupported index component type %d", acc.ComponentType)
 		}
 		return res, nil
 	}
@@ -322,6 +347,11 @@ func ParseGLB(data []byte) (*Scene, error) {
 			}
 			if len(positions) != len(normals) {
 				return nil, fmt.Errorf("mesh %s pos/normal length mismatch", m.Name)
+			}
+			for _, idx := range indices {
+				if int(idx) >= len(positions) {
+					return nil, fmt.Errorf("mesh %s vertex index %d out of range (%d vertices)", m.Name, idx, len(positions))
+				}
 			}
 			verts := make([]float32, len(positions)*6)
 			for v := range positions {

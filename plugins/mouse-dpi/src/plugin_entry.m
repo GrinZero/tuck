@@ -3,6 +3,8 @@
 #include "hidpp20.h"
 #include "nsgo_nativeext.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -41,37 +43,55 @@ static nsgo_nativeext_status_t write_nsdata_out(NSData *data, nsgo_nativeext_buf
 typedef struct mouse_dpi_plugin {
     nsgo_nativeext_host_v1 host;
     nsgo_nativeext_handle_t meta_handle;
-    bool active;
+    atomic_bool active;
     bool auto_apply_on_launch;
     bool auto_restore_on_reconnect;
 } mouse_dpi_plugin_t;
 
+static pthread_mutex_t g_dpi_plugin_lock = PTHREAD_MUTEX_INITIALIZER;
 static mouse_dpi_plugin_t g_dpi_plugin;
+
+static NSString *md_safe_utf8(const char *s, NSString *fallback) {
+    if (!s) return fallback;
+    NSString *str = [NSString stringWithUTF8String:s];
+    return str ?: fallback;
+}
 
 static void on_dpi_monitor_event(const char *kind, const char *message, const char *payload_json, void *ctx) {
     mouse_dpi_plugin_t *p = (mouse_dpi_plugin_t *)ctx;
-    if (!p || !p->active || !p->host.invoke_host) {
+    if (!p || !atomic_load(&p->active)) {
+        return;
+    }
+    pthread_mutex_lock(&g_dpi_plugin_lock);
+    nsgo_nativeext_host_v1 host = p->host;
+    bool isActive = atomic_load(&p->active);
+    pthread_mutex_unlock(&g_dpi_plugin_lock);
+    if (!isActive || !host.invoke_host) {
         return;
     }
     @autoreleasepool {
-        NSDictionary *ev = @{
-            @"kind": kind ? [NSString stringWithUTF8String:kind] : @"dpi_event",
-            @"message": message ? [NSString stringWithUTF8String:message] : @"",
-            @"payload": payload_json ? [NSString stringWithUTF8String:payload_json] : @""
-        };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
-        if (!json) {
-            return;
+        @try {
+            NSDictionary *ev = @{
+                @"kind": md_safe_utf8(kind, @"dpi_event"),
+                @"message": md_safe_utf8(message, @""),
+                @"payload": md_safe_utf8(payload_json, @"")
+            };
+            NSData *json = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
+            if (!json) {
+                return;
+            }
+            nsgo_nativeext_invoke_v1 req;
+            memset(&req, 0, sizeof(req));
+            req.struct_size = (uint32_t)sizeof(req);
+            req.flags = NSGO_NATIVEEXT_INVOKE_ASYNC;
+            req.service = str_bytes("toolkit.events");
+            req.method = str_bytes("emit");
+            req.payload.ptr = (const uint8_t *)json.bytes;
+            req.payload.len = (uint64_t)json.length;
+            (void)host.invoke_host(host.host_handle, &req);
+        } @catch (NSException *ex) {
+            (void)ex;
         }
-        nsgo_nativeext_invoke_v1 req;
-        memset(&req, 0, sizeof(req));
-        req.struct_size = (uint32_t)sizeof(req);
-        req.flags = NSGO_NATIVEEXT_INVOKE_ASYNC;
-        req.service = str_bytes("toolkit.events");
-        req.method = str_bytes("emit");
-        req.payload.ptr = (const uint8_t *)json.bytes;
-        req.payload.len = (uint64_t)json.length;
-        (void)p->host.invoke_host(p->host.host_handle, &req);
     }
 }
 
@@ -117,59 +137,106 @@ static nsgo_nativeext_status_t mouse_dpi_init(
     if (!host || !out_instance) {
         return NSGO_NATIVEEXT_ERR_INVALID_ARG;
     }
-    memset(&g_dpi_plugin, 0, sizeof(g_dpi_plugin));
-    g_dpi_plugin.host = *host;
-    g_dpi_plugin.active = false;
-    g_dpi_plugin.auto_apply_on_launch = true;
-    g_dpi_plugin.auto_restore_on_reconnect = true;
-    *out_instance = 1;
-    return NSGO_NATIVEEXT_OK;
+    @autoreleasepool {
+        @try {
+            md_monitor_stop();
+            pthread_mutex_lock(&g_dpi_plugin_lock);
+            memset(&g_dpi_plugin, 0, sizeof(g_dpi_plugin));
+            g_dpi_plugin.host = *host;
+            atomic_store(&g_dpi_plugin.active, false);
+            g_dpi_plugin.auto_apply_on_launch = true;
+            g_dpi_plugin.auto_restore_on_reconnect = true;
+            pthread_mutex_unlock(&g_dpi_plugin_lock);
+            *out_instance = 1;
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
+    }
 }
 
 static nsgo_nativeext_status_t mouse_dpi_activate(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_dpi_plugin.active = true;
+    @autoreleasepool {
+        @try {
+            pthread_mutex_lock(&g_dpi_plugin_lock);
+            nsgo_nativeext_host_v1 host = g_dpi_plugin.host;
+            atomic_store(&g_dpi_plugin.active, true);
+            pthread_mutex_unlock(&g_dpi_plugin_lock);
 
-    const char *meta_json =
-        "{"
-        "\"id\":\"dev.pocketlake.tuck.mouse-dpi\","
-        "\"name\":\"鼠标 DPI（HID++ 2.0）\","
-        "\"version\":\"0.3.4\","
-        "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，支持蓝牙重连与唤醒自动恢复\","
-        "\"settings_kind\":\"mouse-dpi\","
-        "\"capabilities\":[\"hidpp20-dpi\",\"iokit-non-exclusive\",\"reconnect-monitor\"]"
-        "}";
+            if (!host.invoke_host) {
+                atomic_store(&g_dpi_plugin.active, false);
+                return NSGO_NATIVEEXT_ERR_INVALID_ARG;
+            }
 
-    nsgo_nativeext_invoke_v1 reg;
-    memset(&reg, 0, sizeof(reg));
-    reg.struct_size = (uint32_t)sizeof(reg);
-    reg.service = str_bytes("toolkit.plugins");
-    reg.method = str_bytes("register_meta");
-    reg.payload = str_bytes(meta_json);
+            const char *meta_json =
+                "{"
+                "\"id\":\"dev.pocketlake.tuck.mouse-dpi\","
+                "\"name\":\"鼠标 DPI（HID++ 2.0）\","
+                "\"version\":\"0.3.4\","
+                "\"description\":\"通过轻量 HID++ 2.0 指令直连读写罗技鼠标硬件 DPI，支持蓝牙重连与唤醒自动恢复\","
+                "\"settings_kind\":\"mouse-dpi\","
+                "\"capabilities\":[\"hidpp20-dpi\",\"iokit-non-exclusive\",\"reconnect-monitor\"]"
+                "}";
 
-    nsgo_nativeext_status_t st = g_dpi_plugin.host.invoke_host(g_dpi_plugin.host.host_handle, &reg);
-    if (st != NSGO_NATIVEEXT_OK) {
-        g_dpi_plugin.active = false;
-        return st;
+            nsgo_nativeext_invoke_v1 reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.struct_size = (uint32_t)sizeof(reg);
+            reg.service = str_bytes("toolkit.plugins");
+            reg.method = str_bytes("register_meta");
+            reg.payload = str_bytes(meta_json);
+
+            nsgo_nativeext_status_t st = host.invoke_host(host.host_handle, &reg);
+            if (st != NSGO_NATIVEEXT_OK) {
+                atomic_store(&g_dpi_plugin.active, false);
+                return st;
+            }
+            pthread_mutex_lock(&g_dpi_plugin_lock);
+            g_dpi_plugin.meta_handle = reg.out_handle;
+            pthread_mutex_unlock(&g_dpi_plugin_lock);
+            md_monitor_start(on_dpi_monitor_event, &g_dpi_plugin);
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            atomic_store(&g_dpi_plugin.active, false);
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
     }
-    g_dpi_plugin.meta_handle = reg.out_handle;
-    md_monitor_start(on_dpi_monitor_event, &g_dpi_plugin);
-    return NSGO_NATIVEEXT_OK;
 }
 
 static nsgo_nativeext_status_t mouse_dpi_deactivate(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_dpi_plugin.active = false;
-    md_monitor_stop();
-    g_dpi_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
-    return NSGO_NATIVEEXT_OK;
+    @autoreleasepool {
+        @try {
+            atomic_store(&g_dpi_plugin.active, false);
+            md_monitor_stop();
+            pthread_mutex_lock(&g_dpi_plugin_lock);
+            g_dpi_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
+            pthread_mutex_unlock(&g_dpi_plugin_lock);
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
+    }
 }
 
 static nsgo_nativeext_status_t mouse_dpi_destroy(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_dpi_plugin.active = false;
-    md_monitor_stop();
-    return NSGO_NATIVEEXT_OK;
+    @autoreleasepool {
+        @try {
+            atomic_store(&g_dpi_plugin.active, false);
+            md_monitor_stop();
+            pthread_mutex_lock(&g_dpi_plugin_lock);
+            g_dpi_plugin.host.invoke_host = NULL;
+            pthread_mutex_unlock(&g_dpi_plugin_lock);
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
+    }
 }
 
 static nsgo_nativeext_status_t mouse_dpi_invoke(
@@ -183,84 +250,114 @@ static nsgo_nativeext_status_t mouse_dpi_invoke(
         return NSGO_NATIVEEXT_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        NSString *m = [[NSString alloc] initWithBytes:method->ptr length:(NSUInteger)method->len encoding:NSUTF8StringEncoding];
+        @try {
+            NSString *m = [[NSString alloc] initWithBytes:method->ptr length:(NSUInteger)method->len encoding:NSUTF8StringEncoding];
+            if (!m) {
+                return NSGO_NATIVEEXT_ERR_INVALID_ARG;
+            }
 
-        if ([m isEqualToString:@"apply_config"]) {
-            if (input && input->ptr && input->len > 0) {
-                NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
-                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    NSDictionary *dict = (NSDictionary *)obj;
-                    if ([dict[@"auto_apply_on_launch"] respondsToSelector:@selector(boolValue)]) {
-                        g_dpi_plugin.auto_apply_on_launch = [dict[@"auto_apply_on_launch"] boolValue];
-                    }
-                    if ([dict[@"auto_restore_on_reconnect"] respondsToSelector:@selector(boolValue)]) {
-                        g_dpi_plugin.auto_restore_on_reconnect = [dict[@"auto_restore_on_reconnect"] boolValue];
+            if ([m isEqualToString:@"apply_config"]) {
+                bool hasApply = false, valApply = false;
+                bool hasRestore = false, valRestore = false;
+                if (input && input->ptr && input->len > 0) {
+                    NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if ([obj isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *dict = (NSDictionary *)obj;
+                        if ([dict[@"auto_apply_on_launch"] respondsToSelector:@selector(boolValue)]) {
+                            hasApply = true;
+                            valApply = [dict[@"auto_apply_on_launch"] boolValue];
+                        }
+                        if ([dict[@"auto_restore_on_reconnect"] respondsToSelector:@selector(boolValue)]) {
+                            hasRestore = true;
+                            valRestore = [dict[@"auto_restore_on_reconnect"] boolValue];
+                        }
                     }
                 }
-            }
-            NSDictionary *resp = @{
-                @"active": [NSNumber numberWithBool:g_dpi_plugin.active ? YES : NO],
-                @"auto_apply_on_launch": [NSNumber numberWithBool:g_dpi_plugin.auto_apply_on_launch ? YES : NO],
-                @"auto_restore_on_reconnect": [NSNumber numberWithBool:g_dpi_plugin.auto_restore_on_reconnect ? YES : NO],
-                @"applied": @YES
-            };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
-            return write_nsdata_out(json, output);
-        }
-
-        if ([m isEqualToString:@"get_status"]) {
-            NSDictionary *perm = md_check_input_monitoring_status();
-            NSDictionary *resp = @{
-                @"active": [NSNumber numberWithBool:g_dpi_plugin.active ? YES : NO],
-                @"auto_apply_on_launch": [NSNumber numberWithBool:g_dpi_plugin.auto_apply_on_launch ? YES : NO],
-                @"auto_restore_on_reconnect": [NSNumber numberWithBool:g_dpi_plugin.auto_restore_on_reconnect ? YES : NO],
-                @"input_monitoring_access": perm[@"input_monitoring_access"] ?: @"unknown",
-                @"app_identity": perm[@"app_identity"] ?: @{}
-            };
-            NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
-            return write_nsdata_out(json, output);
-        }
-
-        if ([m isEqualToString:@"list_devices"]) {
-            NSDictionary *resp = md_list_hidpp_devices_result();
-            NSData *json = [NSJSONSerialization dataWithJSONObject:resp ?: @{ @"devices": @[] } options:0 error:nil];
-            return write_nsdata_out(json, output);
-        }
-
-        if ([m isEqualToString:@"request_input_monitoring"]) {
-            NSDictionary *resp = md_request_input_monitoring_access();
-            NSData *json = [NSJSONSerialization dataWithJSONObject:resp ?: @{} options:0 error:nil];
-            return write_nsdata_out(json, output);
-        }
-
-        if ([m isEqualToString:@"set_dpi"]) {
-            NSDictionary *req = @{};
-            if (input && input->ptr && input->len > 0) {
-                NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
-                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    req = (NSDictionary *)obj;
-                }
-            }
-            NSString *devKey = [req[@"device_key"] isKindOfClass:[NSString class]] ? req[@"device_key"] : @"";
-            int dpiVal = [req[@"dpi"] respondsToSelector:@selector(intValue)] ? [req[@"dpi"] intValue] : 0;
-            if (dpiVal <= 0 || dpiVal > 32000) {
-                NSDictionary *errResp = @{ @"ok": @NO, @"readback_verified": @NO, @"error": @"Invalid DPI value" };
-                NSData *json = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                pthread_mutex_lock(&g_dpi_plugin_lock);
+                if (hasApply) g_dpi_plugin.auto_apply_on_launch = valApply;
+                if (hasRestore) g_dpi_plugin.auto_restore_on_reconnect = valRestore;
+                bool isActive = atomic_load(&g_dpi_plugin.active);
+                bool curApply = g_dpi_plugin.auto_apply_on_launch;
+                bool curRestore = g_dpi_plugin.auto_restore_on_reconnect;
+                pthread_mutex_unlock(&g_dpi_plugin_lock);
+                NSDictionary *resp = @{
+                    @"active": [NSNumber numberWithBool:isActive ? YES : NO],
+                    @"auto_apply_on_launch": [NSNumber numberWithBool:curApply ? YES : NO],
+                    @"auto_restore_on_reconnect": [NSNumber numberWithBool:curRestore ? YES : NO],
+                    @"applied": @YES
+                };
+                NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil]
+                                   ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
                 return write_nsdata_out(json, output);
             }
-            NSDictionary *res = md_set_hidpp_dpi(devKey, (uint16_t)dpiVal);
-            NSData *json = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
-            return write_nsdata_out(json, output);
-        }
 
-        if ([m isEqualToString:@"test_codec"]) {
-            NSData *json = run_codec_self_test();
-            return write_nsdata_out(json, output);
-        }
+            if ([m isEqualToString:@"get_status"]) {
+                NSDictionary *perm = md_check_input_monitoring_status() ?: @{};
+                pthread_mutex_lock(&g_dpi_plugin_lock);
+                bool isActive = atomic_load(&g_dpi_plugin.active);
+                bool curApply = g_dpi_plugin.auto_apply_on_launch;
+                bool curRestore = g_dpi_plugin.auto_restore_on_reconnect;
+                pthread_mutex_unlock(&g_dpi_plugin_lock);
+                NSDictionary *resp = @{
+                    @"active": [NSNumber numberWithBool:isActive ? YES : NO],
+                    @"auto_apply_on_launch": [NSNumber numberWithBool:curApply ? YES : NO],
+                    @"auto_restore_on_reconnect": [NSNumber numberWithBool:curRestore ? YES : NO],
+                    @"input_monitoring_access": perm[@"input_monitoring_access"] ?: @"unknown",
+                    @"app_identity": perm[@"app_identity"] ?: @{}
+                };
+                NSData *json = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil]
+                                   ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(json, output);
+            }
 
-        return NSGO_NATIVEEXT_ERR_NOT_FOUND;
+            if ([m isEqualToString:@"list_devices"]) {
+                NSDictionary *resp = md_list_hidpp_devices_result();
+                NSData *json = [NSJSONSerialization dataWithJSONObject:resp ?: @{ @"devices": @[] } options:0 error:nil]
+                                   ?: [@"{\"devices\":[]}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(json, output);
+            }
+
+            if ([m isEqualToString:@"request_input_monitoring"]) {
+                NSDictionary *resp = md_request_input_monitoring_access();
+                NSData *json = [NSJSONSerialization dataWithJSONObject:resp ?: @{} options:0 error:nil]
+                                   ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(json, output);
+            }
+
+            if ([m isEqualToString:@"set_dpi"]) {
+                NSDictionary *req = @{};
+                if (input && input->ptr && input->len > 0) {
+                    NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if ([obj isKindOfClass:[NSDictionary class]]) {
+                        req = (NSDictionary *)obj;
+                    }
+                }
+                NSString *devKey = [req[@"device_key"] isKindOfClass:[NSString class]] ? req[@"device_key"] : @"";
+                int dpiVal = [req[@"dpi"] respondsToSelector:@selector(intValue)] ? [req[@"dpi"] intValue] : 0;
+                if (dpiVal <= 0 || dpiVal > 32000) {
+                    NSDictionary *errResp = @{ @"ok": @NO, @"readback_verified": @NO, @"error": @"Invalid DPI value" };
+                    NSData *json = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                    return write_nsdata_out(json, output);
+                }
+                NSDictionary *res = md_set_hidpp_dpi(devKey, (uint16_t)dpiVal)
+                    ?: @{ @"ok": @NO, @"readback_verified": @NO, @"error": @"empty DPI response" };
+                NSData *json = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil]
+                                   ?: [@"{\"ok\":false}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(json, output);
+            }
+
+            if ([m isEqualToString:@"test_codec"]) {
+                NSData *json = run_codec_self_test();
+                return write_nsdata_out(json, output);
+            }
+
+            return NSGO_NATIVEEXT_ERR_NOT_FOUND;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
     }
 }
 

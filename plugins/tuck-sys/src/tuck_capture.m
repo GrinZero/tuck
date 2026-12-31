@@ -19,7 +19,8 @@ static NSLock *gCaptureQueueLock = nil;
 static NSMutableArray<NSString *> *gCaptureEventQueue = nil;
 static NSLock *gPinQueueLock = nil;
 static NSMutableArray<NSString *> *gPinEventQueue = nil;
-static uint64_t gExportFileSeq = 0;
+static atomic_uint_fast64_t gExportFileSeq = 0;
+static const NSUInteger kTuckMaxCaptureEvents = 256;
 
 static void tuckEnsureQueues(void) {
     static dispatch_once_t onceToken;
@@ -32,28 +33,56 @@ static void tuckEnsureQueues(void) {
 }
 
 static void tuckPushCaptureEvent(NSDictionary *payload) {
-    tuckEnsureQueues();
-    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    if (!data) return;
-    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!json) return;
-    [gCaptureQueueLock lock];
-    [gCaptureEventQueue addObject:json];
-    [gCaptureQueueLock unlock];
+    if (!payload) return;
+    @try {
+        tuckEnsureQueues();
+        NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!data) return;
+        NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!json) return;
+        [gCaptureQueueLock lock];
+        @try {
+            if (gCaptureEventQueue.count >= kTuckMaxCaptureEvents) {
+                [gCaptureEventQueue removeObjectAtIndex:0];
+            }
+            [gCaptureEventQueue addObject:json];
+        } @finally {
+            [gCaptureQueueLock unlock];
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
 }
 
 static void tuckPushPinEvent(NSDictionary *payload) {
-    tuckEnsureQueues();
-    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    if (!data) return;
-    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!json) return;
-    [gPinQueueLock lock];
-    [gPinEventQueue addObject:json];
-    [gPinQueueLock unlock];
+    if (!payload) return;
+    @try {
+        tuckEnsureQueues();
+        NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!data) return;
+        NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!json) return;
+        [gPinQueueLock lock];
+        @try {
+            if (gPinEventQueue.count >= kTuckMaxCaptureEvents) {
+                [gPinEventQueue removeObjectAtIndex:0];
+            }
+            [gPinEventQueue addObject:json];
+        } @finally {
+            [gPinQueueLock unlock];
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
 }
 
 static NSColor *tuckColorFromHex(NSString *hex, CGFloat alpha) {
+    if (!isfinite(alpha)) alpha = 1.0;
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+    if (!hex || ![hex isKindOfClass:[NSString class]]) {
+        return [NSColor colorWithSRGBRed:1.0 green:0.36 blue:0.45 alpha:alpha];
+    }
     NSString *clean = [[hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
         stringByReplacingOccurrencesOfString:@"#" withString:@""];
     if (clean.length != 6) {
@@ -114,14 +143,14 @@ static CGRect tuckScreenToCGRect(NSScreen *screen) {
     return CGRectMake(sf.origin.x, primaryH - (sf.origin.y + sf.size.height), sf.size.width, sf.size.height);
 }
 
-static CGImageRef tuckCaptureScreenViaSCKit(NSScreen *screen, NSArray<NSNumber *> *excludeWinIDs) CF_RETURNS_RETAINED {
+static CGImageRef tuckCaptureScreenViaSCKit(CGDirectDisplayID targetID, CGFloat scale, NSArray<NSNumber *> *excludeWinIDs) CF_RETURNS_RETAINED {
     if (@available(macOS 14.0, *)) {
         if (!CGPreflightScreenCaptureAccess()) {
             return NULL;
         }
-        NSNumber *screenNum = screen.deviceDescription[@"NSScreenNumber"];
-        CGDirectDisplayID targetID = screenNum ? (CGDirectDisplayID)[screenNum unsignedIntValue] : CGMainDisplayID();
-        CGFloat scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0;
+        if (!isfinite(scale) || scale <= 0.0 || scale > 8.0) {
+            scale = 2.0;
+        }
 
         __block CGImageRef captured = NULL;
         __block BOOL timedOut = NO;
@@ -131,49 +160,62 @@ static CGImageRef tuckCaptureScreenViaSCKit(NSScreen *screen, NSArray<NSNumber *
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                    onScreenWindowsOnly:YES
                                                      completionHandler:^(SCShareableContent *content, NSError *err) {
-            if (err || !content) {
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-            SCDisplay *matchedDisplay = nil;
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == targetID) {
-                    matchedDisplay = d;
-                    break;
-                }
-            }
-            if (!matchedDisplay) {
-                matchedDisplay = content.displays.firstObject;
-            }
-            if (!matchedDisplay) {
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-            NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
-            if (excludeWinIDs.count > 0) {
-                NSSet<NSNumber *> *exSet = [NSSet setWithArray:excludeWinIDs];
-                for (SCWindow *w in content.windows) {
-                    if ([exSet containsObject:@(w.windowID)]) {
-                        [excluded addObject:w];
+            @autoreleasepool {
+                @try {
+                    if (err || !content) {
+                        dispatch_semaphore_signal(sem);
+                        return;
                     }
+                    SCDisplay *matchedDisplay = nil;
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == targetID) {
+                            matchedDisplay = d;
+                            break;
+                        }
+                    }
+                    if (!matchedDisplay) {
+                        matchedDisplay = content.displays.firstObject;
+                    }
+                    if (!matchedDisplay || matchedDisplay.width <= 0 || matchedDisplay.height <= 0) {
+                        dispatch_semaphore_signal(sem);
+                        return;
+                    }
+                    NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+                    if (excludeWinIDs.count > 0) {
+                        NSSet<NSNumber *> *exSet = [NSSet setWithArray:excludeWinIDs];
+                        for (SCWindow *w in content.windows) {
+                            if ([exSet containsObject:@(w.windowID)]) {
+                                [excluded addObject:w];
+                            }
+                        }
+                    }
+                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay excludingWindows:excluded];
+                    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                    long long wPx = llround((double)matchedDisplay.width * (double)scale);
+                    long long hPx = llround((double)matchedDisplay.height * (double)scale);
+                    if (wPx < 1) wPx = 1;
+                    if (hPx < 1) hPx = 1;
+                    if (wPx > 16384) wPx = 16384;
+                    if (hPx > 16384) hPx = 16384;
+                    cfg.width = (size_t)wPx;
+                    cfg.height = (size_t)hPx;
+                    cfg.showsCursor = NO;
+                    cfg.scalesToFit = NO;
+                    [SCScreenshotManager captureImageWithFilter:filter
+                                                  configuration:cfg
+                                              completionHandler:^(CGImageRef image, NSError *capErr) {
+                        [capLock lock];
+                        if (!timedOut && !capErr && image) {
+                            captured = CGImageRetain(image);
+                        }
+                        [capLock unlock];
+                        dispatch_semaphore_signal(sem);
+                    }];
+                } @catch (NSException *ex) {
+                    (void)ex;
+                    dispatch_semaphore_signal(sem);
                 }
             }
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay excludingWindows:excluded];
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            cfg.width = (size_t)llround(matchedDisplay.width * scale);
-            cfg.height = (size_t)llround(matchedDisplay.height * scale);
-            cfg.showsCursor = NO;
-            cfg.scalesToFit = NO;
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:cfg
-                                      completionHandler:^(CGImageRef image, NSError *capErr) {
-                [capLock lock];
-                if (!timedOut && !capErr && image) {
-                    captured = CGImageRetain(image);
-                }
-                [capLock unlock];
-                dispatch_semaphore_signal(sem);
-            }];
         }];
 
         dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC));
@@ -197,42 +239,53 @@ static CGImageRef tuckCaptureScreenViaSCKit(NSScreen *screen, NSArray<NSNumber *
     return NULL;
 }
 
-static CGImageRef tuckCaptureScreenViaCLI(NSScreen *screen) CF_RETURNS_RETAINED {
-    CGRect cgRect = tuckScreenToCGRect(screen);
-    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"tuck-freeze-%d-%llu.png", getpid(), (unsigned long long)arc4random()]];
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
-    task.arguments = @[
-        @"-x",
-        @"-R",
-        [NSString stringWithFormat:@"%d,%d,%d,%d",
-            (int)llround(cgRect.origin.x),
-            (int)llround(cgRect.origin.y),
-            (int)llround(cgRect.size.width),
-            (int)llround(cgRect.size.height)],
-        @"-t", @"png",
-        tmpPath,
-    ];
-    NSError *launchErr = nil;
-    if (![task launchAndReturnError:&launchErr]) {
-        return NULL;
+static CGImageRef tuckCaptureScreenViaCLI(CGRect cgRect) CF_RETURNS_RETAINED {
+    @autoreleasepool {
+        @try {
+            if (!isfinite(cgRect.origin.x) || !isfinite(cgRect.origin.y) ||
+                !isfinite(cgRect.size.width) || !isfinite(cgRect.size.height) ||
+                cgRect.size.width < 1.0 || cgRect.size.height < 1.0) {
+                return NULL;
+            }
+            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"tuck-freeze-%d-%llu.png", getpid(), (unsigned long long)arc4random()]];
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+            task.arguments = @[
+                @"-x",
+                @"-R",
+                [NSString stringWithFormat:@"%d,%d,%d,%d",
+                    (int)llround(cgRect.origin.x),
+                    (int)llround(cgRect.origin.y),
+                    (int)llround(cgRect.size.width),
+                    (int)llround(cgRect.size.height)],
+                @"-t", @"png",
+                tmpPath,
+            ];
+            NSError *launchErr = nil;
+            if (![task launchAndReturnError:&launchErr]) {
+                return NULL;
+            }
+            [task waitUntilExit];
+            if (task.terminationStatus != 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+                return NULL;
+            }
+            NSData *pngData = [NSData dataWithContentsOfFile:tmpPath];
+            [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+            if (!pngData || pngData.length == 0) {
+                return NULL;
+            }
+            CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pngData);
+            if (!provider) return NULL;
+            CGImageRef img = CGImageCreateWithPNGDataProvider(provider, NULL, true, kCGRenderingIntentDefault);
+            CGDataProviderRelease(provider);
+            return img;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
-    [task waitUntilExit];
-    if (task.terminationStatus != 0) {
-        [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-        return NULL;
-    }
-    NSData *pngData = [NSData dataWithContentsOfFile:tmpPath];
-    [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-    if (!pngData || pngData.length == 0) {
-        return NULL;
-    }
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pngData);
-    if (!provider) return NULL;
-    CGImageRef img = CGImageCreateWithPNGDataProvider(provider, NULL, true, kCGRenderingIntentDefault);
-    CGDataProviderRelease(provider);
-    return img;
 }
 
 static NSData *tuckEncodeCGImagePNG(CGImageRef cgImage) {
@@ -244,9 +297,9 @@ static NSData *tuckEncodeCGImagePNG(CGImageRef cgImage) {
 
 static NSString *tuckWriteTempPNG(NSData *pngData) {
     if (!pngData || pngData.length == 0) return nil;
-    gExportFileSeq++;
+    uint64_t seq = atomic_fetch_add(&gExportFileSeq, 1) + 1;
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"tuck-cap-export-%d-%llu.png", getpid(), (unsigned long long)gExportFileSeq]];
+        [NSString stringWithFormat:@"tuck-cap-export-%d-%llu.png", getpid(), (unsigned long long)seq]];
     if (![pngData writeToFile:path atomically:YES]) {
         return nil;
     }
@@ -263,11 +316,17 @@ int32_t tuck_capture_request_access(void) {
 int32_t tuck_capture_copy_text_clipboard(const char *utf8_text) {
     if (!utf8_text) return 0;
     @autoreleasepool {
-        NSString *str = [NSString stringWithUTF8String:utf8_text];
-        if (!str) return 0;
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        return [pb setString:str forType:NSPasteboardTypeString] ? 1 : 0;
+        @try {
+            NSString *str = [NSString stringWithUTF8String:utf8_text];
+            if (!str) return 0;
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) return 0;
+            [pb clearContents];
+            return [pb setString:str forType:NSPasteboardTypeString] ? 1 : 0;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
     }
 }
 
@@ -275,25 +334,32 @@ uint8_t *tuck_capture_read_png_clipboard(uint64_t *out_len) {
     if (!out_len) return NULL;
     *out_len = 0;
     @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        NSData *data = [pb dataForType:NSPasteboardTypePNG];
-        if (!data || data.length == 0) {
-            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
-            if (tiff && tiff.length > 0) {
-                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
-                if (rep) {
-                    data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        @try {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) return NULL;
+            NSData *data = [pb dataForType:NSPasteboardTypePNG];
+            if (!data || data.length == 0) {
+                NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+                if (tiff && tiff.length > 0 && tiff.length <= (256ULL * 1024ULL * 1024ULL)) {
+                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                    if (rep) {
+                        data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    }
                 }
             }
-        }
-        if (!data || data.length == 0) {
+            if (!data || data.length == 0 || data.length > (256ULL * 1024ULL * 1024ULL)) {
+                return NULL;
+            }
+            uint8_t *buf = (uint8_t *)malloc(data.length);
+            if (!buf) return NULL;
+            memcpy(buf, data.bytes, data.length);
+            *out_len = (uint64_t)data.length;
+            return buf;
+        } @catch (NSException *ex) {
+            (void)ex;
+            *out_len = 0;
             return NULL;
         }
-        uint8_t *buf = (uint8_t *)malloc(data.length);
-        if (!buf) return NULL;
-        memcpy(buf, data.bytes, data.length);
-        *out_len = (uint64_t)data.length;
-        return buf;
     }
 }
 
@@ -351,6 +417,7 @@ typedef NS_ENUM(NSInteger, TuckCapHandle) {
 @end
 
 static NSArray<TuckSnapWinInfo *> *tuckCollectSnapWindowsForScreen(NSScreen *screen, CGWindowID selfOverlayWinID) {
+    if (!screen) return @[];
     CGRect screenCG = tuckScreenToCGRect(screen);
     CFArrayRef list = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -358,44 +425,59 @@ static NSArray<TuckSnapWinInfo *> *tuckCollectSnapWindowsForScreen(NSScreen *scr
     );
     if (!list) return @[];
     NSMutableArray<TuckSnapWinInfo *> *out = [NSMutableArray array];
-    NSArray *arr = (__bridge NSArray *)list;
-    for (NSDictionary *win in arr) {
-        NSNumber *widNum = win[(id)kCGWindowNumber];
-        if (widNum && selfOverlayWinID != 0 && (CGWindowID)[widNum unsignedIntValue] == selfOverlayWinID) {
-            continue;
+    @try {
+        NSArray *arr = (__bridge NSArray *)list;
+        for (id winObj in arr) {
+            if (![winObj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *win = (NSDictionary *)winObj;
+            id widObj = win[(id)kCGWindowNumber];
+            if ([widObj isKindOfClass:[NSNumber class]] && selfOverlayWinID != 0 &&
+                (CGWindowID)[(NSNumber *)widObj unsignedIntValue] == selfOverlayWinID) {
+                continue;
+            }
+            id layerObj = win[(id)kCGWindowLayer];
+            if (![layerObj isKindOfClass:[NSNumber class]] || [(NSNumber *)layerObj intValue] != 0) {
+                continue;
+            }
+            id alphaObj = win[(id)kCGWindowAlpha];
+            if ([alphaObj isKindOfClass:[NSNumber class]] && [(NSNumber *)alphaObj doubleValue] <= 0.01) {
+                continue;
+            }
+            id boundsObj = win[(id)kCGWindowBounds];
+            CGRect r = CGRectZero;
+            if (![boundsObj isKindOfClass:[NSDictionary class]] ||
+                !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &r)) {
+                continue;
+            }
+            if (!isfinite(r.origin.x) || !isfinite(r.origin.y) ||
+                !isfinite(r.size.width) || !isfinite(r.size.height)) {
+                continue;
+            }
+            if (r.size.width < 32 || r.size.height < 32) {
+                continue;
+            }
+            CGRect inter = CGRectIntersection(r, screenCG);
+            if (CGRectIsNull(inter) || inter.size.width < 24 || inter.size.height < 24) {
+                continue;
+            }
+            TuckSnapWinInfo *info = [[TuckSnapWinInfo alloc] init];
+            id ownerObj = win[(id)kCGWindowOwnerName];
+            id titleObj = win[(id)kCGWindowName];
+            info.owner = [ownerObj isKindOfClass:[NSString class]] ? (NSString *)ownerObj : @"";
+            info.title = [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"";
+            info.localRect = CGRectMake(
+                round(inter.origin.x - screenCG.origin.x),
+                round(inter.origin.y - screenCG.origin.y),
+                round(inter.size.width),
+                round(inter.size.height)
+            );
+            [out addObject:info];
         }
-        NSNumber *layerNum = win[(id)kCGWindowLayer];
-        if (!layerNum || [layerNum intValue] != 0) {
-            continue;
-        }
-        NSNumber *alphaNum = win[(id)kCGWindowAlpha];
-        if (alphaNum && [alphaNum doubleValue] <= 0.01) {
-            continue;
-        }
-        NSDictionary *bdict = win[(id)kCGWindowBounds];
-        CGRect r = CGRectZero;
-        if (!bdict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bdict, &r)) {
-            continue;
-        }
-        if (r.size.width < 32 || r.size.height < 32) {
-            continue;
-        }
-        CGRect inter = CGRectIntersection(r, screenCG);
-        if (CGRectIsNull(inter) || inter.size.width < 24 || inter.size.height < 24) {
-            continue;
-        }
-        TuckSnapWinInfo *info = [[TuckSnapWinInfo alloc] init];
-        info.owner = win[(id)kCGWindowOwnerName] ?: @"";
-        info.title = win[(id)kCGWindowName] ?: @"";
-        info.localRect = CGRectMake(
-            round(inter.origin.x - screenCG.origin.x),
-            round(inter.origin.y - screenCG.origin.y),
-            round(inter.size.width),
-            round(inter.size.height)
-        );
-        [out addObject:info];
+    } @catch (NSException *ex) {
+        (void)ex;
+    } @finally {
+        CFRelease(list);
     }
-    CFRelease(list);
     return out;
 }
 
@@ -414,16 +496,21 @@ static void tuckDrawMosaicInContext(
     CGPoint originShift, // 0 for live view, selRect.origin for cropped export
     CGFloat blockPt
 ) {
-    if (!rgbaPixels || pixelW == 0 || pixelH == 0) return;
+    if (!ctx || !rgbaPixels || pixelW == 0 || pixelH == 0 || bytesPerRow < pixelW * 4) return;
+    if (!isfinite(backingScale) || backingScale <= 0.0) return;
+    if (!isfinite(localRect.origin.x) || !isfinite(localRect.origin.y) ||
+        !isfinite(localRect.size.width) || !isfinite(localRect.size.height)) return;
     CGFloat x0 = floor(localRect.origin.x);
     CGFloat y0 = floor(localRect.origin.y);
     CGFloat x1 = ceil(CGRectGetMaxX(localRect));
     CGFloat y1 = ceil(CGRectGetMaxY(localRect));
     if (x1 <= x0 || y1 <= y0) return;
-    CGFloat step = fmax(6.0, round(blockPt));
+    CGFloat step = isfinite(blockPt) ? fmax(6.0, round(blockPt)) : 10.0;
+    size_t blocksDrawn = 0;
 
     for (CGFloat by = y0; by < y1; by += step) {
         for (CGFloat bx = x0; bx < x1; bx += step) {
+            if (++blocksDrawn > 65536) return;
             CGFloat bw = fmin(step, x1 - bx);
             CGFloat bh = fmin(step, y1 - by);
             CGFloat sampleX = (bx + originShift.x + bw * 0.5) * backingScale;
@@ -473,8 +560,10 @@ static void tuckDrawSingleAnnotation(
     size_t bytesPerRow,
     CGFloat backingScale
 ) {
+    if (!ctx || !a) return;
+    if (!isfinite(a.startPt.x) || !isfinite(a.startPt.y) || !isfinite(a.endPt.x) || !isfinite(a.endPt.y)) return;
     NSColor *col = tuckColorFromHex(a.colorHex, 1.0);
-    CGFloat sw = a.strokeWidth > 0 ? a.strokeWidth : 3.5;
+    CGFloat sw = (isfinite(a.strokeWidth) && a.strokeWidth > 0) ? a.strokeWidth : 3.5;
     CGPoint p0 = CGPointMake(a.startPt.x - originShift.x, a.startPt.y - originShift.y);
     CGPoint p1 = CGPointMake(a.endPt.x - originShift.x, a.endPt.y - originShift.y);
 
@@ -565,9 +654,11 @@ static void tuckDrawSingleAnnotation(
         NSSize sz = [numStr sizeWithAttributes:attrs];
         NSGraphicsContext *saved = [NSGraphicsContext currentContext];
         NSGraphicsContext *ngc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
-        [NSGraphicsContext setCurrentContext:ngc];
-        [numStr drawAtPoint:NSMakePoint(p0.x - sz.width * 0.5, p0.y - sz.height * 0.5 - 0.5) withAttributes:attrs];
-        [NSGraphicsContext setCurrentContext:saved];
+        if (ngc) {
+            [NSGraphicsContext setCurrentContext:ngc];
+            [numStr drawAtPoint:NSMakePoint(p0.x - sz.width * 0.5, p0.y - sz.height * 0.5 - 0.5) withAttributes:attrs];
+            [NSGraphicsContext setCurrentContext:saved];
+        }
     } else if ([a.tool isEqualToString:@"text"]) {
         NSString *txt = [a.text stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]];
         if (txt.length > 0) {
@@ -592,9 +683,11 @@ static void tuckDrawSingleAnnotation(
             };
             NSGraphicsContext *saved = [NSGraphicsContext currentContext];
             NSGraphicsContext *ngc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
-            [NSGraphicsContext setCurrentContext:ngc];
-            [txt drawAtPoint:NSMakePoint(p0.x, p0.y) withAttributes:attrs];
-            [NSGraphicsContext setCurrentContext:saved];
+            if (ngc) {
+                [NSGraphicsContext setCurrentContext:ngc];
+                [txt drawAtPoint:NSMakePoint(p0.x, p0.y) withAttributes:attrs];
+                [NSGraphicsContext setCurrentContext:saved];
+            }
         }
     }
 
@@ -660,6 +753,7 @@ static void tuckDrawSingleAnnotation(
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (!ctx) return;
     CGRect b = self.bounds;
     NSColor *cyan = tuckColorFromHex(@"#4CC9FF", 1.0);
     NSColor *lavender = tuckColorFromHex(@"#A78BFA", 1.0);
@@ -1072,7 +1166,7 @@ static void tuckDrawSingleAnnotation(
         TuckHUDButton *b = _swatchBtns[i];
         b.isDark = self.isDark;
         b.swatchHex = hexes[i];
-        b.active = ([b.swatchHex caseInsensitiveCompare:self.colorHex] == NSOrderedSame);
+        b.active = (self.colorHex != nil && [b.swatchHex caseInsensitiveCompare:self.colorHex] == NSOrderedSame);
         [b setNeedsDisplay:YES];
     }
     _undoBtn.isDark = self.isDark; _undoBtn.disabled = !self.canUndo; [_undoBtn setNeedsDisplay:YES];
@@ -1201,22 +1295,19 @@ static void tuckDrawSingleAnnotation(
     return self;
 }
 
-- (void)teardown {
+- (void)cleanupNonViewResources {
     if (_toastTimer) {
         [_toastTimer invalidate];
         _toastTimer = nil;
     }
-    if (_trackingArea) {
-        [self removeTrackingArea:_trackingArea];
-        _trackingArea = nil;
+    if (_inlineTextField) {
+        _inlineTextField.delegate = nil;
     }
     if (_hudView) {
         _hudView.onSelectTool = nil;
         _hudView.onSelectStroke = nil;
         _hudView.onSelectColor = nil;
         _hudView.onAction = nil;
-        [_hudView removeFromSuperview];
-        _hudView = nil;
     }
     [_annotations removeAllObjects];
     [_redoStack removeAllObjects];
@@ -1233,28 +1324,52 @@ static void tuckDrawSingleAnnotation(
     }
 }
 
+- (void)teardown {
+    [self cleanupNonViewResources];
+    if (_inlineTextField) {
+        [_inlineTextField removeFromSuperview];
+        _inlineTextField = nil;
+    }
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    if (_hudView) {
+        [_hudView removeFromSuperview];
+        _hudView = nil;
+    }
+}
+
 - (void)dealloc {
-    [self teardown];
+    [self cleanupNonViewResources];
 }
 
 - (void)ensurePixelBuffer {
     if (_rgbaPixels || !_screenImage) return;
     _pixelW = CGImageGetWidth(_screenImage);
     _pixelH = CGImageGetHeight(_screenImage);
-    if (_pixelW == 0 || _pixelH == 0) return;
+    if (_pixelW == 0 || _pixelH == 0 || _pixelW > 16384 || _pixelH > 16384) return;
     _bytesPerRow = _pixelW * 4;
     _rgbaPixels = (uint8_t *)calloc(_pixelH, _bytesPerRow);
     if (!_rgbaPixels) return;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) {
+        free(_rgbaPixels);
+        _rgbaPixels = NULL;
+        return;
+    }
     CGContextRef bctx = CGBitmapContextCreate(
         _rgbaPixels, _pixelW, _pixelH, 8, _bytesPerRow, cs,
         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
     );
+    CGColorSpaceRelease(cs);
     if (bctx) {
         CGContextDrawImage(bctx, CGRectMake(0, 0, _pixelW, _pixelH), _screenImage);
         CGContextRelease(bctx);
+    } else {
+        free(_rgbaPixels);
+        _rgbaPixels = NULL;
     }
-    CGColorSpaceRelease(cs);
 }
 
 - (void)setupHUD {
@@ -1533,6 +1648,7 @@ static void tuckDrawSingleAnnotation(
     if (!_inlineTextField) return;
     NSString *txt = [_inlineTextField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSTextField *tf = _inlineTextField;
+    tf.delegate = nil;
     _inlineTextField = nil;
     [tf removeFromSuperview];
     [self.window makeFirstResponder:self];
@@ -1553,8 +1669,10 @@ static void tuckDrawSingleAnnotation(
 
 - (void)cancelInlineText {
     if (!_inlineTextField) return;
-    [_inlineTextField removeFromSuperview];
+    NSTextField *tf = _inlineTextField;
+    tf.delegate = nil;
     _inlineTextField = nil;
+    [tf removeFromSuperview];
     [self.window makeFirstResponder:self];
     [self setNeedsDisplay:YES];
 }
@@ -1966,21 +2084,26 @@ static void tuckDrawSingleAnnotation(
 // =========================================================================
 
 - (NSData *)renderAnnotatedSelectionPNG:(int *)outPixelW pixelH:(int *)outPixelH {
-    if (!_screenImage || _selectionRect.size.width < 1 || _selectionRect.size.height < 1) {
+    if (!_screenImage || _pixelW == 0 || _pixelH == 0 ||
+        _selectionRect.size.width < 1 || _selectionRect.size.height < 1) {
         return nil;
     }
-    CGFloat sc = _backingScale;
+    CGFloat sc = (isfinite(_backingScale) && _backingScale > 0) ? _backingScale : 2.0;
     int cropX = (int)fmax(0, fmin((double)_pixelW - 1, llround(_selectionRect.origin.x * sc)));
     int cropY = (int)fmax(0, fmin((double)_pixelH - 1, llround(_selectionRect.origin.y * sc)));
     int cropW = (int)fmax(1, fmin((double)_pixelW - cropX, llround(_selectionRect.size.width * sc)));
     int cropH = (int)fmax(1, fmin((double)_pixelH - cropY, llround(_selectionRect.size.height * sc)));
-    *outPixelW = cropW;
-    *outPixelH = cropH;
+    if (outPixelW) *outPixelW = cropW;
+    if (outPixelH) *outPixelH = cropH;
 
     CGImageRef cropped = CGImageCreateWithImageInRect(_screenImage, CGRectMake(cropX, cropY, cropW, cropH));
     if (!cropped) return nil;
 
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) {
+        CGImageRelease(cropped);
+        return nil;
+    }
     CGContextRef ctx = CGBitmapContextCreate(
         NULL, (size_t)cropW, (size_t)cropH, 8, (size_t)cropW * 4, cs,
         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
@@ -2096,6 +2219,7 @@ static void tuckDrawSingleAnnotation(
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (!ctx) return;
     CGRect bounds = self.bounds;
 
     // 1. Draw frozen full-screen display capture (unflipped draw inside flipped view)
@@ -2246,9 +2370,11 @@ static void tuckDrawSingleAnnotation(
         int ry0 = centerPY - rows / 2;
 
         // Clamp crop safely
-        int sx0 = MAX(0, MIN((int)_pixelW - cols, rx0));
-        int sy0 = MAX(0, MIN((int)_pixelH - rows, ry0));
-        CGImageRef patch = CGImageCreateWithImageInRect(_screenImage, CGRectMake(sx0, sy0, cols, rows));
+        int patchW = MIN(cols, (int)_pixelW);
+        int patchH = MIN(rows, (int)_pixelH);
+        int sx0 = MAX(0, MIN((int)_pixelW - patchW, rx0));
+        int sy0 = MAX(0, MIN((int)_pixelH - patchH, ry0));
+        CGImageRef patch = CGImageCreateWithImageInRect(_screenImage, CGRectMake(sx0, sy0, patchW, patchH));
         if (patch) {
             CGContextSaveGState(ctx);
             CGContextTranslateCTM(ctx, previewRect.origin.x, previewRect.origin.y + previewRect.size.height);
@@ -2386,6 +2512,7 @@ static TuckCaptureOverlayWindow *gActiveOverlayWin = nil;
 static TuckCaptureOverlayView *gActiveOverlayView = nil;
 static BOOL gCaptureStarting = NO;
 static atomic_bool gCaptureOverlayActive = false;
+static atomic_uint_fast64_t gCaptureStartGen = 0;
 
 int32_t tuck_capture_overlay_start(
     int32_t direct_pin,
@@ -2395,119 +2522,156 @@ int32_t tuck_capture_overlay_start(
     const char *default_color,
     int32_t default_stroke
 ) {
-    NSString *toolStr = default_tool ? [NSString stringWithUTF8String:default_tool] : @"arrow";
-    NSString *colorStr = default_color ? [NSString stringWithUTF8String:default_color] : @"#FF5C72";
+    @autoreleasepool {
+        NSString *toolStr = (default_tool ? [NSString stringWithUTF8String:default_tool] : nil) ?: @"arrow";
+        NSString *colorStr = (default_color ? [NSString stringWithUTF8String:default_color] : nil) ?: @"#FF5C72";
 
-    dispatch_block_t startWork = ^{
-        if (NSApp == nil || gActiveOverlayWin != nil || gCaptureStarting) {
-            return;
-        }
-        gCaptureStarting = YES;
-        atomic_store(&gCaptureOverlayActive, true);
-        NSScreen *screen = tuckScreenUnderMouse();
-        if (!screen) {
-            gCaptureStarting = NO;
-            atomic_store(&gCaptureOverlayActive, false);
-            tuckPushCaptureEvent(@{@"action": @"error", @"message": @"未检测到可用显示器"});
-            return;
-        }
-        NSArray<TuckSnapWinInfo *> *snapWins = tuckCollectSnapWindowsForScreen(screen, 0);
-
-        // Capture frozen display off the main thread so ScreenCaptureKit never deadlocks main queue
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            CGImageRef frozen = tuckCaptureScreenViaSCKit(screen, nil);
-            if (!frozen) {
-                frozen = tuckCaptureScreenViaCLI(screen);
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                gCaptureStarting = NO;
-                if (!frozen) {
-                    atomic_store(&gCaptureOverlayActive, false);
-                    if (@available(macOS 10.15, *)) {
-                        if (!CGPreflightScreenCaptureAccess()) {
-                            CGRequestScreenCaptureAccess();
-                            tuckPushCaptureEvent(@{
-                                @"action": @"error",
-                                @"message": @"需要 macOS「屏幕录制」权限才能冻结画面，请在系统设置中授权 Tuck 后重试。",
-                            });
-                            return;
-                        }
+        dispatch_block_t startWork = ^{
+            @autoreleasepool {
+                @try {
+                    if (NSApp == nil || gActiveOverlayWin != nil || gCaptureStarting) {
+                        return;
                     }
-                    tuckPushCaptureEvent(@{
-                        @"action": @"error",
-                        @"message": @"捕获屏幕画面失败，请检查屏幕录制权限。",
+                    gCaptureStarting = YES;
+                    uint64_t myGen = atomic_fetch_add(&gCaptureStartGen, 1) + 1;
+                    atomic_store(&gCaptureOverlayActive, true);
+                    NSScreen *screen = tuckScreenUnderMouse();
+                    if (!screen) {
+                        gCaptureStarting = NO;
+                        atomic_store(&gCaptureOverlayActive, false);
+                        tuckPushCaptureEvent(@{@"action": @"error", @"message": @"未检测到可用显示器"});
+                        return;
+                    }
+                    // Extract all NSScreen properties on the main thread before dispatching background capture.
+                    NSNumber *screenNum = screen.deviceDescription[@"NSScreenNumber"];
+                    CGDirectDisplayID targetID = screenNum ? (CGDirectDisplayID)[screenNum unsignedIntValue] : CGMainDisplayID();
+                    CGFloat initialScale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0;
+                    NSRect sf = screen.frame;
+                    CGRect cgRect = tuckScreenToCGRect(screen);
+                    NSArray<TuckSnapWinInfo *> *snapWins = tuckCollectSnapWindowsForScreen(screen, 0);
+
+                    // Capture frozen display off the main thread so ScreenCaptureKit never deadlocks main queue
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        @autoreleasepool {
+                            CGImageRef frozen = tuckCaptureScreenViaSCKit(targetID, initialScale, nil);
+                            if (!frozen) {
+                                frozen = tuckCaptureScreenViaCLI(cgRect);
+                            }
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                @autoreleasepool {
+                                    @try {
+                                        gCaptureStarting = NO;
+                                        if (atomic_load(&gCaptureStartGen) != myGen || NSApp == nil) {
+                                            if (frozen) CGImageRelease(frozen);
+                                            atomic_store(&gCaptureOverlayActive, false);
+                                            return;
+                                        }
+                                        if (!frozen) {
+                                            atomic_store(&gCaptureOverlayActive, false);
+                                            if (@available(macOS 10.15, *)) {
+                                                if (!CGPreflightScreenCaptureAccess()) {
+                                                    CGRequestScreenCaptureAccess();
+                                                    tuckPushCaptureEvent(@{
+                                                        @"action": @"error",
+                                                        @"message": @"需要 macOS「屏幕录制」权限才能冻结画面，请在系统设置中授权 Tuck 后重试。",
+                                                    });
+                                                    return;
+                                                }
+                                            }
+                                            tuckPushCaptureEvent(@{
+                                                @"action": @"error",
+                                                @"message": @"捕获屏幕画面失败，请检查屏幕录制权限。",
+                                            });
+                                            return;
+                                        }
+
+                                        CGFloat scale = initialScale;
+                                        if (sf.size.width > 0 && CGImageGetWidth(frozen) > 0) {
+                                            scale = (CGFloat)CGImageGetWidth(frozen) / sf.size.width;
+                                        }
+                                        TuckCaptureOverlayWindow *win = [[TuckCaptureOverlayWindow alloc]
+                                            initWithContentRect:sf
+                                                      styleMask:NSWindowStyleMaskBorderless
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+                                        win.releasedWhenClosed = NO;
+                                        win.colorSpace = [NSColorSpace sRGBColorSpace]; // 8-bit sRGB instead of 64-bit RGhA (cuts IOSurface in half)
+                                        win.animationBehavior = NSWindowAnimationBehaviorNone;
+                                        win.opaque = YES;
+                                        win.backgroundColor = [NSColor blackColor];
+                                        win.hasShadow = NO;
+                                        win.level = NSScreenSaverWindowLevel; // Above menu bar, notch & Dock!
+                                        win.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                                                  NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                                                  NSWindowCollectionBehaviorStationary);
+                                        win.acceptsMouseMovedEvents = YES;
+                                        win.ignoresMouseEvents = NO;
+
+                                        TuckCaptureOverlayView *view = [[TuckCaptureOverlayView alloc]
+                                            initWithFrame:NSMakeRect(0, 0, sf.size.width, sf.size.height)
+                                              screenImage:frozen
+                                             backingScale:scale
+                                              snapWindows:snapWins];
+                                        CGImageRelease(frozen);
+
+                                        view.hostWindow = win;
+                                        view.targetScreen = screen;
+                                        view.directPin = (direct_pin != 0);
+                                        view.isDark = (is_dark != 0);
+                                        view.autoSnap = (auto_snap != 0);
+                                        view.preferredTool = toolStr.length > 0 ? toolStr : @"arrow";
+                                        view.colorHex = colorStr.length > 0 ? colorStr : @"#FF5C72";
+                                        view.strokeIndex = (default_stroke >= 0 && default_stroke <= 2) ? default_stroke : 1;
+                                        view.onClosed = ^{
+                                            gActiveOverlayWin = nil;
+                                            gActiveOverlayView = nil;
+                                            atomic_store(&gCaptureOverlayActive, false);
+                                        };
+
+                                        win.contentView = view;
+                                        gActiveOverlayWin = win;
+                                        gActiveOverlayView = view;
+
+                                        [NSApp activateIgnoringOtherApps:YES];
+                                        [win makeKeyAndOrderFront:nil];
+                                        [win orderFrontRegardless];
+                                        [win makeFirstResponder:view];
+                                    } @catch (NSException *ex) {
+                                        (void)ex;
+                                        gCaptureStarting = NO;
+                                        atomic_store(&gCaptureOverlayActive, false);
+                                    }
+                                }
+                            });
+                        }
                     });
-                    return;
-                }
-
-                NSRect sf = screen.frame;
-                CGFloat scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 2.0;
-                if (sf.size.width > 0 && CGImageGetWidth(frozen) > 0) {
-                    scale = (CGFloat)CGImageGetWidth(frozen) / sf.size.width;
-                }
-                TuckCaptureOverlayWindow *win = [[TuckCaptureOverlayWindow alloc]
-                    initWithContentRect:sf
-                              styleMask:NSWindowStyleMaskBorderless
-                                backing:NSBackingStoreBuffered
-                                  defer:NO];
-                win.releasedWhenClosed = NO;
-                win.colorSpace = [NSColorSpace sRGBColorSpace]; // 8-bit sRGB instead of 64-bit RGhA (cuts IOSurface in half)
-                win.animationBehavior = NSWindowAnimationBehaviorNone;
-                win.opaque = YES;
-                win.backgroundColor = [NSColor blackColor];
-                win.hasShadow = NO;
-                win.level = NSScreenSaverWindowLevel; // Above menu bar, notch & Dock!
-                win.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                          NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                          NSWindowCollectionBehaviorStationary);
-                win.acceptsMouseMovedEvents = YES;
-                win.ignoresMouseEvents = NO;
-
-                TuckCaptureOverlayView *view = [[TuckCaptureOverlayView alloc]
-                    initWithFrame:NSMakeRect(0, 0, sf.size.width, sf.size.height)
-                      screenImage:frozen
-                     backingScale:scale
-                      snapWindows:snapWins];
-                CGImageRelease(frozen);
-
-                view.hostWindow = win;
-                view.targetScreen = screen;
-                view.directPin = (direct_pin != 0);
-                view.isDark = (is_dark != 0);
-                view.autoSnap = (auto_snap != 0);
-                view.preferredTool = toolStr.length > 0 ? toolStr : @"arrow";
-                view.colorHex = colorStr.length > 0 ? colorStr : @"#FF5C72";
-                view.strokeIndex = (default_stroke >= 0 && default_stroke <= 2) ? default_stroke : 1;
-                view.onClosed = ^{
-                    gActiveOverlayWin = nil;
-                    gActiveOverlayView = nil;
+                } @catch (NSException *ex) {
+                    (void)ex;
+                    gCaptureStarting = NO;
                     atomic_store(&gCaptureOverlayActive, false);
-                };
+                }
+            }
+        };
 
-                win.contentView = view;
-                gActiveOverlayWin = win;
-                gActiveOverlayView = view;
-
-                [NSApp activateIgnoringOtherApps:YES];
-                [win makeKeyAndOrderFront:nil];
-                [win orderFrontRegardless];
-                [win makeFirstResponder:view];
-            });
-        });
-    };
-
-    if ([NSThread isMainThread]) {
-        startWork();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), startWork);
+        if ([NSThread isMainThread]) {
+            startWork();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), startWork);
+        }
+        return 1;
     }
-    return 1;
 }
 
 void tuck_capture_overlay_set_dark(int32_t is_dark) {
     dispatch_block_t work = ^{
-        if (gActiveOverlayView) {
-            [gActiveOverlayView setDarkMode:(is_dark != 0)];
+        @autoreleasepool {
+            @try {
+                if (gActiveOverlayView) {
+                    [gActiveOverlayView setDarkMode:(is_dark != 0)];
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
     };
     if ([NSThread isMainThread]) work();
@@ -2515,16 +2679,27 @@ void tuck_capture_overlay_set_dark(int32_t is_dark) {
 }
 
 void tuck_capture_overlay_close(void) {
+    atomic_fetch_add(&gCaptureStartGen, 1);
     dispatch_block_t work = ^{
-        if (gActiveOverlayView) {
-            [gActiveOverlayView finishWithAction:@"cancel"];
-        } else if (gActiveOverlayWin) {
-            [gActiveOverlayWin orderOut:nil];
-            gActiveOverlayWin.contentView = nil;
-            [gActiveOverlayWin close];
-            gActiveOverlayWin = nil;
-            atomic_store(&gCaptureOverlayActive, false);
-            [CATransaction flush];
+        @autoreleasepool {
+            @try {
+                gCaptureStarting = NO;
+                if (gActiveOverlayView) {
+                    [gActiveOverlayView finishWithAction:@"cancel"];
+                } else if (gActiveOverlayWin) {
+                    [gActiveOverlayWin orderOut:nil];
+                    gActiveOverlayWin.contentView = nil;
+                    [gActiveOverlayWin close];
+                    gActiveOverlayWin = nil;
+                    atomic_store(&gCaptureOverlayActive, false);
+                    [CATransaction flush];
+                } else {
+                    atomic_store(&gCaptureOverlayActive, false);
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+                atomic_store(&gCaptureOverlayActive, false);
+            }
         }
     };
     if ([NSThread isMainThread]) work();
@@ -2536,16 +2711,26 @@ int32_t tuck_capture_overlay_is_active(void) {
 }
 
 char *tuck_capture_overlay_poll_event_json(void) {
-    tuckEnsureQueues();
-    NSString *item = nil;
-    [gCaptureQueueLock lock];
-    if (gCaptureEventQueue.count > 0) {
-        item = gCaptureEventQueue[0];
-        [gCaptureEventQueue removeObjectAtIndex:0];
+    @autoreleasepool {
+        @try {
+            tuckEnsureQueues();
+            NSString *item = nil;
+            [gCaptureQueueLock lock];
+            @try {
+                if (gCaptureEventQueue.count > 0) {
+                    item = gCaptureEventQueue[0];
+                    [gCaptureEventQueue removeObjectAtIndex:0];
+                }
+            } @finally {
+                [gCaptureQueueLock unlock];
+            }
+            if (!item || !item.UTF8String) return NULL;
+            return strdup(item.UTF8String);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
-    [gCaptureQueueLock unlock];
-    if (!item) return NULL;
-    return strdup(item.UTF8String);
 }
 
 // =========================================================================
@@ -2560,6 +2745,13 @@ char *tuck_capture_overlay_poll_event_json(void) {
 @end
 
 static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
+
+static void tuckEnsurePinMap(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gPinPanels = [NSMutableDictionary dictionary];
+    });
+}
 
 @interface TuckPinActionBtn : NSView
 @property (nonatomic, copy) NSString *kind; // zoom, opacity, copy, save, close
@@ -2635,6 +2827,7 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
     NSPoint _dragMouseStart;
     NSPoint _dragWinOriginStart;
     BOOL _dragging;
+    BOOL _closed;
     NSString *_badgeText;
     NSTimer *_badgeTimer;
 }
@@ -2666,14 +2859,10 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
     return self;
 }
 
-- (void)teardown {
+- (void)cleanupNonViewResources {
     if (_badgeTimer) {
         [_badgeTimer invalidate];
         _badgeTimer = nil;
-    }
-    if (_track) {
-        [self removeTrackingArea:_track];
-        _track = nil;
     }
     _zoomBtn.onClick = nil;
     _opBtn.onClick = nil;
@@ -2684,8 +2873,16 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
     self.pngData = nil;
 }
 
+- (void)teardown {
+    [self cleanupNonViewResources];
+    if (_track) {
+        [self removeTrackingArea:_track];
+        _track = nil;
+    }
+}
+
 - (void)dealloc {
-    [self teardown];
+    [self cleanupNonViewResources];
 }
 
 - (void)buildHoverBar {
@@ -2753,8 +2950,9 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
 
 - (void)layoutHoverBar {
     CGFloat barW = _hoverBar.frame.size.width;
+    CGFloat availW = fmax(20.0, self.bounds.size.width - 12.0);
     CGFloat bx = fmax(6.0, self.bounds.size.width - barW - 8.0);
-    _hoverBar.frame = NSMakeRect(round(bx), 8.0, fmin(barW, self.bounds.size.width - 12.0), 28.0);
+    _hoverBar.frame = NSMakeRect(round(bx), 8.0, fmin(barW, availW), 28.0);
 }
 
 - (void)setFrameSize:(NSSize)newSize {
@@ -2845,9 +3043,14 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
 }
 
 - (void)closePin {
+    if (_closed) return;
+    _closed = YES;
     NSString *pid = self.pinID ?: @"";
     TuckPinPanel *panel = self.hostPanel;
-    [gPinPanels removeObjectForKey:pid];
+    tuckEnsurePinMap();
+    if (pid.length > 0) {
+        [gPinPanels removeObjectForKey:pid];
+    }
     tuckPushPinEvent(@{@"pin_id": pid, @"action": @"close"});
     [self teardown];
     [panel orderOut:nil];
@@ -2884,6 +3087,7 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
         [self closePin];
         return;
     }
+    if (!self.hostPanel) return;
     _dragging = YES;
     _dragMouseStart = [NSEvent mouseLocation];
     _dragWinOriginStart = self.hostPanel.frame.origin;
@@ -3004,13 +3208,6 @@ static NSMutableDictionary<NSString *, TuckPinPanel *> *gPinPanels = nil;
 }
 @end
 
-static void tuckEnsurePinMap(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        gPinPanels = [NSMutableDictionary dictionary];
-    });
-}
-
 int32_t tuck_pin_show(
     const char *pin_id,
     const char *title,
@@ -3025,106 +3222,149 @@ int32_t tuck_pin_show(
     int32_t opacity_pct,
     int32_t is_dark
 ) {
-    if (!pin_id || !png_bytes || png_len == 0) return 0;
-    NSString *pid = [NSString stringWithUTF8String:pin_id];
-    NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"桌面贴图";
-    NSData *data = [NSData dataWithBytes:png_bytes length:(NSUInteger)png_len];
+    if (!pin_id || !png_bytes || png_len == 0 || png_len > (256ULL * 1024ULL * 1024ULL)) return 0;
+    @autoreleasepool {
+        @try {
+            NSString *pid = [NSString stringWithUTF8String:pin_id];
+            if (!pid || pid.length == 0) return 0;
+            NSString *titleStr = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"桌面贴图";
+            NSData *data = [NSData dataWithBytes:png_bytes length:(NSUInteger)png_len];
+            if (!data || data.length == 0) return 0;
+            if (!isfinite(screen_x) || !isfinite(screen_y)) {
+                has_origin = 0;
+                screen_x = 0.0;
+                screen_y = 0.0;
+            }
+            if (logical_w > 8192) logical_w = 8192;
+            if (logical_h > 8192) logical_h = 8192;
 
-    dispatch_block_t work = ^{
-        if (NSApp == nil) return;
-        tuckEnsurePinMap();
+            dispatch_block_t work = ^{
+                @autoreleasepool {
+                    @try {
+                        if (NSApp == nil) return;
+                        tuckEnsurePinMap();
 
-        TuckPinPanel *existing = gPinPanels[pid];
-        if (existing) {
-            TuckPinContentView *cv = (TuckPinContentView *)existing.contentView;
-            cv.scalePct = scale_pct;
-            cv.opacityPct = opacity_pct;
-            cv.isDark = (is_dark != 0);
-            [cv applyTransformAndSync:NO];
-            [existing orderFrontRegardless];
-            return;
+                        TuckPinPanel *existing = gPinPanels[pid];
+                        if (existing) {
+                            if ([existing.contentView isKindOfClass:[TuckPinContentView class]]) {
+                                TuckPinContentView *cv = (TuckPinContentView *)existing.contentView;
+                                cv.scalePct = scale_pct;
+                                cv.opacityPct = opacity_pct;
+                                cv.isDark = (is_dark != 0);
+                                [cv applyTransformAndSync:NO];
+                            }
+                            [existing orderFrontRegardless];
+                            return;
+                        }
+
+                        CGFloat baseW = logical_w > 20 ? (CGFloat)logical_w : 320.0;
+                        CGFloat baseH = logical_h > 20 ? (CGFloat)logical_h : 200.0;
+                        NSInteger sc = (scale_pct >= 25 && scale_pct <= 400) ? scale_pct : 100;
+                        NSInteger op = (opacity_pct >= 20 && opacity_pct <= 100) ? opacity_pct : 100;
+                        CGFloat w = fmax(60.0, fmin(8192.0, round(baseW * (CGFloat)sc / 100.0)));
+                        CGFloat h = fmax(44.0, fmin(8192.0, round(baseH * (CGFloat)sc / 100.0)));
+
+                        NSScreen *screen = tuckScreenUnderMouse();
+                        NSRect sf = screen ? screen.visibleFrame : NSMakeRect(100, 100, 1280, 800);
+                        CGFloat ox = has_origin ? (CGFloat)screen_x : round(sf.origin.x + (sf.size.width - w) * 0.5);
+                        CGFloat oy = has_origin ? (CGFloat)screen_y : round(sf.origin.y + (sf.size.height - h) * 0.5);
+
+                        NSRect frame = NSMakeRect(ox, oy, w, h);
+                        TuckPinPanel *panel = [[TuckPinPanel alloc]
+                            initWithContentRect:frame
+                                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                        backing:NSBackingStoreBuffered
+                                          defer:NO];
+                        panel.releasedWhenClosed = NO;
+                        panel.colorSpace = [NSColorSpace sRGBColorSpace];
+                        panel.animationBehavior = NSWindowAnimationBehaviorNone;
+                        panel.opaque = NO;
+                        panel.backgroundColor = [NSColor clearColor];
+                        panel.hasShadow = YES;
+                        panel.level = NSFloatingWindowLevel;
+                        panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                                    NSWindowCollectionBehaviorFullScreenAuxiliary);
+                        panel.alphaValue = (CGFloat)op / 100.0;
+
+                        TuckPinContentView *cv = [[TuckPinContentView alloc]
+                            initWithFrame:NSMakeRect(0, 0, w, h)
+                                    pinID:pid
+                                    title:titleStr
+                                  pngData:data
+                                    baseW:baseW
+                                    baseH:baseH
+                                   isDark:(is_dark != 0)];
+                        cv.hostPanel = panel;
+                        cv.scalePct = sc;
+                        cv.opacityPct = op;
+                        panel.contentView = cv;
+
+                        gPinPanels[pid] = panel;
+                        [panel orderFrontRegardless];
+                    } @catch (NSException *ex) {
+                        (void)ex;
+                    }
+                }
+            };
+
+            if ([NSThread isMainThread]) work();
+            else dispatch_async(dispatch_get_main_queue(), work);
+            return 1;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
         }
-
-        CGFloat baseW = logical_w > 20 ? (CGFloat)logical_w : 320.0;
-        CGFloat baseH = logical_h > 20 ? (CGFloat)logical_h : 200.0;
-        NSInteger sc = (scale_pct >= 25 && scale_pct <= 400) ? scale_pct : 100;
-        NSInteger op = (opacity_pct >= 20 && opacity_pct <= 100) ? opacity_pct : 100;
-        CGFloat w = fmax(60.0, round(baseW * (CGFloat)sc / 100.0));
-        CGFloat h = fmax(44.0, round(baseH * (CGFloat)sc / 100.0));
-
-        NSScreen *screen = tuckScreenUnderMouse();
-        NSRect sf = screen ? screen.visibleFrame : NSMakeRect(100, 100, 1280, 800);
-        CGFloat ox = has_origin ? (CGFloat)screen_x : round(sf.origin.x + (sf.size.width - w) * 0.5);
-        CGFloat oy = has_origin ? (CGFloat)screen_y : round(sf.origin.y + (sf.size.height - h) * 0.5);
-
-        NSRect frame = NSMakeRect(ox, oy, w, h);
-        TuckPinPanel *panel = [[TuckPinPanel alloc]
-            initWithContentRect:frame
-                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        panel.releasedWhenClosed = NO;
-        panel.colorSpace = [NSColorSpace sRGBColorSpace];
-        panel.animationBehavior = NSWindowAnimationBehaviorNone;
-        panel.opaque = NO;
-        panel.backgroundColor = [NSColor clearColor];
-        panel.hasShadow = YES;
-        panel.level = NSFloatingWindowLevel;
-        panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                    NSWindowCollectionBehaviorFullScreenAuxiliary);
-        panel.alphaValue = (CGFloat)op / 100.0;
-
-        TuckPinContentView *cv = [[TuckPinContentView alloc]
-            initWithFrame:NSMakeRect(0, 0, w, h)
-                    pinID:pid
-                    title:titleStr
-                  pngData:data
-                    baseW:baseW
-                    baseH:baseH
-                   isDark:(is_dark != 0)];
-        cv.hostPanel = panel;
-        cv.scalePct = sc;
-        cv.opacityPct = op;
-        panel.contentView = cv;
-
-        gPinPanels[pid] = panel;
-        [panel orderFrontRegardless];
-    };
-
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
-    return 1;
+    }
 }
 
 void tuck_pin_update(const char *pin_id, int32_t visible, int32_t scale_pct, int32_t opacity_pct, int32_t is_dark) {
     if (!pin_id) return;
-    NSString *pid = [NSString stringWithUTF8String:pin_id];
-    dispatch_block_t work = ^{
-        tuckEnsurePinMap();
-        TuckPinPanel *panel = gPinPanels[pid];
-        if (!panel) return;
-        TuckPinContentView *cv = (TuckPinContentView *)panel.contentView;
-        cv.isDark = (is_dark != 0);
-        if (scale_pct >= 25 && scale_pct <= 400) cv.scalePct = scale_pct;
-        if (opacity_pct >= 20 && opacity_pct <= 100) cv.opacityPct = opacity_pct;
-        [cv applyTransformAndSync:NO];
-        if (visible) {
-            [panel orderFrontRegardless];
-        } else {
-            [panel orderOut:nil];
-        }
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    @autoreleasepool {
+        NSString *pid = [NSString stringWithUTF8String:pin_id];
+        if (!pid || pid.length == 0) return;
+        dispatch_block_t work = ^{
+            @autoreleasepool {
+                @try {
+                    tuckEnsurePinMap();
+                    TuckPinPanel *panel = gPinPanels[pid];
+                    if (!panel) return;
+                    if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
+                        TuckPinContentView *cv = (TuckPinContentView *)panel.contentView;
+                        cv.isDark = (is_dark != 0);
+                        if (scale_pct >= 25 && scale_pct <= 400) cv.scalePct = scale_pct;
+                        if (opacity_pct >= 20 && opacity_pct <= 100) cv.opacityPct = opacity_pct;
+                        [cv applyTransformAndSync:NO];
+                    }
+                    if (visible) {
+                        [panel orderFrontRegardless];
+                    } else {
+                        [panel orderOut:nil];
+                    }
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
+            }
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void tuck_pin_set_all_dark(int32_t is_dark) {
     dispatch_block_t work = ^{
-        tuckEnsurePinMap();
-        for (TuckPinPanel *panel in gPinPanels.allValues) {
-            TuckPinContentView *cv = (TuckPinContentView *)panel.contentView;
-            cv.isDark = (is_dark != 0);
-            [cv syncTheme];
+        @autoreleasepool {
+            @try {
+                tuckEnsurePinMap();
+                for (TuckPinPanel *panel in gPinPanels.allValues) {
+                    if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
+                        TuckPinContentView *cv = (TuckPinContentView *)panel.contentView;
+                        cv.isDark = (is_dark != 0);
+                        [cv syncTheme];
+                    }
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
     };
     if ([NSThread isMainThread]) work();
@@ -3133,40 +3373,55 @@ void tuck_pin_set_all_dark(int32_t is_dark) {
 
 void tuck_pin_close(const char *pin_id) {
     if (!pin_id) return;
-    NSString *pid = [NSString stringWithUTF8String:pin_id];
-    dispatch_block_t work = ^{
-        tuckEnsurePinMap();
-        TuckPinPanel *panel = gPinPanels[pid];
-        if (panel) {
-            [gPinPanels removeObjectForKey:pid];
-            if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
-                [(TuckPinContentView *)panel.contentView teardown];
+    @autoreleasepool {
+        NSString *pid = [NSString stringWithUTF8String:pin_id];
+        if (!pid || pid.length == 0) return;
+        dispatch_block_t work = ^{
+            @autoreleasepool {
+                @try {
+                    tuckEnsurePinMap();
+                    TuckPinPanel *panel = gPinPanels[pid];
+                    if (panel) {
+                        [gPinPanels removeObjectForKey:pid];
+                        if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
+                            [(TuckPinContentView *)panel.contentView teardown];
+                        }
+                        [panel orderOut:nil];
+                        panel.contentView = nil;
+                        [panel close];
+                        [CATransaction flush];
+                    }
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
             }
-            [panel orderOut:nil];
-            panel.contentView = nil;
-            [panel close];
-            [CATransaction flush];
-        }
-    };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+        };
+        if ([NSThread isMainThread]) work();
+        else dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 void tuck_pin_close_all(void) {
     dispatch_block_t work = ^{
-        tuckEnsurePinMap();
-        NSArray<TuckPinPanel *> *all = [gPinPanels.allValues copy];
-        [gPinPanels removeAllObjects];
-        for (TuckPinPanel *panel in all) {
-            if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
-                [(TuckPinContentView *)panel.contentView teardown];
+        @autoreleasepool {
+            @try {
+                tuckEnsurePinMap();
+                NSArray<TuckPinPanel *> *all = [gPinPanels.allValues copy];
+                [gPinPanels removeAllObjects];
+                for (TuckPinPanel *panel in all) {
+                    if ([panel.contentView isKindOfClass:[TuckPinContentView class]]) {
+                        [(TuckPinContentView *)panel.contentView teardown];
+                    }
+                    [panel orderOut:nil];
+                    panel.contentView = nil;
+                    [panel close];
+                }
+                if (all.count > 0) {
+                    [CATransaction flush];
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
             }
-            [panel orderOut:nil];
-            panel.contentView = nil;
-            [panel close];
-        }
-        if (all.count > 0) {
-            [CATransaction flush];
         }
     };
     if ([NSThread isMainThread]) work();
@@ -3174,14 +3429,24 @@ void tuck_pin_close_all(void) {
 }
 
 char *tuck_pin_poll_event_json(void) {
-    tuckEnsureQueues();
-    NSString *item = nil;
-    [gPinQueueLock lock];
-    if (gPinEventQueue.count > 0) {
-        item = gPinEventQueue[0];
-        [gPinEventQueue removeObjectAtIndex:0];
+    @autoreleasepool {
+        @try {
+            tuckEnsureQueues();
+            NSString *item = nil;
+            [gPinQueueLock lock];
+            @try {
+                if (gPinEventQueue.count > 0) {
+                    item = gPinEventQueue[0];
+                    [gPinEventQueue removeObjectAtIndex:0];
+                }
+            } @finally {
+                [gPinQueueLock unlock];
+            }
+            if (!item || !item.UTF8String) return NULL;
+            return strdup(item.UTF8String);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
-    [gPinQueueLock unlock];
-    if (!item) return NULL;
-    return strdup(item.UTF8String);
 }

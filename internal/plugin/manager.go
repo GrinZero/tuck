@@ -37,6 +37,8 @@ func DefaultPluginSearchDirs() []string {
 }
 
 type managedEntry struct {
+	opMu           sync.RWMutex
+	closed         bool
 	disc           DiscoveredPlugin
 	inst           PluginInstance
 	lastError      string
@@ -65,6 +67,7 @@ type Manager struct {
 	hostCaps  HostCapabilities
 
 	mu        sync.RWMutex
+	closed    bool
 	entries   map[string]*managedEntry
 	order     []string
 	onRefresh func()
@@ -109,16 +112,30 @@ func (m *Manager) SetRefreshHook(fn func()) {
 
 func (m *Manager) notifyRefresh() {
 	m.mu.RLock()
+	closed := m.closed
 	fn := m.onRefresh
 	m.mu.RUnlock()
-	if fn != nil {
-		fn()
+	if closed || fn == nil {
+		return
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] plugin refresh hook recovered panic: %v\n", r)
+		}
+	}()
+	fn()
 }
 
 // DiscoverAndLoad mounts built-in native plugins first, then scans external .dylib plugin directories.
 func (m *Manager) DiscoverAndLoad(ctx context.Context, cfg config.AppConfig) error {
+	cfgSnap := cfg.Clone()
 	for _, track := range []RuntimeTrack{TrackBuiltin, TrackNativeExt} {
+		m.mu.RLock()
+		closed := m.closed
+		m.mu.RUnlock()
+		if closed {
+			return nil
+		}
 		backend, ok := m.backends[track]
 		if !ok {
 			continue
@@ -128,7 +145,7 @@ func (m *Manager) DiscoverAndLoad(ctx context.Context, cfg config.AppConfig) err
 			continue
 		}
 		for _, disc := range found {
-			m.loadSingle(ctx, backend, disc, cfg)
+			m.loadSingle(ctx, backend, disc, cfgSnap)
 		}
 	}
 	m.notifyRefresh()
@@ -138,6 +155,13 @@ func (m *Manager) DiscoverAndLoad(ctx context.Context, cfg config.AppConfig) err
 // RescanExternal scans search directories again for newly dropped external .dylib plugins.
 // Returns the count of newly discovered & loaded plugins.
 func (m *Manager) RescanExternal(ctx context.Context, cfg config.AppConfig) (int, error) {
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return 0, fmt.Errorf("plugin manager closed")
+	}
+	cfgSnap := cfg.Clone()
 	backend, ok := m.backends[TrackNativeExt]
 	if !ok {
 		return 0, nil
@@ -150,11 +174,15 @@ func (m *Manager) RescanExternal(ctx context.Context, cfg config.AppConfig) (int
 	for _, disc := range found {
 		m.mu.RLock()
 		_, exists := m.entries[disc.ID]
+		isClosed := m.closed
 		m.mu.RUnlock()
+		if isClosed {
+			break
+		}
 		if exists {
 			continue
 		}
-		m.loadSingle(ctx, backend, disc, cfg)
+		m.loadSingle(ctx, backend, disc, cfgSnap)
 		added++
 	}
 	if added > 0 {
@@ -165,6 +193,10 @@ func (m *Manager) RescanExternal(ctx context.Context, cfg config.AppConfig) (int
 
 func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc DiscoveredPlugin, cfg config.AppConfig) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	if _, exists := m.entries[disc.ID]; exists {
 		m.mu.Unlock()
 		return
@@ -173,6 +205,12 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 	m.entries[disc.ID] = entry
 	m.order = append(m.order, disc.ID)
 	m.mu.Unlock()
+
+	entry.opMu.Lock()
+	defer entry.opMu.Unlock()
+	if entry.closed {
+		return
+	}
 
 	inst, err := backend.Load(ctx, disc, m.callbacks)
 	if err != nil {
@@ -183,8 +221,15 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 	}
 
 	m.mu.Lock()
-	entry.inst = inst
+	isClosed := m.closed || entry.closed
+	if !isClosed {
+		entry.inst = inst
+	}
 	m.mu.Unlock()
+	if isClosed {
+		_ = inst.Close()
+		return
+	}
 
 	rec, hasRec := cfg.Plugins[disc.ID]
 	shouldEnable := !hasRec || rec.Enabled
@@ -243,33 +288,41 @@ func (m *Manager) ApplyPluginConfig(id string, rec config.PluginRecord) error {
 
 func (m *Manager) applySingleRecord(id string, rec config.PluginRecord) (bool, error) {
 	m.mu.RLock()
+	closed := m.closed
 	entry := m.entries[id]
-	if entry == nil || entry.inst == nil {
-		m.mu.RUnlock()
+	m.mu.RUnlock()
+	if closed || entry == nil {
 		return false, nil
 	}
+
+	entry.opMu.Lock()
+	defer entry.opMu.Unlock()
+
+	m.mu.RLock()
+	inst := entry.inst
+	entryClosed := m.closed || entry.closed
 	nextCfg := canonicalConfigBytes(rec.Config)
 	unchanged := entry.hasApplied && entry.appliedEnabled == rec.Enabled && bytes.Equal(entry.appliedConfig, nextCfg)
 	m.mu.RUnlock()
 
-	if unchanged {
+	if entryClosed || inst == nil || unchanged {
 		return false, nil
 	}
 
 	var err error
 	if rec.Enabled {
-		if entry.inst.State() != StateActive {
-			err = entry.inst.Activate()
+		if inst.State() != StateActive {
+			err = inst.Activate()
 		}
 		if err == nil && len(rec.Config) > 0 {
-			err = entry.inst.ApplyConfig(rec.Config)
+			err = inst.ApplyConfig(rec.Config)
 		}
 	} else {
 		if len(rec.Config) > 0 {
-			_ = entry.inst.ApplyConfig(rec.Config)
+			_ = inst.ApplyConfig(rec.Config)
 		}
-		if entry.inst.State() == StateActive {
-			err = entry.inst.Deactivate()
+		if inst.State() == StateActive {
+			err = inst.Deactivate()
 		}
 	}
 	m.mu.Lock()
@@ -288,14 +341,19 @@ func (m *Manager) applySingleRecord(id string, rec config.PluginRecord) (bool, e
 // ApplyAppConfig reconciles plugin enablement and pushes hot-reloaded JSON config
 // strictly on a per-plugin diff basis: unchanged plugins receive zero ApplyConfig calls.
 func (m *Manager) ApplyAppConfig(cfg config.AppConfig) error {
+	cfgSnap := cfg.Clone()
 	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil
+	}
 	ids := slices.Clone(m.order)
 	m.mu.RUnlock()
 
 	var firstErr error
 	anyChanged := false
 	for _, id := range ids {
-		rec, ok := cfg.Plugins[id]
+		rec, ok := cfgSnap.Plugins[id]
 		if !ok {
 			continue
 		}
@@ -316,25 +374,40 @@ func (m *Manager) ApplyAppConfig(cfg config.AppConfig) error {
 // SetEnabled toggles a plugin's active state at runtime.
 func (m *Manager) SetEnabled(id string, enabled bool, rawCfg json.RawMessage) error {
 	m.mu.RLock()
+	closed := m.closed
 	entry := m.entries[id]
 	m.mu.RUnlock()
-	if entry == nil || entry.inst == nil {
+	if closed {
+		return fmt.Errorf("plugin manager closed")
+	}
+	if entry == nil {
 		return fmt.Errorf("plugin %s not loaded", id)
 	}
+
+	entry.opMu.Lock()
+	m.mu.RLock()
+	inst := entry.inst
+	entryClosed := m.closed || entry.closed
+	m.mu.RUnlock()
+	if entryClosed || inst == nil {
+		entry.opMu.Unlock()
+		return fmt.Errorf("plugin %s not loaded", id)
+	}
+
 	var err error
 	if enabled {
-		if entry.inst.State() != StateActive {
-			err = entry.inst.Activate()
+		if inst.State() != StateActive {
+			err = inst.Activate()
 		}
 		if err == nil && len(rawCfg) > 0 {
-			err = entry.inst.ApplyConfig(rawCfg)
+			err = inst.ApplyConfig(rawCfg)
 		}
 	} else {
 		if len(rawCfg) > 0 {
-			_ = entry.inst.ApplyConfig(rawCfg)
+			_ = inst.ApplyConfig(rawCfg)
 		}
-		if entry.inst.State() == StateActive {
-			err = entry.inst.Deactivate()
+		if inst.State() == StateActive {
+			err = inst.Deactivate()
 		}
 	}
 	m.mu.Lock()
@@ -349,6 +422,7 @@ func (m *Manager) SetEnabled(id string, enabled bool, rawCfg json.RawMessage) er
 		}
 	}
 	m.mu.Unlock()
+	entry.opMu.Unlock()
 	m.notifyRefresh()
 	return err
 }
@@ -357,7 +431,10 @@ func (m *Manager) SetEnabled(id string, enabled bool, rawCfg json.RawMessage) er
 func (m *Manager) Instance(id string) PluginInstance {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if e := m.entries[id]; e != nil {
+	if m.closed {
+		return nil
+	}
+	if e := m.entries[id]; e != nil && !e.closed {
 		return e.inst
 	}
 	return nil
@@ -366,12 +443,25 @@ func (m *Manager) Instance(id string) PluginInstance {
 // Invoke calls a method on a loaded plugin by ID.
 func (m *Manager) Invoke(id, method string, input []byte) ([]byte, error) {
 	m.mu.RLock()
+	closed := m.closed
 	entry := m.entries[id]
 	m.mu.RUnlock()
-	if entry == nil || entry.inst == nil {
+	if closed {
+		return nil, fmt.Errorf("plugin manager closed")
+	}
+	if entry == nil {
 		return nil, fmt.Errorf("plugin %s not loaded", id)
 	}
-	return entry.inst.Invoke(method, input)
+	entry.opMu.RLock()
+	defer entry.opMu.RUnlock()
+	m.mu.RLock()
+	inst := entry.inst
+	entryClosed := m.closed || entry.closed
+	m.mu.RUnlock()
+	if entryClosed || inst == nil {
+		return nil, fmt.Errorf("plugin %s not loaded", id)
+	}
+	return inst.Invoke(method, input)
 }
 
 // Snapshots returns an ordered list of plugin snapshots for UI rendering.
@@ -419,24 +509,35 @@ func (m *Manager) Snapshots() []Snapshot {
 	return out
 }
 
-// Close deactivates and closes all loaded plugins.
+// Close deactivates and closes all loaded plugins. Safe to call multiple times.
 func (m *Manager) Close() error {
-	m.mu.RLock()
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
 	entries := make([]*managedEntry, 0, len(m.order))
 	for _, id := range m.order {
 		if e := m.entries[id]; e != nil {
 			entries = append(entries, e)
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	var errs []error
 	for _, e := range entries {
-		if e.inst != nil {
-			if err := e.inst.Close(); err != nil {
+		e.opMu.Lock()
+		m.mu.Lock()
+		e.closed = true
+		inst := e.inst
+		m.mu.Unlock()
+		if inst != nil {
+			if err := inst.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
+		e.opMu.Unlock()
 	}
 	return errors.Join(errs...)
 }

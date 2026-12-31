@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	ipcCmdOpenMain = "OPEN_MAIN"
-	ipcRespOK      = "OK"
+	ipcCmdOpenMain  = "OPEN_MAIN"
+	ipcRespOK       = "OK"
+	ipcMaxLineBytes = 4096
 	// fixedIPCSocketDir avoids os.TempDir() ($TMPDIR), which varies between
 	// Terminal, Finder, Spotlight, and launchd login sessions on macOS.
 	fixedIPCSocketDir = "/tmp"
@@ -101,20 +103,37 @@ func (s *InstanceIPC) SocketPath() string {
 
 func (s *InstanceIPC) serve() {
 	defer close(s.doneCh)
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] instance IPC server recovered panic: %v\n", r)
+		}
+	}()
+	consecutiveErrs := 0
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
+			consecutiveErrs++
+			if consecutiveErrs >= 32 {
+				return
+			}
+			time.Sleep(time.Duration(consecutiveErrs) * 10 * time.Millisecond)
 			continue
 		}
+		consecutiveErrs = 0
 		go s.handleConn(conn)
 	}
 }
 
 func (s *InstanceIPC) handleConn(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] instance IPC handler recovered panic: %v\n", r)
+		}
+		_ = conn.Close()
+	}()
 	_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
 
 	// Enforce same-user peer credential check on Unix sockets.
@@ -124,7 +143,7 @@ func (s *InstanceIPC) handleConn(conn net.Conn) {
 		}
 	}
 
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReader(io.LimitReader(conn, ipcMaxLineBytes))
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		return
@@ -184,7 +203,7 @@ func NotifyRunningInstance(lockPath string, timeout time.Duration) error {
 	if _, err := fmt.Fprintln(conn, ipcCmdOpenMain); err != nil {
 		return fmt.Errorf("send %s: %w", ipcCmdOpenMain, err)
 	}
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReader(io.LimitReader(conn, ipcMaxLineBytes))
 	resp, err := reader.ReadString('\n')
 	if err != nil {
 		return fmt.Errorf("read IPC reply: %w", err)

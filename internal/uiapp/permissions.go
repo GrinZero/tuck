@@ -94,6 +94,9 @@ func (c *Controller) RequestAndGuidePermission(perm core.Permission) {
 		Name: brand.AppName,
 	}
 	onDone := func(st core.PermissionStatus) {
+		if c.closed.Load() {
+			return
+		}
 		c.applyPermissionStatusUpdate(perm, st)
 		c.appendLog(fmt.Sprintf("「%s」权限状态更新：%s", label, st.String()))
 	}

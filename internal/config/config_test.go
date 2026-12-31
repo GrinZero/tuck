@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -345,4 +347,126 @@ func TestHotkeyNormalizationAndLegacyMigration(t *testing.T) {
 			t.Fatalf("unexpected merged HiddenItem %q in %v", item, mc.HiddenItems)
 		}
 	}
+}
+
+func TestAppConfigCloneDeepIsolationAndConcurrentSaveRace(t *testing.T) {
+	orig := DefaultAppConfig()
+	mc := orig.MenuBar()
+	mc.HiddenItems = []string{"Docker", "Lark"}
+	orig.SetMenuBar(mc)
+	md := orig.MouseDPI()
+	md.SetPreferredDPI("046D:B027:S1", "046D:B027", 1200)
+	orig.SetMouseDPI(md)
+
+	cloned := orig.Clone()
+	// Mutate clone maps and slices aggressively; original must remain untouched.
+	clonedRec := cloned.Plugins[brand.MenuBarPluginID]
+	clonedRec.Enabled = false
+	if len(clonedRec.Config) > 0 {
+		clonedRec.Config[0] = 'X'
+	}
+	cloned.Plugins[brand.MenuBarPluginID] = clonedRec
+	cloned.Plugins["extra.plugin"] = PluginRecord{Enabled: true, Config: json.RawMessage(`{}`)}
+
+	if !orig.Plugins[brand.MenuBarPluginID].Enabled {
+		t.Fatalf("mutating cloned Plugins record mutated original")
+	}
+	if _, exists := orig.Plugins["extra.plugin"]; exists {
+		t.Fatalf("inserting into cloned Plugins map mutated original")
+	}
+	if got := orig.MenuBar(); len(got.HiddenItems) != 2 || got.HiddenItems[0] != "Docker" {
+		t.Fatalf("mutating cloned raw config bytes corrupted original: %+v", got)
+	}
+
+	// Concurrent SaveAtomic + mutation stress test (catches concurrent map read/write under -race).
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	var mu sync.Mutex
+	shared := orig.Clone()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				mu.Lock()
+				md := shared.MouseDPI()
+				md.SetPreferredDPI("046D:B027:S1", "046D:B027", 800+((id*20+i)%10)*50)
+				shared.SetMouseDPI(md)
+				snap := shared.Clone()
+				mu.Unlock()
+
+				if err := SaveAtomic(cfgPath, snap); err != nil {
+					t.Errorf("concurrent SaveAtomic failed: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Verify final config is valid JSON and no orphan temp files leaked.
+	if _, err := EnsureAndLoad(cfgPath); err != nil {
+		t.Fatalf("EnsureAndLoad after concurrent saves failed: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if e.Name() != "config.json" {
+			t.Fatalf("orphan temp file leaked after SaveAtomic: %q", e.Name())
+		}
+	}
+}
+
+func TestWatcherIdempotentLifecycleAndPanicRecovery(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "watcher-safe.json")
+	cfg, err := EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad: %v", err)
+	}
+
+	// Stop without Start must never panic or block.
+	unstarted := NewWatcher(cfgPath, 20*time.Millisecond, nil, nil)
+	unstarted.Stop()
+	unstarted.Stop()
+
+	// Panicking onReload callback must be recovered and watcher must remain responsive & stoppable.
+	var calls atomic.Int32
+	w := NewWatcher(cfgPath, 20*time.Millisecond, func(AppConfig) {
+		calls.Add(1)
+		panic("simulated reload callback panic")
+	}, func(error) {
+		panic("simulated error callback panic")
+	})
+	w.Start()
+	w.Start() // idempotent second Start
+
+	sc := cfg.SideChord()
+	sc.UpHoldMs = 205
+	cfg.SetSideChord(sc)
+	if err := SaveAtomic(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveAtomic: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && calls.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if calls.Load() == 0 {
+		t.Fatalf("expected panicking reload callback to be invoked at least once")
+	}
+
+	// Concurrent Stop calls must all return cleanly without double-close panic.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Stop()
+		}()
+	}
+	wg.Wait()
 }

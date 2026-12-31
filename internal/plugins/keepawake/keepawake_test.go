@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pocketlake/tuck/internal/config"
 	"github.com/pocketlake/tuck/internal/plugin"
@@ -138,5 +139,97 @@ func TestKeepAwakeLifecycleCountdownLowBatteryLidPolicyAndRelease(t *testing.T) 
 	keepawake.ReleaseAllAssertions()
 	if p.Status().Active || mock.HeldCount() != 0 {
 		t.Fatalf("expected ReleaseAllAssertions to leave 0 held assertions, got held=%d", mock.HeldCount())
+	}
+}
+
+type slowAcquireBackend struct {
+	*mockPowerBackend
+	acquireStarted chan struct{}
+	releaseGate    chan struct{}
+}
+
+func (s *slowAcquireBackend) Acquire(assertionType, reason string) (uint32, error) {
+	select {
+	case s.acquireStarted <- struct{}{}:
+	default:
+	}
+	<-s.releaseGate
+	return s.mockPowerBackend.Acquire(assertionType, reason)
+}
+
+func TestKeepAwakeConcurrentLifecycleDoubleCloseAndOrphanRelease(t *testing.T) {
+	// 1. Concurrent lifecycle stress + panicking status listener + concurrent Close() (no double-close panic).
+	mock := newMockPowerBackend(90, true)
+	p := keepawake.New(plugin.HostCallbacks{}, mock)
+	p.SetStatusListener(func(keepawake.Status) {
+		panic("simulated status listener panic")
+	})
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				switch (id + i) % 5 {
+				case 0:
+					_ = p.StartDuration(15)
+				case 1:
+					p.AddMinutes(5)
+				case 2:
+					p.StepSecond()
+				case 3:
+					p.EvaluatePowerGuards()
+				case 4:
+					p.Stop("stress")
+				}
+				_ = p.Status()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Concurrent repeated Close() must never panic and must release all held assertions.
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = p.Close()
+		}()
+	}
+	wg.Wait()
+
+	if mock.HeldCount() != 0 {
+		t.Fatalf("expected 0 leaked assertions after concurrent stress + Close, got %d", mock.HeldCount())
+	}
+
+	// 2. Acquire racing with Close() must immediately release orphan assertion (zero power-assertion leak).
+	slow := &slowAcquireBackend{
+		mockPowerBackend: newMockPowerBackend(90, true),
+		acquireStarted:   make(chan struct{}, 1),
+		releaseGate:      make(chan struct{}),
+	}
+	p2 := keepawake.New(plugin.HostCallbacks{}, slow)
+	doneStart := make(chan error, 1)
+	go func() {
+		doneStart <- p2.StartDuration(30)
+	}()
+	select {
+	case <-slow.acquireStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for slow Acquire to start")
+	}
+
+	// Close while Acquire is in-flight, then let Acquire return.
+	_ = p2.Close()
+	close(slow.releaseGate)
+
+	select {
+	case <-doneStart:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for StartDuration to return")
+	}
+	if slow.HeldCount() != 0 {
+		t.Fatalf("orphan assertion leaked when Close raced with Acquire: held=%d", slow.HeldCount())
 	}
 }

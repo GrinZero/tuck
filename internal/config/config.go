@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -278,6 +280,15 @@ func (c *MenuBarConfig) Normalize() {
 	c.AlwaysHiddenItems = dedupe(c.AlwaysHiddenItems)
 }
 
+// Clone returns a deep copy of MenuBarConfig with independent string slices.
+func (c MenuBarConfig) Clone() MenuBarConfig {
+	out := c
+	out.AlwaysVisible = slices.Clone(c.AlwaysVisible)
+	out.HiddenItems = slices.Clone(c.HiddenItems)
+	out.AlwaysHiddenItems = slices.Clone(c.AlwaysHiddenItems)
+	return out
+}
+
 // CaptureConfig configures the lightweight screenshot, annotation & pin plugin.
 type CaptureConfig struct {
 	Enabled          bool   `json:"enabled"`
@@ -501,10 +512,28 @@ func (c *MouseDPIConfig) Normalize() {
 	c.PreferredDPI = cleaned
 }
 
+// Clone returns a deep copy of MouseDPIConfig with an independent PreferredDPI map.
+func (c MouseDPIConfig) Clone() MouseDPIConfig {
+	out := c
+	if c.PreferredDPI != nil {
+		out.PreferredDPI = maps.Clone(c.PreferredDPI)
+	}
+	return out
+}
+
 // PluginRecord stores generic per-plugin enablement and raw JSON config.
 type PluginRecord struct {
 	Enabled bool            `json:"enabled"`
 	Config  json.RawMessage `json:"config,omitempty"`
+}
+
+// Clone returns a deep copy of PluginRecord with an independent Config byte slice.
+func (r PluginRecord) Clone() PluginRecord {
+	out := r
+	if r.Config != nil {
+		out.Config = slices.Clone(r.Config)
+	}
+	return out
 }
 
 // AppConfig is the top-level persisted JSON configuration file.
@@ -514,6 +543,19 @@ type AppConfig struct {
 	ShowTrayTitle bool                    `json:"show_tray_title"`
 	RescueHotkey  string                  `json:"rescue_hotkey,omitempty"`
 	Plugins       map[string]PluginRecord `json:"plugins"`
+}
+
+// Clone returns a deep copy of AppConfig with an independent Plugins map and
+// independent raw JSON buffers, eliminating concurrent map read/write crashes.
+func (a AppConfig) Clone() AppConfig {
+	out := a
+	if a.Plugins != nil {
+		out.Plugins = make(map[string]PluginRecord, len(a.Plugins))
+		for k, v := range a.Plugins {
+			out.Plugins[k] = v.Clone()
+		}
+	}
+	return out
 }
 
 // Normalize clamps top-level app preferences.
@@ -777,24 +819,48 @@ func migrateBuiltInPluginKeys(plugins map[string]PluginRecord) {
 	}
 }
 
-// SaveAtomic writes pretty-printed JSON via temp file + rename.
+// SaveAtomic writes pretty-printed JSON via unique temp file + sync + rename.
 func SaveAtomic(path string, cfg AppConfig) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir config dir: %w", err)
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	// Marshal from a defensive snapshot so callers sharing cfg cannot race on Plugins map.
+	data, err := json.MarshalIndent(cfg.Clone(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	data = append(data, '\n')
-	tmp := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".tuck-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmp := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("write temp config: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("rename config: %w", err)
 	}
+	cleanupTmp = false
 	return nil
 }
 
@@ -809,6 +875,8 @@ type Watcher struct {
 	mu       sync.Mutex
 	lastHash [32]byte
 	hasHash  bool
+	started  bool
+	stopped  bool
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 }
@@ -846,10 +914,27 @@ func (w *Watcher) MarkSaved(cfg AppConfig) {
 	}
 }
 
-// Start begins watching in a background goroutine.
+// Start begins watching in a background goroutine. Calling Start multiple times
+// or after Stop is a safe no-op.
 func (w *Watcher) Start() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.started || w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	w.started = true
+	w.mu.Unlock()
+
 	go func() {
 		defer close(w.doneCh)
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] config watcher recovered panic: %v\n", r)
+			}
+		}()
 		ticker := time.NewTicker(w.interval)
 		defer ticker.Stop()
 		for {
@@ -857,10 +942,19 @@ func (w *Watcher) Start() {
 			case <-w.stopCh:
 				return
 			case <-ticker.C:
-				w.checkOnce()
+				w.checkOnceSafe()
 			}
 		}
 	}()
+}
+
+func (w *Watcher) checkOnceSafe() {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] config watcher callback recovered panic: %v\n", r)
+		}
+	}()
+	w.checkOnce()
 }
 
 func (w *Watcher) checkOnce() {
@@ -887,19 +981,24 @@ func (w *Watcher) checkOnce() {
 		return
 	}
 	if w.onChange != nil {
-		w.onChange(cfg)
+		w.onChange(cfg.Clone())
 	}
 }
 
-// Stop terminates the background watcher.
+// Stop terminates the background watcher. Safe to call concurrently, multiple
+// times, or even if Start was never called.
 func (w *Watcher) Stop() {
 	if w == nil {
 		return
 	}
-	select {
-	case <-w.stopCh:
-	default:
+	w.mu.Lock()
+	if !w.stopped {
+		w.stopped = true
 		close(w.stopCh)
 	}
-	<-w.doneCh
+	started := w.started
+	w.mu.Unlock()
+	if started {
+		<-w.doneCh
+	}
 }

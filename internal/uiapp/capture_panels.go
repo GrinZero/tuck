@@ -6,6 +6,7 @@ import (
 	"image"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -196,7 +197,8 @@ func (c *Controller) RequestScreenCapturePermission() {
 
 func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 	stopCh := make(chan struct{})
-	go func() {
+	var stopOnce sync.Once
+	c.safeGo("capture-poller", func() {
 		const (
 			fastInterval = 30 * time.Millisecond
 			idleInterval = 250 * time.Millisecond
@@ -209,6 +211,9 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 			case <-stopCh:
 				return
 			case <-ticker.C:
+				if c.closed.Load() {
+					return
+				}
 				hadEvent := false
 				for {
 					raw := sysbridge.CaptureOverlayPollEventJSON()
@@ -219,7 +224,7 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 					var ev nativeCaptureEvent
 					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
 						evCopy := ev
-						cx.Post(func() { c.handleNativeCaptureEvent(evCopy) })
+						c.safePost(func() { c.handleNativeCaptureEvent(evCopy) })
 					}
 				}
 				for {
@@ -231,7 +236,7 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 					var ev nativePinEvent
 					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
 						evCopy := ev
-						cx.Post(func() { c.handleNativePinEvent(evCopy) })
+						c.safePost(func() { c.handleNativePinEvent(evCopy) })
 					}
 				}
 
@@ -248,8 +253,10 @@ func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 				}
 			}
 		}
-	}()
-	return func() { close(stopCh) }
+	})
+	return func() {
+		stopOnce.Do(func() { close(stopCh) })
+	}
 }
 
 func (c *Controller) handleNativeCaptureEvent(ev nativeCaptureEvent) {

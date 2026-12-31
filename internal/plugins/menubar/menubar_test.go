@@ -1033,3 +1033,135 @@ func TestNoOpDropAndManualMoveOutOfHiddenCleansAliasPreventingSnapback(t *testin
 		t.Fatalf("expected 0 pending reconciles after moving Docker to Visible, got %d (%v)", st.PendingReconcileCount, st.PendingReconcileItems)
 	}
 }
+
+func TestEventPumpConflictReadOnlyNoSelfDeadlock(t *testing.T) {
+	// Start cleanly in normal running mode so the eventPump goroutine is actively consuming WaitEvent.
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		Items: []menubar.LiveMenuItem{
+			{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 901, Owner: "Wi-Fi", X: 1120, Width: 30, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	if p.Status().ReadOnlyConflict {
+		t.Fatalf("expected normal running state before conflict starts")
+	}
+
+	// Simulate Ice launching while Tuck is running -> native side pushes layout_changed on eventPump goroutine.
+	// Previously enterReadOnlyConflictLocked called stopEventPump() which waited on <-eventPumpDone from INSIDE
+	// the eventPump goroutine itself (guaranteed self-deadlock!).
+	fb.mu.Lock()
+	fb.snap.ConflictLevel = "confirmed"
+	fb.snap.ConflictDetected = true
+	fb.snap.ConflictManagers = []string{"Ice"}
+	fb.snap.ExternalSpacerCount = 1
+	fb.mu.Unlock()
+
+	fb.eventCh <- menubar.NativeEvent{Type: "layout_changed", Source: "app_launch"}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.Status().ReadOnlyConflict {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := p.Status(); !st.ReadOnlyConflict || st.Health != menubar.HealthManagerConflict {
+		t.Fatalf("expected ReadOnlyConflict via eventPump layout_changed without deadlock, got readOnly=%v health=%q", st.ReadOnlyConflict, st.Health)
+	}
+
+	// Deactivate + Close MUST drain cleanly within 2s (no hang on old event pump goroutine).
+	closedCh := make(chan struct{})
+	go func() {
+		_ = p.Close()
+		close(closedCh)
+	}()
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DEADLOCK REGRESSION: Close() hung after eventPump-triggered conflict read-only transition")
+	}
+}
+
+func TestMenuBarConcurrentStateAndPanickingCallbacksRace(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  false,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker::Item-0::#0", WindowID: 911, Owner: "Docker", X: 860, Width: 30, Height: 33, OnScreen: false},
+			{ID: "wifi", IdentityKey: "com.apple.wifi::WiFi::#0", WindowID: 912, Owner: "Wi-Fi", X: 1120, Width: 30, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetStatusListener(func(menubar.Status) {
+		panic("simulated status listener panic")
+	})
+	p.SetConfigSyncListener(func(config.MenuBarConfig) {
+		panic("simulated config sync listener panic")
+	})
+	defer func() { _ = p.Close() }()
+
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				switch (id + i) % 7 {
+				case 0:
+					_ = p.SetCollapsed((i % 2) == 0)
+				case 1:
+					mc := config.DefaultMenuBarConfig()
+					mc.AutoCollapseSec = 5 + (i % 4)
+					raw, _ := json.Marshal(mc)
+					_ = p.ApplyConfig(raw)
+				case 2:
+					p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+				case 3:
+					p.SetPreviewVisible((i % 2) == 0)
+				case 4:
+					p.OpenTuckBar(1000, 32, 1)
+				case 5:
+					p.CloseTuckBar()
+				case 6:
+					_ = p.TriggerTuckBarItem("com.docker::Item-0::#0")
+				}
+				_ = p.Status()
+			}
+		}(g)
+	}
+	wg.Wait()
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/pocketlake/tuck/internal/brand"
@@ -21,6 +22,7 @@ var (
 
 // InstanceLock manages an exclusive flock on this project's own lock path.
 type InstanceLock struct {
+	mu   sync.Mutex
 	path string
 	file *os.File
 }
@@ -89,18 +91,26 @@ func (l *InstanceLock) Path() string {
 	if l == nil {
 		return ""
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.path
 }
 
 // Release unlocks and closes the lock file without deleting unrelated files.
+// Safe to call concurrently or multiple times.
 func (l *InstanceLock) Release() error {
-	if l == nil || l.file == nil {
+	if l == nil {
 		return nil
 	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
-	err := l.file.Close()
+	l.mu.Lock()
+	f := l.file
 	l.file = nil
-	return err
+	l.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return f.Close()
 }
 
 // ConflictDaemonStatus describes a strictly READ-ONLY probe of external input daemons.

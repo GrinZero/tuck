@@ -37,6 +37,9 @@ func (c *Controller) invokeMouseDPI(method string, payload []byte) ([]byte, erro
 	if c.opts.DPIInvoker != nil {
 		return c.opts.DPIInvoker(method, payload)
 	}
+	if c.manager == nil {
+		return nil, fmt.Errorf("plugin manager unavailable")
+	}
 	return c.manager.Invoke(brand.MouseDPIPluginID, method, payload)
 }
 
@@ -117,7 +120,7 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 	gen := c.dpiRestoreGen.Add(1)
 	timing := c.dpiRestoreTiming()
 
-	go func() {
+	c.safeGo("dpi-auto-restore", func() {
 		var settle time.Duration
 		switch reason {
 		case "reconnect":
@@ -147,16 +150,15 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 		// or the user disabled the corresponding auto-restore switch.
 		if !allowRestore || len(md.PreferredDPI) == 0 {
 			if reason == "reconnect" || reason == "wake" || reason == "permission_granted" {
-				c.dpiOpMu.Lock()
-				out, err := c.invokeMouseDPI("list_devices", nil)
-				c.dpiOpMu.Unlock()
+				out, err := func() ([]byte, error) {
+					c.dpiOpMu.Lock()
+					defer c.dpiOpMu.Unlock()
+					return c.invokeMouseDPI("list_devices", nil)
+				}()
 				if c.closed.Load() || c.dpiRestoreGen.Load() != gen {
 					return
 				}
-				c.scope.Post(func() {
-					if c.closed.Load() {
-						return
-					}
+				c.safePost(func() {
 					c.applyDPIListResult(out, err, false)
 				})
 			}
@@ -200,91 +202,99 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 				return
 			}
 
-			c.dpiOpMu.Lock()
-			out, listErr := c.invokeMouseDPI("list_devices", nil)
-			if listErr != nil {
-				c.dpiOpMu.Unlock()
-				continue
-			}
-			var listResp DPIListResponse
-			if uerr := json.Unmarshal(out, &listResp); uerr != nil {
-				c.dpiOpMu.Unlock()
-				continue
-			}
+			var (
+				listResp        DPIListResponse
+				listFailed      bool
+				permBlocked     bool
+				needRetry       bool
+				restoredSummary []string
+				lastPermResp    *DPISetResponse
+			)
+			func() {
+				c.dpiOpMu.Lock()
+				defer c.dpiOpMu.Unlock()
+				out, listErr := c.invokeMouseDPI("list_devices", nil)
+				if listErr != nil {
+					listFailed = true
+					return
+				}
+				if uerr := json.Unmarshal(out, &listResp); uerr != nil {
+					listFailed = true
+					return
+				}
+				if listResp.PermissionDenied {
+					permBlocked = true
+					return
+				}
 
-			if listResp.PermissionDenied {
-				c.dpiOpMu.Unlock()
+				matchedAnyConfigured := false
+				for i := range listResp.Devices {
+					d := listResp.Devices[i]
+					pref, hasPref := md.PreferredDPIFor(d.DeviceKey, d.ModelKey)
+					if !hasPref {
+						continue
+					}
+					matchedAnyConfigured = true
+					if !d.HIDPPSupported {
+						// Device is visible in HID/IORegistry but still waking or BLE GATT not ready yet.
+						needRetry = true
+						continue
+					}
+					target := SnapDPIFor(d, pref)
+					if d.CurrentDPI == target {
+						continue
+					}
+
+					reqBytes, _ := json.Marshal(map[string]any{
+						"device_key": d.DeviceKey,
+						"dpi":        target,
+					})
+					setOut, setErr := c.invokeMouseDPI("set_dpi", reqBytes)
+					if setErr != nil {
+						needRetry = true
+						continue
+					}
+					var setResp DPISetResponse
+					if uerr := json.Unmarshal(setOut, &setResp); uerr != nil {
+						needRetry = true
+						continue
+					}
+					if setResp.PermissionDenied {
+						lastPermResp = &setResp
+						needRetry = false
+						break
+					}
+					if setResp.OK && setResp.ReadbackVerified && setResp.AppliedDPI == target {
+						if setResp.Device != nil {
+							listResp.Devices[i] = *setResp.Device
+						} else {
+							listResp.Devices[i].CurrentDPI = setResp.AppliedDPI
+						}
+						restoredSummary = append(restoredSummary, fmt.Sprintf("%s %d DPI", d.Product, setResp.AppliedDPI))
+					} else {
+						needRetry = true
+					}
+				}
+
+				if !matchedAnyConfigured && (reason == "reconnect" || reason == "wake") && (targetDeviceKey != "" || len(listResp.Devices) == 0) {
+					needRetry = true
+				}
+			}()
+
+			if listFailed {
+				continue
+			}
+			if permBlocked {
 				if c.closed.Load() {
 					return
 				}
 				respCopy := listResp
-				c.scope.Post(func() {
-					if c.closed.Load() {
-						return
-					}
+				c.safePost(func() {
 					c.applyDPIListResponse(respCopy, false)
 					c.appendLog(fmt.Sprintf("%s自动恢复 DPI 被 macOS「输入监控」权限拦截（%s）", reasonLabel, respCopy.IOReturnHex))
 				})
 				return
 			}
-
-			needRetry := false
-			matchedAnyConfigured := false
-			var restoredSummary []string
-			var lastPermResp *DPISetResponse
-
-			for i := range listResp.Devices {
-				d := listResp.Devices[i]
-				pref, hasPref := md.PreferredDPIFor(d.DeviceKey, d.ModelKey)
-				if !hasPref {
-					continue
-				}
-				matchedAnyConfigured = true
-				if !d.HIDPPSupported {
-					// Device is visible in HID/IORegistry but still waking or BLE GATT not ready yet.
-					needRetry = true
-					continue
-				}
-				target := SnapDPIFor(d, pref)
-				if d.CurrentDPI == target {
-					continue
-				}
-
-				reqBytes, _ := json.Marshal(map[string]any{
-					"device_key": d.DeviceKey,
-					"dpi":        target,
-				})
-				setOut, setErr := c.invokeMouseDPI("set_dpi", reqBytes)
-				if setErr != nil {
-					needRetry = true
-					continue
-				}
-				var setResp DPISetResponse
-				if uerr := json.Unmarshal(setOut, &setResp); uerr != nil {
-					needRetry = true
-					continue
-				}
-				if setResp.PermissionDenied {
-					lastPermResp = &setResp
-					needRetry = false
-					break
-				}
-				if setResp.OK && setResp.ReadbackVerified && setResp.AppliedDPI == target {
-					if setResp.Device != nil {
-						listResp.Devices[i] = *setResp.Device
-					} else {
-						listResp.Devices[i].CurrentDPI = setResp.AppliedDPI
-					}
-					restoredSummary = append(restoredSummary, fmt.Sprintf("%s %d DPI", d.Product, setResp.AppliedDPI))
-				} else {
-					needRetry = true
-				}
-			}
-
-			if !matchedAnyConfigured && (reason == "reconnect" || reason == "wake") && (targetDeviceKey != "" || len(listResp.Devices) == 0) {
-				needRetry = true
-			}
-			c.dpiOpMu.Unlock()
 
 			if c.closed.Load() || c.dpiRestoreGen.Load() != gen {
 				return
@@ -292,10 +302,7 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 
 			if lastPermResp != nil {
 				permCopy := *lastPermResp
-				c.scope.Post(func() {
-					if c.closed.Load() {
-						return
-					}
+				c.safePost(func() {
 					c.applyDPIPermissionDenied(permCopy.IOReturnHex, permCopy.AppIdentity, permCopy.Error)
 				})
 				return
@@ -303,10 +310,7 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 
 			respCopy := listResp
 			summaryCopy := slices.Clone(restoredSummary)
-			c.scope.Post(func() {
-				if c.closed.Load() {
-					return
-				}
+			c.safePost(func() {
 				c.applyDPIListResponse(respCopy, false)
 				if len(summaryCopy) > 0 {
 					joined := strings.Join(summaryCopy, "、")
@@ -321,7 +325,7 @@ func (c *Controller) TriggerDPIAutoRestore(reason string, targetDeviceKey string
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (c *Controller) sleepForRestore(d time.Duration, gen uint64) bool {

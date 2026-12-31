@@ -58,6 +58,8 @@ type Controller struct {
 	frontmostSnap      plugin.FrontmostSnapshot
 	trialTimer         *time.Timer
 	saveTimer          *time.Timer
+	nativeStartTimer   *time.Timer
+	trayGraceTimer     *time.Timer
 	pendingSaveCfg     *config.AppConfig
 	pinWindows         map[string]*core.Window
 	nativePinIDs       map[string]bool
@@ -67,6 +69,7 @@ type Controller struct {
 	firstHiddenAlerted atomic.Bool
 	autoApplied        bool
 	dpiRestoreGen      atomic.Uint64
+	dpiStopOnce        sync.Once
 	dpiStopCh          chan struct{}
 
 	// P0 app lifecycle & global preferences
@@ -139,6 +142,61 @@ type Controller struct {
 	CaptureSession *CaptureOverlayState
 }
 
+func (c *Controller) safePost(fn func()) {
+	if c == nil || fn == nil || c.closed.Load() {
+		return
+	}
+	sc := c.scope
+	if sc == nil || sc.Disposed() {
+		return
+	}
+	sc.Post(func() {
+		if c.closed.Load() || sc.Disposed() {
+			return
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] uiapp post callback recovered panic: %v\n", r)
+			}
+		}()
+		fn()
+	})
+}
+
+func (c *Controller) safePostOn(sc *core.Scope, fn func()) {
+	if c == nil || fn == nil || c.closed.Load() {
+		return
+	}
+	if sc == nil {
+		sc = c.scope
+	}
+	if sc == nil || sc.Disposed() {
+		return
+	}
+	sc.Post(func() {
+		if c.closed.Load() || sc.Disposed() {
+			return
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] uiapp post callback recovered panic: %v\n", r)
+			}
+		}()
+		fn()
+	})
+}
+
+func (c *Controller) safeGo(label string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] uiapp %s goroutine recovered panic: %v\n", label, r)
+			}
+		}()
+		fn()
+	}()
+}
+
 // NewController initializes the unified native multi-plugin host inside an NSGo scope.
 func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	if opts.ConfigPath == "" {
@@ -202,7 +260,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c := &Controller{
 		opts:             opts,
 		scope:            cx,
-		appCfg:          cfg,
+		appCfg:           cfg.Clone(),
 		pinWindows:      make(map[string]*core.Window),
 		nativePinIDs:    make(map[string]bool),
 		dpiStopCh:       make(chan struct{}),
@@ -302,13 +360,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		}
 		p.SetPreviewVisible(initPage == PageMenuBar)
 		p.SetStatusListener(func(st menubar.Status) {
-			if c.closed.Load() {
-				return
-			}
-			cx.Post(func() {
-				if c.closed.Load() {
-					return
-				}
+			c.safePost(func() {
 				c.MenuBarStatus.Set(st)
 				c.mu.Lock()
 				mcCur := c.appCfg.MenuBar()
@@ -322,19 +374,16 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			})
 		})
 		p.SetConfigSyncListener(func(mcUpdated config.MenuBarConfig) {
-			if c.closed.Load() {
-				return
-			}
-			cx.Post(func() {
-				if c.closed.Load() {
-					return
-				}
+			mcSnap := mcUpdated.Clone()
+			c.safePost(func() {
 				c.mu.Lock()
-				c.appCfg.SetMenuBar(mcUpdated)
-				cfgCopy := c.appCfg
+				c.appCfg.SetMenuBar(mcSnap)
+				cfgCopy := c.appCfg.Clone()
 				c.mu.Unlock()
-				c.MenuBarConfig.Set(mcUpdated)
-				c.manager.SyncAppliedRecord(brand.MenuBarPluginID, cfgCopy.Plugins[brand.MenuBarPluginID])
+				c.MenuBarConfig.Set(mcSnap)
+				if c.manager != nil {
+					c.manager.SyncAppliedRecord(brand.MenuBarPluginID, cfgCopy.Plugins[brand.MenuBarPluginID])
+				}
 				c.scheduleSaveConfig(cfgCopy)
 			})
 		})
@@ -344,7 +393,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.builtinBackend.Register(capture.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
 		p := capture.New(cb)
 		p.SetStatusListener(func(st capture.Status) {
-			cx.Post(func() {
+			c.safePost(func() {
 				c.CaptureStatus.Set(st)
 				c.syncPinWindows(st)
 			})
@@ -355,13 +404,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.builtinBackend.Register(keepawake.Meta(), func(cb plugin.HostCallbacks) plugin.PluginInstance {
 		p := keepawake.New(cb, nil)
 		p.SetStatusListener(func(st keepawake.Status) {
-			if c.closed.Load() {
-				return
-			}
-			cx.Post(func() {
-				if c.closed.Load() {
-					return
-				}
+			c.safePost(func() {
 				c.KeepAwakeStatus.Set(st)
 				// Sync autonomous expiry / low-battery stop back into appCfg & manager so unrelated
 				// saves (e.g. menu bar settings) can NEVER falsely re-activate expired KeepAwake!
@@ -373,7 +416,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 						kc.Enabled = false
 						c.appCfg.SetKeepAwake(kc)
 					}
-					rec := c.appCfg.Plugins[brand.KeepAwakePluginID]
+					rec := c.appCfg.Plugins[brand.KeepAwakePluginID].Clone()
 					c.mu.Unlock()
 					if changed {
 						c.KeepAwakeConfig.Set(kc)
@@ -391,11 +434,13 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.nativeBackend = plugin.NewNativeExtBackend(cx)
 	c.manager = plugin.NewManager(opts.PluginDirs, plugin.HostCallbacks{
 		OnMetaRegistered: func(pluginID string, meta plugin.PluginMeta) {
-			c.appendLog(fmt.Sprintf("已挂载原生插件：%s (%s v%s)", meta.Name, meta.Track, meta.Version))
-			c.refreshPlugins()
+			c.safePost(func() {
+				c.appendLog(fmt.Sprintf("已挂载原生插件：%s (%s v%s)", meta.Name, meta.Track, meta.Version))
+				c.refreshPlugins()
+			})
 		},
 		OnEvent: func(ev plugin.PluginEvent) {
-			cx.Post(func() {
+			c.safePost(func() {
 				if ev.PluginID == brand.MouseDPIPluginID {
 					c.HandleMouseDPIPluginEvent(ev)
 					return
@@ -405,7 +450,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			})
 		},
 		OnLog: func(pluginID, level, msg string) {
-			cx.Post(func() {
+			c.safePost(func() {
 				c.appendLog(fmt.Sprintf("[%s/%s] %s", pluginID, level, msg))
 			})
 		},
@@ -416,10 +461,10 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		},
 	}, c.builtinBackend, c.nativeBackend)
 	c.manager.SetRefreshHook(func() {
-		cx.Post(c.refreshPlugins)
+		c.safePost(c.refreshPlugins)
 	})
 
-	if err := c.manager.DiscoverAndLoad(context.Background(), cfg); err != nil {
+	if err := c.manager.DiscoverAndLoad(context.Background(), cfg.Clone()); err != nil {
 		c.BannerNotice.Set("插件加载提示：" + err.Error())
 	}
 	c.refreshPlugins()
@@ -449,12 +494,13 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 
 	c.watcher = config.NewWatcher(opts.ConfigPath, 400*time.Millisecond,
 		func(newCfg config.AppConfig) {
-			cx.Post(func() {
-				c.onExternalConfigReload(newCfg)
+			cfgSnap := newCfg.Clone()
+			c.safePost(func() {
+				c.onExternalConfigReload(cfgSnap)
 			})
 		},
 		func(watchErr error) {
-			cx.Post(func() {
+			c.safePost(func() {
 				c.ConfigReloadNote.Set("配置解析失败：" + watchErr.Error())
 			})
 		},
@@ -462,7 +508,8 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.watcher.Start()
 
 	stopPoll := make(chan struct{})
-	go func() {
+	var stopPollOnce sync.Once
+	c.safeGo("status-poller", func() {
 		ticker := time.NewTicker(2500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -470,19 +517,19 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			case <-stopPoll:
 				return
 			case <-ticker.C:
-				cx.Post(func() {
+				c.safePost(func() {
 					c.RefreshFrontmostApp()
 					c.RefreshPermissions()
 				})
 			}
 		}
-	}()
+	})
 
 	cx.Cleanup(func() {
 		c.closed.Store(true)
 		c.dpiRestoreGen.Add(1)
-		close(c.dpiStopCh)
-		close(stopPoll)
+		c.dpiStopOnce.Do(func() { close(c.dpiStopCh) })
+		stopPollOnce.Do(func() { close(stopPoll) })
 		if stopCapturePoll != nil {
 			stopCapturePoll()
 		}
@@ -491,6 +538,14 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			sysbridge.PinCloseAll()
 		}
 		c.mu.Lock()
+		if c.nativeStartTimer != nil {
+			c.nativeStartTimer.Stop()
+			c.nativeStartTimer = nil
+		}
+		if c.trayGraceTimer != nil {
+			c.trayGraceTimer.Stop()
+			c.trayGraceTimer = nil
+		}
 		if c.trialTimer != nil {
 			c.trialTimer.Stop()
 			c.trialTimer = nil
@@ -535,7 +590,9 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		}
 		// Strictly release any KeepAwake IOKit assertion & close all plugins cleanly.
 		keepawake.ReleaseAllAssertions()
-		_ = c.manager.Close()
+		if c.manager != nil {
+			_ = c.manager.Close()
+		}
 	})
 
 	return c
@@ -564,10 +621,7 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 
 		if opts.OnOpenMainReady != nil {
 			opts.OnOpenMainReady(func() {
-				if ctrl.closed.Load() {
-					return
-				}
-				app.Post(func() {
+				ctrl.safePostOn(app, func() {
 					ctrl.OpenMainWindow()
 				})
 			})
@@ -578,18 +632,25 @@ func StartApp(opts LaunchOptions) func(*core.Scope) {
 			ctrl.setupTray(app)
 			ctrl.setupTuckBarPanel(app)
 			desktop.LaunchAtLogin(app, func(on bool) {
-				if !ctrl.closed.Load() {
+				ctrl.safePostOn(app, func() {
 					ctrl.LaunchAtLogin.Set(on)
-				}
+				})
 			})
 			if ctrl.menuBarPlugin != nil {
 				// Let NSGo commit and mount Tuck's own tray NSStatusItem first so separator & spacer
 				// are always created strictly to the LEFT of Tuck's tray whale icon.
-				time.AfterFunc(260*time.Millisecond, func() {
+				ctrl.mu.Lock()
+				ctrl.nativeStartTimer = time.AfterFunc(260*time.Millisecond, func() {
+					defer func() {
+						if r := recover(); r != nil {
+							fmt.Fprintf(os.Stderr, "[tuck] StartNativeController timer recovered panic: %v\n", r)
+						}
+					}()
 					if !ctrl.closed.Load() {
 						ctrl.menuBarPlugin.StartNativeController()
 					}
 				})
+				ctrl.mu.Unlock()
 			}
 		}
 
@@ -793,7 +854,9 @@ func (c *Controller) setupTuckBarPanel(app *core.Scope) {
 // BindTuckBarPanel attaches a floating Tuck Bar panel and keeps menuBarPlugin's internal
 // Open state strictly synchronized when HideOnBlur auto-dismisses the panel.
 func (c *Controller) BindTuckBarPanel(app *core.Scope, panel *core.Window) {
+	c.mu.Lock()
 	c.tuckBarPanel = panel
+	c.mu.Unlock()
 	if app == nil || panel == nil {
 		return
 	}
@@ -818,7 +881,10 @@ func (c *Controller) onTuckBarPanelHidden() {
 }
 
 func (c *Controller) syncTuckBarPanel(st menubar.Status) {
-	if c.tuckBarPanel == nil {
+	c.mu.Lock()
+	panel := c.tuckBarPanel
+	c.mu.Unlock()
+	if panel == nil {
 		return
 	}
 	if st.TuckBar.Open {
@@ -827,15 +893,15 @@ func (c *Controller) syncTuckBarPanel(st menubar.Status) {
 				Origin: core.Point{X: core.Points(st.TuckBar.AnchorX - 14), Y: core.Points(max(0, st.TuckBar.AnchorY-24))},
 				Size:   core.Size{Width: 28, Height: 24},
 			}
-			if err := c.tuckBarPanel.ShowAt(anchor, core.PlaceBottom); err != nil {
-				c.tuckBarPanel.Show()
+			if err := panel.ShowAt(anchor, core.PlaceBottom); err != nil {
+				panel.Show()
 			}
 		} else {
-			c.tuckBarPanel.Show()
+			panel.Show()
 		}
-		c.tuckBarPanel.Focus()
+		panel.Focus()
 	} else {
-		c.tuckBarPanel.Hide()
+		panel.Hide()
 	}
 }
 
@@ -872,16 +938,13 @@ func (c *Controller) setupTray(app *core.Scope) {
 	// and automatically clear any stale off-screen banner once the tray becomes visible.
 	trayGracePassed := core.NewSignal(app, false)
 	var traySeenVisible atomic.Bool
-	time.AfterFunc(1500*time.Millisecond, func() {
-		if c.closed.Load() {
-			return
-		}
-		app.Post(func() {
-			if !c.closed.Load() {
-				trayGracePassed.Set(true)
-			}
+	c.mu.Lock()
+	c.trayGraceTimer = time.AfterFunc(1500*time.Millisecond, func() {
+		c.safePostOn(app, func() {
+			trayGracePassed.Set(true)
 		})
 	})
+	c.mu.Unlock()
 	app.Effect(func() {
 		vis := c.tray != nil && c.tray.Visible()
 		graceDone := trayGracePassed.Get()
@@ -1057,7 +1120,7 @@ func (c *Controller) ToggleMenuBarEnabled(enabled bool) {
 	mc := c.appCfg.MenuBar()
 	mc.Enabled = enabled
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "顶栏收纳已"+boolText(enabled, "启用", "停用"))
 }
@@ -1114,7 +1177,10 @@ func (c *Controller) ToggleTuckBar() {
 	}
 	st := c.menuBarPlugin.Status()
 	// Reconcile stale Open state if the floating HideOnBlur panel is already hidden.
-	if st.TuckBar.Open && c.tuckBarPanel != nil && !c.tuckBarPanel.Visible() {
+	c.mu.Lock()
+	tbPanel := c.tuckBarPanel
+	c.mu.Unlock()
+	if st.TuckBar.Open && tbPanel != nil && !tbPanel.Visible() {
 		c.menuBarPlugin.CloseTuckBar()
 	}
 	c.menuBarPlugin.ToggleTuckBar(st.SeparatorX, 32, 0)
@@ -1157,6 +1223,9 @@ func (c *Controller) TriggerTuckBarItem(itemKey string) {
 			return
 		}
 		apply := func() {
+			if c.closed.Load() {
+				return
+			}
 			c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 			if err != nil {
 				c.BannerNotice.Set(err.Error())
@@ -1166,13 +1235,13 @@ func (c *Controller) TriggerTuckBarItem(itemKey string) {
 			}
 		}
 		if !c.opts.SkipTray {
-			c.scope.Post(apply)
+			c.safePost(apply)
 		} else {
 			apply()
 		}
 	}
 	if !c.opts.SkipTray {
-		go run()
+		c.safeGo("tuckbar-trigger", run)
 		return
 	}
 	run()
@@ -1183,17 +1252,12 @@ func (c *Controller) RefreshLiveMenuBar() {
 		return
 	}
 	if !c.opts.SkipTray && c.opts.MenuBarBackend == nil {
-		go func() {
+		c.safeGo("menubar-refresh", func() {
 			c.menuBarPlugin.RefreshLiveItems()
-			if c.closed.Load() {
-				return
-			}
-			c.scope.Post(func() {
-				if !c.closed.Load() {
-					c.MenuBarStatus.Set(c.menuBarPlugin.Status())
-				}
+			c.safePost(func() {
+				c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 			})
-		}()
+		})
 		return
 	}
 	c.menuBarPlugin.RefreshLiveItems()
@@ -1222,15 +1286,9 @@ func (c *Controller) ExecuteMenuBarMoveIntent(intent menubar.MoveIntent) {
 		if c.menuBarPlugin.IsMoveInFlight() {
 			return
 		}
-		go func() {
+		c.safeGo("menubar-move", func() {
 			note, err := c.menuBarPlugin.ExecuteMoveIntent(intent)
-			if c.closed.Load() {
-				return
-			}
-			c.scope.Post(func() {
-				if c.closed.Load() {
-					return
-				}
+			c.safePost(func() {
 				c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 				if err != nil {
 					c.BannerNotice.Set(err.Error())
@@ -1242,7 +1300,7 @@ func (c *Controller) ExecuteMenuBarMoveIntent(intent menubar.MoveIntent) {
 					c.appendLog(note)
 				}
 			})
-		}()
+		})
 		return
 	}
 
@@ -1289,7 +1347,7 @@ func (c *Controller) MoveMenuBarItem(name string, toHidden bool) {
 	c.mu.Lock()
 	mc := menubar.MoveItemBetweenZones(c.appCfg.MenuBar(), name, toHidden)
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	zone := "常显区"
 	if toHidden {
@@ -1303,7 +1361,7 @@ func (c *Controller) SetMenuBarExpandMode(mode string) {
 	mc := c.appCfg.MenuBar()
 	mc.ExpandMode = mode
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	label := "独立悬浮栏 (Tuck Bar)"
 	if mode == "inline" {
@@ -1317,7 +1375,7 @@ func (c *Controller) SetMenuBarAlwaysHiddenEnabled(enabled bool) {
 	mc := c.appCfg.MenuBar()
 	mc.AlwaysHiddenEnabled = enabled
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "始终隐藏第三分区已"+boolText(enabled, "开启", "关闭"))
 }
@@ -1327,7 +1385,7 @@ func (c *Controller) SetMenuBarExpandTrigger(trigger string) {
 	mc := c.appCfg.MenuBar()
 	mc.ExpandTrigger = trigger
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏展开触发方式")
 }
@@ -1340,7 +1398,7 @@ func (c *Controller) SetMenuBarAutoCollapse(enabled bool, sec int) {
 		mc.AutoCollapseSec = sec
 	}
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏自动收起策略")
 }
@@ -1350,7 +1408,7 @@ func (c *Controller) SetMenuBarSeparatorStyle(style string) {
 	mc := c.appCfg.MenuBar()
 	mc.SeparatorStyle = style
 	c.appCfg.SetMenuBar(mc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitPluginConfig(brand.MenuBarPluginID, cfgCopy, "已更新顶栏分隔符样式")
 }
@@ -1362,7 +1420,7 @@ func (c *Controller) SetMenuBarSeparatorStyle(style string) {
 func (c *Controller) SetLaunchHidden(hidden bool) {
 	c.mu.Lock()
 	c.appCfg.LaunchHidden = hidden
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.LaunchHidden.Set(hidden)
 	c.scheduleSaveConfig(cfgCopy)
@@ -1372,7 +1430,7 @@ func (c *Controller) SetLaunchHidden(hidden bool) {
 func (c *Controller) SetShowTrayTitle(show bool) {
 	c.mu.Lock()
 	c.appCfg.ShowTrayTitle = show
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.ShowTrayTitle.Set(show)
 	if c.tray != nil {
@@ -1393,7 +1451,7 @@ func (c *Controller) SetRescueHotkey(hotkey string) {
 	}
 	c.mu.Lock()
 	c.appCfg.RescueHotkey = hk
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.RescueHotkey.Set(hk)
 	c.rebindRescueHotkey(hk)
@@ -1408,9 +1466,9 @@ func (c *Controller) SetLaunchAtLogin(on bool) {
 	}
 	desktop.SetLaunchAtLogin(c.scope, on)
 	desktop.LaunchAtLogin(c.scope, func(actual bool) {
-		if !c.closed.Load() {
+		c.safePost(func() {
 			c.LaunchAtLogin.Set(actual)
-		}
+		})
 	})
 	c.appendLog("登录时自动启动（SMAppService）已请求" + boolText(on, "开启", "关闭"))
 }
@@ -1434,7 +1492,7 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 	kc.Enabled = true
 	kc.DefaultDurationMin = minutes
 	c.appCfg.SetKeepAwake(kc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	if c.keepAwakePlugin != nil {
@@ -1451,7 +1509,7 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 			kc.Enabled = false
 			c.mu.Lock()
 			c.appCfg.SetKeepAwake(kc)
-			cfgCopy = c.appCfg
+			cfgCopy = c.appCfg.Clone()
 			c.mu.Unlock()
 		}
 	}
@@ -1481,7 +1539,7 @@ func (c *Controller) StopKeepAwake() {
 	kc := c.appCfg.KeepAwake()
 	kc.Enabled = false
 	c.appCfg.SetKeepAwake(kc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.KeepAwakeConfig.Set(kc)
@@ -1493,12 +1551,15 @@ func (c *Controller) StopKeepAwake() {
 }
 
 func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig), note string) {
+	if mutate == nil {
+		return
+	}
 	c.mu.Lock()
 	kc := c.appCfg.KeepAwake()
 	mutate(&kc)
 	kc.Normalize()
 	c.appCfg.SetKeepAwake(kc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.KeepAwakeConfig.Set(kc)
@@ -1542,19 +1603,22 @@ func (c *Controller) ToggleCaptureEnabled(enabled bool) {
 	cc := c.appCfg.Capture()
 	cc.Enabled = enabled
 	c.appCfg.SetCapture(cc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.commitConfig(cfgCopy, "轻量截图与贴图已"+boolText(enabled, "启用", "停用"))
 }
 
 func (c *Controller) UpdateCaptureConfig(mutate func(*config.CaptureConfig), note string) {
+	if mutate == nil {
+		return
+	}
 	c.mu.Lock()
 	prevCC := c.appCfg.Capture()
 	cc := prevCC
 	mutate(&cc)
 	cc.Normalize()
 	c.appCfg.SetCapture(cc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	if prevCC.RegionHotkey != cc.RegionHotkey || prevCC.PinHotkey != cc.PinHotkey || prevCC.TogglePinsHotkey != cc.TogglePinsHotkey {
 		c.rebindCaptureHotkeys(cc)
@@ -1649,8 +1713,11 @@ func (c *Controller) OpenUserPluginsDir() {
 }
 
 func (c *Controller) RescanExternalPlugins() {
+	if c.manager == nil {
+		return
+	}
 	c.mu.Lock()
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	added, err := c.manager.RescanExternal(context.Background(), cfgCopy)
 	if err != nil {
@@ -1778,20 +1845,23 @@ func (c *Controller) RefreshDPIDevices() {
 	c.DPIBusy.Set(true)
 	c.DPIErrorNote.Set("")
 	c.DPIStatusNote.Set("正在通过 HID++ 2.0 读取鼠标硬件灵敏度…")
-	go func() {
-		c.dpiOpMu.Lock()
-		out, err := c.invokeMouseDPI("list_devices", nil)
-		c.dpiOpMu.Unlock()
-		if c.closed.Load() {
-			return
-		}
-		c.scope.Post(func() {
-			if c.closed.Load() {
-				return
+	c.safeGo("dpi-refresh", func() {
+		posted := false
+		defer func() {
+			if !posted {
+				c.safePost(func() { c.DPIBusy.Set(false) })
 			}
+		}()
+		out, err := func() ([]byte, error) {
+			c.dpiOpMu.Lock()
+			defer c.dpiOpMu.Unlock()
+			return c.invokeMouseDPI("list_devices", nil)
+		}()
+		posted = true
+		c.safePost(func() {
 			c.applyDPIListResult(out, err, true)
 		})
-	}()
+	})
 }
 
 // RefreshDPIDevicesSync synchronously refreshes HID++ 2.0 devices (used in deterministic tests).
@@ -1988,17 +2058,20 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 		"device_key": deviceKey,
 		"dpi":        dpi,
 	})
-	go func() {
-		c.dpiOpMu.Lock()
-		out, err := c.invokeMouseDPI("set_dpi", payload)
-		c.dpiOpMu.Unlock()
-		if c.closed.Load() {
-			return
-		}
-		c.scope.Post(func() {
-			if c.closed.Load() {
-				return
+	c.safeGo("dpi-apply", func() {
+		posted := false
+		defer func() {
+			if !posted {
+				c.safePost(func() { c.DPIBusy.Set(false) })
 			}
+		}()
+		out, err := func() ([]byte, error) {
+			c.dpiOpMu.Lock()
+			defer c.dpiOpMu.Unlock()
+			return c.invokeMouseDPI("set_dpi", payload)
+		}()
+		posted = true
+		c.safePost(func() {
 			c.DPIBusy.Set(false)
 			if err != nil {
 				c.DPIErrorNote.Set("写入 DPI 失败：" + err.Error())
@@ -2054,13 +2127,13 @@ func (c *Controller) ApplyDPIForDevice(deviceKey string, dpi int, persist bool) 
 					md := c.appCfg.MouseDPI()
 					md.SetPreferredDPI(resp.Device.DeviceKey, resp.Device.ModelKey, resp.AppliedDPI)
 					c.appCfg.SetMouseDPI(md)
-					cfgCopy := c.appCfg
+					cfgCopy := c.appCfg.Clone()
 					c.mu.Unlock()
 					c.commitConfig(cfgCopy, fmt.Sprintf("已保存 %s 目标档位 %d DPI", resp.Device.Product, resp.AppliedDPI))
 				}
 			}
 		})
-	}()
+	})
 }
 
 // ToggleDPIAutoApply updates whether Tuck reapplies saved DPI preferences on startup.
@@ -2069,7 +2142,7 @@ func (c *Controller) ToggleDPIAutoApply(enable bool) {
 	md := c.appCfg.MouseDPI()
 	md.AutoApplyOnLaunch = enable
 	c.appCfg.SetMouseDPI(md)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("启动自动恢复 DPI 已%s", boolText(enable, "开启", "关闭")))
@@ -2081,7 +2154,7 @@ func (c *Controller) ToggleDPIAutoRestore(enable bool) {
 	md := c.appCfg.MouseDPI()
 	md.AutoRestoreOnReconnect = enable
 	c.appCfg.SetMouseDPI(md)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("蓝牙重连与唤醒自动恢复 DPI 已%s", boolText(enable, "开启", "关闭")))
@@ -2208,7 +2281,7 @@ func (c *Controller) SaveCurrentGroupDraft() {
 	}
 	sc.Normalize()
 	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("已保存%s设置", GroupTitle(g)))
@@ -2220,6 +2293,9 @@ func (c *Controller) Manager() *plugin.Manager {
 }
 
 func (c *Controller) refreshPlugins() {
+	if c.manager == nil {
+		return
+	}
 	c.Plugins.Set(c.manager.Snapshots())
 }
 
@@ -2316,9 +2392,15 @@ func (c *Controller) RefreshPermissions() {
 		}
 	} else if c.scope != nil {
 		c.scope.PermissionStatus(core.PermissionAccessibility, func(st core.PermissionStatus) {
+			if c.closed.Load() {
+				return
+			}
 			c.handleAccessibilityStatus(st)
 		})
 		c.scope.PermissionStatus(core.PermissionInputMonitoring, func(st core.PermissionStatus) {
+			if c.closed.Load() {
+				return
+			}
 			c.handleInputMonitoringStatus(st)
 		})
 	}
@@ -2344,6 +2426,9 @@ func (c *Controller) RefreshFrontmostApp() {
 }
 
 func (c *Controller) RefreshSideChordStatus() {
+	if c.manager == nil {
+		return
+	}
 	out, err := c.manager.Invoke(brand.SideChordPluginID, "get_status", nil)
 	if err != nil {
 		return
@@ -2355,6 +2440,9 @@ func (c *Controller) RefreshSideChordStatus() {
 }
 
 func (c *Controller) ProbeDevices() {
+	if c.manager == nil {
+		return
+	}
 	out, err := c.manager.Invoke(brand.SideChordPluginID, "probe_devices", nil)
 	if err != nil {
 		c.appendLog("外设只读探测失败：" + err.Error())
@@ -2374,7 +2462,7 @@ func (c *Controller) ToggleSideChordEnabled(enabled bool) {
 	sc.Enabled = enabled
 	sc.LiveCapture = false
 	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, fmt.Sprintf("鼠标侧键已%s", boolText(enabled, "启用（仅预览）", "停用")))
@@ -2392,7 +2480,7 @@ func (c *Controller) ToggleLiveCapture(enable bool) {
 		sc.Enabled = true
 	}
 	c.appCfg.SetSideChord(sc)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	msg := "已切换至仅预览模式"
@@ -2409,7 +2497,7 @@ func (c *Controller) ResetAllDefaults() {
 	def.Enabled = cur.Enabled
 	def.LiveCapture = cur.LiveCapture
 	c.appCfg.SetSideChord(def)
-	cfgCopy := c.appCfg
+	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
 	c.commitConfig(cfgCopy, "已恢复全部默认按键设置")
@@ -2425,6 +2513,7 @@ func (c *Controller) ReloadConfigFromDisk() {
 }
 
 func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
+	cfg = cfg.Clone()
 	sc := cfg.SideChord()
 	md := cfg.MouseDPI()
 	if c.opts.ConflictStatus.Detected {
@@ -2434,7 +2523,7 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.mu.Lock()
 	prevRescue := c.appCfg.RescueHotkey
 	prevCC := c.appCfg.Capture()
-	c.appCfg = cfg
+	c.appCfg = cfg.Clone()
 	c.mu.Unlock()
 
 	c.LaunchHidden.Set(cfg.LaunchHidden)
@@ -2455,10 +2544,12 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	if g := c.ExpandedGroup.Get(); g != GroupNone {
 		c.ExpandGroup(g)
 	}
-	if err := c.manager.ApplyAppConfig(cfg); err != nil {
-		c.BannerNotice.Set("热重载提示：" + err.Error())
-	} else {
-		c.BannerNotice.Set("")
+	if c.manager != nil {
+		if err := c.manager.ApplyAppConfig(cfg); err != nil {
+			c.BannerNotice.Set("热重载提示：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+		}
 	}
 	c.RefreshAllPluginStatuses()
 	c.ConfigReloadNote.Set(fmt.Sprintf("已自动载入最新配置（%s）", time.Now().Format("15:04:05")))
@@ -2466,19 +2557,28 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 }
 
 func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
+	cfgSnap := cfg.Clone()
 	if c.opts.SkipTray {
-		if err := config.SaveAtomic(c.opts.ConfigPath, cfg); err == nil && c.watcher != nil {
-			c.watcher.MarkSaved(cfg)
+		if err := config.SaveAtomic(c.opts.ConfigPath, cfgSnap); err == nil && c.watcher != nil {
+			c.watcher.MarkSaved(cfgSnap)
 		}
 		return
 	}
 	c.mu.Lock()
-	cfgCopy := cfg
-	c.pendingSaveCfg = &cfgCopy
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return
+	}
+	c.pendingSaveCfg = &cfgSnap
 	if c.saveTimer != nil {
 		c.saveTimer.Stop()
 	}
 	c.saveTimer = time.AfterFunc(220*time.Millisecond, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] config save timer recovered panic: %v\n", r)
+			}
+		}()
 		c.mu.Lock()
 		toSave := c.pendingSaveCfg
 		c.pendingSaveCfg = nil
@@ -2497,26 +2597,27 @@ func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
 // commitPluginConfig dispatches strictly to ONE target plugin (zero cross-plugin ApplyConfig)
 // and persists preferences via coalesced async disk save.
 func (c *Controller) commitPluginConfig(pluginID string, cfg config.AppConfig, note string) {
+	cfgSnap := cfg.Clone()
 	switch pluginID {
 	case brand.MenuBarPluginID:
-		c.MenuBarConfig.Set(cfg.MenuBar())
+		c.MenuBarConfig.Set(cfgSnap.MenuBar())
 	case brand.CapturePluginID:
-		c.CaptureConfig.Set(cfg.Capture())
+		c.CaptureConfig.Set(cfgSnap.Capture())
 	case brand.KeepAwakePluginID:
-		c.KeepAwakeConfig.Set(cfg.KeepAwake())
+		c.KeepAwakeConfig.Set(cfgSnap.KeepAwake())
 	case brand.SideChordPluginID:
-		c.SideConfig.Set(cfg.SideChord())
+		c.SideConfig.Set(cfgSnap.SideChord())
 	case brand.MouseDPIPluginID:
-		c.DPIConfig.Set(cfg.MouseDPI())
+		c.DPIConfig.Set(cfgSnap.MouseDPI())
 	}
-	if rec, ok := cfg.Plugins[pluginID]; ok {
+	if rec, ok := cfgSnap.Plugins[pluginID]; ok && c.manager != nil {
 		if err := c.manager.ApplyPluginConfig(pluginID, rec); err != nil {
 			c.BannerNotice.Set("配置应用提示：" + err.Error())
 		} else {
 			c.BannerNotice.Set("")
 		}
 	}
-	c.scheduleSaveConfig(cfg)
+	c.scheduleSaveConfig(cfgSnap)
 	switch pluginID {
 	case brand.MenuBarPluginID:
 		if c.menuBarPlugin != nil {
@@ -2538,16 +2639,19 @@ func (c *Controller) commitPluginConfig(pluginID string, cfg config.AppConfig, n
 }
 
 func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
-	c.scheduleSaveConfig(cfg)
-	c.MenuBarConfig.Set(cfg.MenuBar())
-	c.CaptureConfig.Set(cfg.Capture())
-	c.KeepAwakeConfig.Set(cfg.KeepAwake())
-	c.SideConfig.Set(cfg.SideChord())
-	c.DPIConfig.Set(cfg.MouseDPI())
-	if err := c.manager.ApplyAppConfig(cfg); err != nil {
-		c.BannerNotice.Set("配置应用提示：" + err.Error())
-	} else {
-		c.BannerNotice.Set("")
+	cfgSnap := cfg.Clone()
+	c.scheduleSaveConfig(cfgSnap)
+	c.MenuBarConfig.Set(cfgSnap.MenuBar())
+	c.CaptureConfig.Set(cfgSnap.Capture())
+	c.KeepAwakeConfig.Set(cfgSnap.KeepAwake())
+	c.SideConfig.Set(cfgSnap.SideChord())
+	c.DPIConfig.Set(cfgSnap.MouseDPI())
+	if c.manager != nil {
+		if err := c.manager.ApplyAppConfig(cfgSnap); err != nil {
+			c.BannerNotice.Set("配置应用提示：" + err.Error())
+		} else {
+			c.BannerNotice.Set("")
+		}
 	}
 	c.RefreshAllPluginStatuses()
 	c.ConfigReloadNote.Set(fmt.Sprintf("%s（%s）", note, time.Now().Format("15:04:05")))
@@ -2555,7 +2659,7 @@ func (c *Controller) commitConfig(cfg config.AppConfig, note string) {
 }
 
 func (c *Controller) RunSimulation(scenario string) {
-	if strings.TrimSpace(scenario) == "" {
+	if strings.TrimSpace(scenario) == "" || c.manager == nil {
 		return
 	}
 	c.SimScenario.Set(scenario)
@@ -2590,7 +2694,7 @@ func (c *Controller) RunSimulation(scenario string) {
 			c.trialTimer.Stop()
 		}
 		c.trialTimer = time.AfterFunc(810*time.Millisecond, func() {
-			c.scope.Post(func() {
+			c.safePost(func() {
 				c.TrialMask.Set(0)
 			})
 		})

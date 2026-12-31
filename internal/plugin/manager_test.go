@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -488,5 +489,92 @@ func TestManagerPerPluginDiffDispatchZeroUnchangedApply(t *testing.T) {
 	_ = mgr.ApplyAppConfig(cfg)
 	if kaStub.activateCalls != kaActAfterExpire || kaStub.State() == plugin.StateActive {
 		t.Fatalf("expired KeepAwake was wrongly restarted after MenuBar config update")
+	}
+}
+
+type threadSafeStubPlugin struct {
+	mu    sync.Mutex
+	meta  plugin.PluginMeta
+	state plugin.PluginState
+}
+
+func (s *threadSafeStubPlugin) ID() string                 { return s.meta.ID }
+func (s *threadSafeStubPlugin) Track() plugin.RuntimeTrack { return plugin.TrackBuiltin }
+func (s *threadSafeStubPlugin) Meta() plugin.PluginMeta    { return s.meta }
+func (s *threadSafeStubPlugin) State() plugin.PluginState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+func (s *threadSafeStubPlugin) Activate() error {
+	s.mu.Lock()
+	s.state = plugin.StateActive
+	s.mu.Unlock()
+	return nil
+}
+func (s *threadSafeStubPlugin) Deactivate() error {
+	s.mu.Lock()
+	s.state = plugin.StateDeactivated
+	s.mu.Unlock()
+	return nil
+}
+func (s *threadSafeStubPlugin) ApplyConfig(json.RawMessage) error     { return nil }
+func (s *threadSafeStubPlugin) Invoke(string, []byte) ([]byte, error) { return []byte(`{"ok":true}`), nil }
+func (s *threadSafeStubPlugin) Resident() bool                        { return false }
+func (s *threadSafeStubPlugin) RestartRequired() bool                 { return false }
+func (s *threadSafeStubPlugin) Close() error                          { return s.Deactivate() }
+
+func TestManagerConcurrentInvokeApplyAndCloseRace(t *testing.T) {
+	bb := plugin.NewBuiltinBackend()
+	stub := &threadSafeStubPlugin{meta: plugin.PluginMeta{ID: brand.MenuBarPluginID, Name: "MB", Track: plugin.TrackBuiltin}}
+	bb.Register(stub.meta, func(plugin.HostCallbacks) plugin.PluginInstance { return stub })
+
+	mgr := plugin.NewManager(nil, plugin.HostCallbacks{}, bb)
+	mgr.SetRefreshHook(func() {
+		panic("simulated refresh hook panic")
+	})
+
+	cfg := config.DefaultAppConfig()
+	if err := mgr.DiscoverAndLoad(context.Background(), cfg); err != nil {
+		t.Fatalf("DiscoverAndLoad: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				switch (id + i) % 4 {
+				case 0:
+					_, _ = mgr.Invoke(brand.MenuBarPluginID, "ping", nil)
+				case 1:
+					c := cfg.Clone()
+					mc := c.MenuBar()
+					mc.AutoCollapseSec = 5 + (i % 5)
+					c.SetMenuBar(mc)
+					_ = mgr.ApplyAppConfig(c)
+				case 2:
+					_ = mgr.Snapshots()
+				case 3:
+					_ = mgr.SetEnabled(brand.MenuBarPluginID, (i%2) == 0, nil)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Concurrent repeated Close must be idempotent and reject subsequent Invokes cleanly.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = mgr.Close()
+		}()
+	}
+	wg.Wait()
+
+	if _, err := mgr.Invoke(brand.MenuBarPluginID, "ping", nil); err == nil {
+		t.Fatalf("expected error when invoking plugin after Manager.Close()")
 	}
 }

@@ -30,6 +30,11 @@ func NewNativeExtBackend(cx *core.Scope) *NativeExtBackend {
 	}
 	b.host = nativeext.NewHost(cx, nativeext.HostOptions{
 		Log: func(extensionID string, level nativeext.LogLevel, message string) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "[tuck] nativeext Log callback recovered panic: %v\n", r)
+				}
+			}()
 			b.mu.RLock()
 			cb := b.callbacks.OnLog
 			b.mu.RUnlock()
@@ -45,7 +50,13 @@ func NewNativeExtBackend(cx *core.Scope) *NativeExtBackend {
 func (b *NativeExtBackend) registerHostServices() {
 	// Service 1: declarative plugin metadata registration (host retains full UI ownership).
 	_ = b.host.RegisterService("toolkit.plugins", "register_meta", nativeext.ServiceOptions{},
-		func(sctx *nativeext.ServiceContext, req nativeext.ServiceRequest) ([]byte, error) {
+		func(sctx *nativeext.ServiceContext, req nativeext.ServiceRequest) (resp []byte, retErr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "[tuck] register_meta callback recovered panic: %v\n", r)
+					retErr = fmt.Errorf("register_meta panic: %v", r)
+				}
+			}()
 			var meta PluginMeta
 			if err := json.Unmarshal(req.Payload, &meta); err != nil {
 				return nil, fmt.Errorf("decode plugin meta: %w", err)
@@ -74,7 +85,13 @@ func (b *NativeExtBackend) registerHostServices() {
 
 	// Service 2: thread-safe plugin event emission (usable from background CGEventTap threads).
 	_ = b.host.RegisterService("toolkit.events", "emit", nativeext.ServiceOptions{ThreadSafe: true},
-		func(sctx *nativeext.ServiceContext, req nativeext.ServiceRequest) ([]byte, error) {
+		func(sctx *nativeext.ServiceContext, req nativeext.ServiceRequest) (resp []byte, retErr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "[tuck] toolkit.events emit recovered panic: %v\n", r)
+					retErr = fmt.Errorf("emit panic: %v", r)
+				}
+			}()
 			var ev PluginEvent
 			if err := json.Unmarshal(req.Payload, &ev); err != nil {
 				ev = PluginEvent{
@@ -96,7 +113,13 @@ func (b *NativeExtBackend) registerHostServices() {
 
 	// Service 3: host frontmost-app awareness query.
 	_ = b.host.RegisterService("toolkit.host", "frontmost_app", nativeext.ServiceOptions{ThreadSafe: true},
-		func(_ *nativeext.ServiceContext, _ nativeext.ServiceRequest) ([]byte, error) {
+		func(_ *nativeext.ServiceContext, _ nativeext.ServiceRequest) (resp []byte, retErr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "[tuck] frontmost_app callback recovered panic: %v\n", r)
+					retErr = fmt.Errorf("frontmost_app panic: %v", r)
+				}
+			}()
 			b.mu.RLock()
 			fn := b.callbacks.FrontmostApp
 			b.mu.RUnlock()
@@ -197,6 +220,9 @@ type nativePluginInstance struct {
 }
 
 func (n *nativePluginInstance) ID() string {
+	if n == nil || n.ext == nil {
+		return ""
+	}
 	return n.ext.Descriptor().ID
 }
 
@@ -205,6 +231,9 @@ func (n *nativePluginInstance) Track() RuntimeTrack {
 }
 
 func (n *nativePluginInstance) Meta() PluginMeta {
+	if n == nil || n.ext == nil {
+		return PluginMeta{Track: TrackNativeExt}
+	}
 	n.backend.mu.RLock()
 	meta, ok := n.backend.metas[n.ID()]
 	n.backend.mu.RUnlock()
@@ -221,6 +250,9 @@ func (n *nativePluginInstance) Meta() PluginMeta {
 }
 
 func (n *nativePluginInstance) State() PluginState {
+	if n == nil || n.ext == nil {
+		return StateDeactivated
+	}
 	switch n.ext.Status().State {
 	case nativeext.StateActive:
 		return StateActive
@@ -234,18 +266,30 @@ func (n *nativePluginInstance) State() PluginState {
 }
 
 func (n *nativePluginInstance) Resident() bool {
+	if n == nil || n.ext == nil {
+		return false
+	}
 	return n.ext.Status().Resident
 }
 
 func (n *nativePluginInstance) RestartRequired() bool {
+	if n == nil || n.ext == nil {
+		return false
+	}
 	return n.ext.Status().RestartRequired
 }
 
 func (n *nativePluginInstance) Activate() error {
+	if n == nil || n.ext == nil {
+		return fmt.Errorf("native plugin not initialized")
+	}
 	return n.ext.Activate()
 }
 
 func (n *nativePluginInstance) Deactivate() error {
+	if n == nil || n.ext == nil {
+		return nil
+	}
 	return n.ext.Deactivate()
 }
 
@@ -253,14 +297,23 @@ func (n *nativePluginInstance) ApplyConfig(rawJSON json.RawMessage) error {
 	if len(rawJSON) == 0 {
 		return nil
 	}
+	if n == nil || n.ext == nil {
+		return fmt.Errorf("native plugin not initialized")
+	}
 	_, err := n.ext.Invoke("apply_config", rawJSON)
 	return err
 }
 
 func (n *nativePluginInstance) Invoke(method string, input []byte) ([]byte, error) {
+	if n == nil || n.ext == nil {
+		return nil, fmt.Errorf("native plugin not initialized")
+	}
 	return n.ext.Invoke(method, input)
 }
 
 func (n *nativePluginInstance) Close() error {
+	if n == nil || n.ext == nil {
+		return nil
+	}
 	return n.ext.Close()
 }

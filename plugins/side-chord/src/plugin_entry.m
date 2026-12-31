@@ -3,6 +3,8 @@
 #include "chord_fsm.h"
 #include "nsgo_nativeext.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,34 +50,55 @@ typedef struct side_chord_plugin {
     sc_tap_engine_t *engine;
     sc_config_t current_cfg;
     bool live_requested;
-    bool active;
+    atomic_bool active;
 } side_chord_plugin_t;
 
+static pthread_mutex_t g_plugin_lock = PTHREAD_MUTEX_INITIALIZER;
 static side_chord_plugin_t g_plugin;
+
+static NSString *safe_utf8_string(const char *s, NSString *fallback) {
+    if (!s) return fallback;
+    NSString *str = [NSString stringWithUTF8String:s];
+    return str ?: fallback;
+}
 
 static void on_live_action_notify(const char *slot_name, const char *expr, const char *action_kind, void *ctx) {
     side_chord_plugin_t *p = (side_chord_plugin_t *)ctx;
-    if (!p || !p->active || !p->host.invoke_host) {
+    if (!p || !atomic_load(&p->active)) {
+        return;
+    }
+    pthread_mutex_lock(&g_plugin_lock);
+    nsgo_nativeext_host_v1 host = p->host;
+    bool is_active = atomic_load(&p->active);
+    pthread_mutex_unlock(&g_plugin_lock);
+    if (!is_active || !host.invoke_host) {
         return;
     }
     @autoreleasepool {
-        NSDictionary *ev = @{
-            @"kind": @"action",
-            @"message": [NSString stringWithFormat:@"%s -> %s (%s)", slot_name, expr, action_kind],
-            @"payload": [NSString stringWithUTF8String:expr] ?: @""
-        };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
-        if (!json) return;
+        @try {
+            NSString *slotStr = safe_utf8_string(slot_name, @"slot");
+            NSString *exprStr = safe_utf8_string(expr, @"");
+            NSString *kindStr = safe_utf8_string(action_kind, @"action");
+            NSDictionary *ev = @{
+                @"kind": @"action",
+                @"message": [NSString stringWithFormat:@"%@ -> %@ (%@)", slotStr, exprStr, kindStr],
+                @"payload": exprStr
+            };
+            NSData *json = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
+            if (!json) return;
 
-        nsgo_nativeext_invoke_v1 req;
-        memset(&req, 0, sizeof(req));
-        req.struct_size = (uint32_t)sizeof(req);
-        req.flags = NSGO_NATIVEEXT_INVOKE_ASYNC;
-        req.service = str_bytes("toolkit.events");
-        req.method = str_bytes("emit");
-        req.payload.ptr = (const uint8_t *)json.bytes;
-        req.payload.len = (uint64_t)json.length;
-        (void)p->host.invoke_host(p->host.host_handle, &req);
+            nsgo_nativeext_invoke_v1 req;
+            memset(&req, 0, sizeof(req));
+            req.struct_size = (uint32_t)sizeof(req);
+            req.flags = NSGO_NATIVEEXT_INVOKE_ASYNC;
+            req.service = str_bytes("toolkit.events");
+            req.method = str_bytes("emit");
+            req.payload.ptr = (const uint8_t *)json.bytes;
+            req.payload.len = (uint64_t)json.length;
+            (void)host.invoke_host(host.host_handle, &req);
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 }
 
@@ -146,7 +169,9 @@ static void sim_action_cb(const sc_action_event_t *ev, void *user_data) {
  * any system CGEvent (zero interference with live processes and never broadcasts ESC).
  */
 static NSData *handle_simulate_event(NSDictionary *req) {
+    pthread_mutex_lock(&g_plugin_lock);
     sc_config_t cfg = g_plugin.current_cfg;
+    pthread_mutex_unlock(&g_plugin_lock);
     if ([req[@"config"] isKindOfClass:[NSDictionary class]]) {
         bool ignored_live = false;
         parse_config_dict(req[@"config"], &cfg, &ignored_live);
@@ -233,64 +258,130 @@ static nsgo_nativeext_status_t side_chord_init(
     if (!host || !out_instance) {
         return NSGO_NATIVEEXT_ERR_INVALID_ARG;
     }
-    memset(&g_plugin, 0, sizeof(g_plugin));
-    g_plugin.host = *host;
-    sc_config_default(&g_plugin.current_cfg);
-    g_plugin.live_requested = false;
-    g_plugin.active = false;
-    g_plugin.engine = sc_tap_engine_create(on_live_action_notify, &g_plugin);
-    if (!g_plugin.engine) {
-        return NSGO_NATIVEEXT_ERR_INTERNAL;
+    @autoreleasepool {
+        @try {
+            pthread_mutex_lock(&g_plugin_lock);
+            sc_tap_engine_t *old_engine = g_plugin.engine;
+            g_plugin.engine = NULL;
+            atomic_store(&g_plugin.active, false);
+            pthread_mutex_unlock(&g_plugin_lock);
+            if (old_engine) {
+                sc_tap_engine_destroy(old_engine);
+            }
+
+            sc_tap_engine_t *new_engine = sc_tap_engine_create(on_live_action_notify, &g_plugin);
+            if (!new_engine) {
+                return NSGO_NATIVEEXT_ERR_INTERNAL;
+            }
+
+            pthread_mutex_lock(&g_plugin_lock);
+            memset(&g_plugin, 0, sizeof(g_plugin));
+            g_plugin.host = *host;
+            sc_config_default(&g_plugin.current_cfg);
+            g_plugin.live_requested = false;
+            atomic_store(&g_plugin.active, false);
+            g_plugin.engine = new_engine;
+            pthread_mutex_unlock(&g_plugin_lock);
+
+            *out_instance = 1;
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
     }
-    *out_instance = 1;
-    return NSGO_NATIVEEXT_OK;
 }
 
 static nsgo_nativeext_status_t side_chord_activate(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_plugin.active = true;
+    @autoreleasepool {
+        @try {
+            pthread_mutex_lock(&g_plugin_lock);
+            nsgo_nativeext_host_v1 host = g_plugin.host;
+            atomic_store(&g_plugin.active, true);
+            pthread_mutex_unlock(&g_plugin_lock);
 
-    const char *meta_json =
-        "{"
-        "\"id\":\"dev.pocketlake.tuck.side-chord\","
-        "\"name\":\"双侧键 3×2 和弦引擎\","
-        "\"version\":\"0.1.0\","
-        "\"description\":\"鼠标双侧键 6 槽自定义和弦改键与只读 IOKit HID 探测（中键 btn2 100% 物理直通）\","
-        "\"settings_kind\":\"side-chord\","
-        "\"capabilities\":[\"cgeventtap\",\"iokit-readonly\",\"dry-run-sim\"]"
-        "}";
+            if (!host.invoke_host) {
+                atomic_store(&g_plugin.active, false);
+                return NSGO_NATIVEEXT_ERR_INVALID_ARG;
+            }
 
-    nsgo_nativeext_invoke_v1 reg;
-    memset(&reg, 0, sizeof(reg));
-    reg.struct_size = (uint32_t)sizeof(reg);
-    reg.service = str_bytes("toolkit.plugins");
-    reg.method = str_bytes("register_meta");
-    reg.payload = str_bytes(meta_json);
+            const char *meta_json =
+                "{"
+                "\"id\":\"dev.pocketlake.tuck.side-chord\","
+                "\"name\":\"双侧键 3×2 和弦引擎\","
+                "\"version\":\"0.1.0\","
+                "\"description\":\"鼠标双侧键 6 槽自定义和弦改键与只读 IOKit HID 探测（中键 btn2 100% 物理直通）\","
+                "\"settings_kind\":\"side-chord\","
+                "\"capabilities\":[\"cgeventtap\",\"iokit-readonly\",\"dry-run-sim\"]"
+                "}";
 
-    nsgo_nativeext_status_t st = g_plugin.host.invoke_host(g_plugin.host.host_handle, &reg);
-    if (st != NSGO_NATIVEEXT_OK) {
-        g_plugin.active = false;
-        return st;
+            nsgo_nativeext_invoke_v1 reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.struct_size = (uint32_t)sizeof(reg);
+            reg.service = str_bytes("toolkit.plugins");
+            reg.method = str_bytes("register_meta");
+            reg.payload = str_bytes(meta_json);
+
+            nsgo_nativeext_status_t st = host.invoke_host(host.host_handle, &reg);
+            if (st != NSGO_NATIVEEXT_OK) {
+                atomic_store(&g_plugin.active, false);
+                return st;
+            }
+            pthread_mutex_lock(&g_plugin_lock);
+            g_plugin.meta_handle = reg.out_handle;
+            if (g_plugin.engine) {
+                (void)sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg, g_plugin.live_requested);
+            }
+            pthread_mutex_unlock(&g_plugin_lock);
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            atomic_store(&g_plugin.active, false);
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
     }
-    g_plugin.meta_handle = reg.out_handle;
-    (void)sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg, g_plugin.live_requested);
-    return NSGO_NATIVEEXT_OK;
 }
 
 static nsgo_nativeext_status_t side_chord_deactivate(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_plugin.active = false;
-    sc_tap_engine_stop(g_plugin.engine);
-    g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
-    return NSGO_NATIVEEXT_OK;
+    @autoreleasepool {
+        @try {
+            pthread_mutex_lock(&g_plugin_lock);
+            atomic_store(&g_plugin.active, false);
+            sc_tap_engine_t *eng = g_plugin.engine;
+            g_plugin.meta_handle = NSGO_NATIVEEXT_INVALID_HANDLE;
+            if (eng) {
+                sc_tap_engine_stop(eng);
+            }
+            pthread_mutex_unlock(&g_plugin_lock);
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
+    }
 }
 
 static nsgo_nativeext_status_t side_chord_destroy(nsgo_nativeext_handle_t instance) {
     (void)instance;
-    g_plugin.active = false;
-    sc_tap_engine_destroy(g_plugin.engine);
-    g_plugin.engine = NULL;
-    return NSGO_NATIVEEXT_OK;
+    @autoreleasepool {
+        @try {
+            pthread_mutex_lock(&g_plugin_lock);
+            atomic_store(&g_plugin.active, false);
+            sc_tap_engine_t *eng = g_plugin.engine;
+            g_plugin.engine = NULL;
+            g_plugin.host.invoke_host = NULL;
+            pthread_mutex_unlock(&g_plugin_lock);
+            if (eng) {
+                sc_tap_engine_destroy(eng);
+            }
+            return NSGO_NATIVEEXT_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
+    }
 }
 
 static nsgo_nativeext_status_t side_chord_invoke(
@@ -304,48 +395,72 @@ static nsgo_nativeext_status_t side_chord_invoke(
         return NSGO_NATIVEEXT_ERR_INVALID_ARG;
     }
     @autoreleasepool {
-        NSString *m = [[NSString alloc] initWithBytes:method->ptr length:(NSUInteger)method->len encoding:NSUTF8StringEncoding];
-        if ([m isEqualToString:@"apply_config"]) {
-            if (input && input->ptr && input->len > 0) {
-                NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
-                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    parse_config_dict((NSDictionary *)obj, &g_plugin.current_cfg, &g_plugin.live_requested);
-                }
+        @try {
+            NSString *m = [[NSString alloc] initWithBytes:method->ptr length:(NSUInteger)method->len encoding:NSUTF8StringEncoding];
+            if (!m) {
+                return NSGO_NATIVEEXT_ERR_INVALID_ARG;
             }
-            bool ok = sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg,
-                                                 g_plugin.active && g_plugin.live_requested);
-            NSMutableDictionary *st = [sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active) mutableCopy];
-            st[@"applied"] = [NSNumber numberWithBool:ok ? YES : NO];
-            NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
-            return write_nsdata_out(resp, output);
-        }
-
-        if ([m isEqualToString:@"get_status"]) {
-            NSDictionary *st = sc_tap_engine_status_dict(g_plugin.engine, g_plugin.active);
-            NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil];
-            return write_nsdata_out(resp, output);
-        }
-
-        if ([m isEqualToString:@"probe_devices"]) {
-            NSData *resp = sc_probe_hid_devices_json();
-            return write_nsdata_out(resp, output);
-        }
-
-        if ([m isEqualToString:@"simulate_event"]) {
-            NSDictionary *req = @{};
-            if (input && input->ptr && input->len > 0) {
-                NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
-                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    req = (NSDictionary *)obj;
+            if ([m isEqualToString:@"apply_config"]) {
+                sc_config_t parsedCfg;
+                bool parsedLive = false;
+                bool hasInputDict = false;
+                if (input && input->ptr && input->len > 0) {
+                    NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if ([obj isKindOfClass:[NSDictionary class]]) {
+                        parse_config_dict((NSDictionary *)obj, &parsedCfg, &parsedLive);
+                        hasInputDict = true;
+                    }
                 }
+                pthread_mutex_lock(&g_plugin_lock);
+                if (hasInputDict) {
+                    g_plugin.current_cfg = parsedCfg;
+                    g_plugin.live_requested = parsedLive;
+                }
+                bool isActive = atomic_load(&g_plugin.active);
+                bool ok = g_plugin.engine
+                    ? sc_tap_engine_apply_config(g_plugin.engine, &g_plugin.current_cfg, isActive && g_plugin.live_requested)
+                    : false;
+                NSMutableDictionary *st = [sc_tap_engine_status_dict(g_plugin.engine, isActive) mutableCopy];
+                pthread_mutex_unlock(&g_plugin_lock);
+                st[@"applied"] = [NSNumber numberWithBool:ok ? YES : NO];
+                NSData *resp = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil]
+                                   ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(resp, output);
             }
-            NSData *resp = handle_simulate_event(req);
-            return write_nsdata_out(resp, output);
-        }
 
-        return NSGO_NATIVEEXT_ERR_NOT_FOUND;
+            if ([m isEqualToString:@"get_status"]) {
+                pthread_mutex_lock(&g_plugin_lock);
+                NSDictionary *st = sc_tap_engine_status_dict(g_plugin.engine, atomic_load(&g_plugin.active));
+                pthread_mutex_unlock(&g_plugin_lock);
+                NSData *resp = [NSJSONSerialization dataWithJSONObject:st ?: @{} options:0 error:nil]
+                                   ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(resp, output);
+            }
+
+            if ([m isEqualToString:@"probe_devices"]) {
+                NSData *resp = sc_probe_hid_devices_json();
+                return write_nsdata_out(resp, output);
+            }
+
+            if ([m isEqualToString:@"simulate_event"]) {
+                NSDictionary *req = @{};
+                if (input && input->ptr && input->len > 0) {
+                    NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if ([obj isKindOfClass:[NSDictionary class]]) {
+                        req = (NSDictionary *)obj;
+                    }
+                }
+                NSData *resp = handle_simulate_event(req);
+                return write_nsdata_out(resp, output);
+            }
+
+            return NSGO_NATIVEEXT_ERR_NOT_FOUND;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NSGO_NATIVEEXT_ERR_INTERNAL;
+        }
     }
 }
 

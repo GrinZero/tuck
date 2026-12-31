@@ -673,88 +673,332 @@ static void sort_device_results(NSMutableArray<NSDictionary *> *results) {
 
 NSDictionary *md_list_hidpp_devices_result(void) {
     pthread_mutex_lock(&g_hid_io_lock);
+    IOHIDManagerRef mgr = NULL;
+    BOOL mgrOpen = NO;
     @autoreleasepool {
-        NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
-        NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
-        NSString *accessStr = md_input_monitoring_access_string(access);
-        NSDictionary *appIdentity = md_app_identity_dict();
+        @try {
+            NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+            NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+            IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+            NSString *accessStr = md_input_monitoring_access_string(access);
+            NSDictionary *appIdentity = md_app_identity_dict();
 
-        IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-        if (!mgr) {
-            pthread_mutex_unlock(&g_hid_io_lock);
+            mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+            if (!mgr) {
+                return @{
+                    @"devices": @[],
+                    @"permission_denied": @NO,
+                    @"input_monitoring_access": accessStr,
+                    @"error": @"Failed to create IOHIDManager",
+                    @"app_identity": appIdentity
+                };
+            }
+            NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x046D) };
+            IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
+            IOReturn kr = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
+            if (kr != kIOReturnSuccess) {
+                BOOL permDenied = md_is_tcc_denied(kr) || (access == kIOHIDAccessTypeDenied);
+                NSString *errMsg = permDenied
+                    ? [NSString stringWithFormat:@"IOHIDManagerOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(kr)]
+                    : [NSString stringWithFormat:@"IOHIDManagerOpen failed (%@)", md_io_return_hex(kr)];
+                NSMutableArray<NSDictionary *> *roDevs = probe_logitech_hidpp_readonly(permDenied, kr, errMsg);
+                sort_device_results(roDevs);
+
+                NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"devices": roDevs,
+                    @"permission_denied": md_json_bool(permDenied),
+                    @"input_monitoring_access": accessStr,
+                    @"io_return": @(kr),
+                    @"io_return_hex": md_io_return_hex(kr),
+                    @"error": errMsg,
+                    @"app_identity": appIdentity
+                }];
+                if (permDenied) {
+                    resp[@"permission_kind"] = @"input_monitoring";
+                }
+                return resp;
+            }
+            mgrOpen = YES;
+
+            BOOL anyPermDenied = NO;
+            IOReturn firstPermRet = kIOReturnSuccess;
+            NSString *firstPermErr = nil;
+
+            NSSet *devs = (__bridge_transfer NSSet *)IOHIDManagerCopyDevices(mgr);
+            for (id obj in devs) {
+                IOHIDDeviceRef dev = (__bridge IOHIDDeviceRef)obj;
+                BOOL isBleHidpp = NO;
+                if (!device_has_hidpp_channel(dev, &isBleHidpp)) {
+                    continue;
+                }
+                int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
+                int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
+                int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
+                NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
+                NSString *devKey = make_device_key(vid, pid, serial, loc);
+                if ([seenKeys containsObject:devKey]) {
+                    continue;
+                }
+                [seenKeys addObject:devKey];
+
+                IOReturn openRes = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
+                if (openRes != kIOReturnSuccess) {
+                    BOOL devPermDenied = md_is_tcc_denied(openRes);
+                    NSString *err = devPermDenied
+                        ? [NSString stringWithFormat:@"IOHIDDeviceOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(openRes)]
+                        : [NSString stringWithFormat:@"IOHIDDeviceOpen failed (%@)", md_io_return_hex(openRes)];
+                    if (devPermDenied && !anyPermDenied) {
+                        anyPermDenied = YES;
+                        firstPermRet = openRes;
+                        firstPermErr = err;
+                    }
+                    [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0, devPermDenied, openRes, err)];
+                    continue;
+                }
+                hidpp_session_attach(dev);
+
+                uint8_t featIdx = 0;
+                uint8_t featVer = 0;
+                BOOL onboardProfiles = NO;
+                hidpp_dpi_caps_t caps;
+                memset(&caps, 0, sizeof(caps));
+                uint16_t curDpi = 0, defDpi = 0;
+                NSString *err = nil;
+
+                BOOL ok = query_dpi_on_open_device(dev, HIDPP_DEV_DIRECT, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err);
+                if (ok) {
+                    [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, YES, featIdx, featVer, onboardProfiles, &caps, curDpi, defDpi, NO, kIOReturnSuccess, nil)];
+                } else if (!isBleHidpp) {
+                    /* Possible USB receiver (Bolt / Unifying): probe slots 1..6 cleanly */
+                    BOOL foundSlot = NO;
+                    for (uint8_t slot = 1; slot <= 6; slot++) {
+                        NSString *slotErr = nil;
+                        uint8_t slotVer = 0;
+                        BOOL slotOB = NO;
+                        if (query_dpi_on_open_device(dev, slot, &featIdx, &slotVer, &slotOB, &caps, &curDpi, &defDpi, &slotErr)) {
+                            NSMutableDictionary *slotDict = build_device_dict(dev, slot, YES, featIdx, slotVer, slotOB, &caps, curDpi, defDpi, NO, kIOReturnSuccess, nil);
+                            slotDict[@"device_key"] = [NSString stringWithFormat:@"%@:slot%u", devKey, slot];
+                            [results addObject:slotDict];
+                            foundSlot = YES;
+                        }
+                    }
+                    if (!foundSlot) {
+                        [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0, NO, kIOReturnSuccess, err)];
+                    }
+                } else {
+                    [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0, NO, kIOReturnSuccess, err)];
+                }
+
+                hidpp_session_detach(dev);
+                IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
+            }
+
+            /*
+             * On newer macOS versions, IOHIDManagerOpen may succeed while IOHIDManagerCopyDevices
+             * returns an empty set when TCC Input Monitoring (ListenEvent) is not granted.
+             * Cross-check read-only IORegistry so we never misreport TCC denial as "no device".
+             */
+            if (results.count == 0 && access != kIOHIDAccessTypeGranted) {
+                NSString *roErr = @"IOHIDDeviceOpen blocked by macOS Input Monitoring TCC";
+                NSMutableArray<NSDictionary *> *roDevs = probe_logitech_hidpp_readonly(YES, kIOReturnNotPermitted, roErr);
+                if (roDevs.count > 0 || access == kIOHIDAccessTypeDenied) {
+                    anyPermDenied = YES;
+                    firstPermRet = kIOReturnNotPermitted;
+                    firstPermErr = roErr;
+                    [results addObjectsFromArray:roDevs];
+                }
+            }
+
+            sort_device_results(results);
+
+            NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"devices": results,
+                @"permission_denied": md_json_bool(anyPermDenied),
+                @"input_monitoring_access": accessStr,
+                @"app_identity": appIdentity
+            }];
+            if (anyPermDenied) {
+                resp[@"permission_kind"] = @"input_monitoring";
+                resp[@"io_return"] = @(firstPermRet);
+                resp[@"io_return_hex"] = md_io_return_hex(firstPermRet);
+                if (firstPermErr.length > 0) {
+                    resp[@"error"] = firstPermErr;
+                }
+            }
+            return resp;
+        } @catch (NSException *ex) {
             return @{
                 @"devices": @[],
                 @"permission_denied": @NO,
-                @"input_monitoring_access": accessStr,
-                @"error": @"Failed to create IOHIDManager",
-                @"app_identity": appIdentity
+                @"error": ex.reason ?: @"HID enumeration exception"
             };
-        }
-        NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x046D) };
-        IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
-        IOReturn kr = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
-        if (kr != kIOReturnSuccess) {
-            CFRelease(mgr);
-            BOOL permDenied = md_is_tcc_denied(kr) || (access == kIOHIDAccessTypeDenied);
-            NSString *errMsg = permDenied
-                ? [NSString stringWithFormat:@"IOHIDManagerOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(kr)]
-                : [NSString stringWithFormat:@"IOHIDManagerOpen failed (%@)", md_io_return_hex(kr)];
-            NSMutableArray<NSDictionary *> *roDevs = probe_logitech_hidpp_readonly(permDenied, kr, errMsg);
-            sort_device_results(roDevs);
+        } @finally {
+            if (mgr) {
+                if (mgrOpen) {
+                    IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
+                }
+                CFRelease(mgr);
+            }
             pthread_mutex_unlock(&g_hid_io_lock);
-
-            NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"devices": roDevs,
-                @"permission_denied": md_json_bool(permDenied),
-                @"input_monitoring_access": accessStr,
-                @"io_return": @(kr),
-                @"io_return_hex": md_io_return_hex(kr),
-                @"error": errMsg,
-                @"app_identity": appIdentity
-            }];
-            if (permDenied) {
-                resp[@"permission_kind"] = @"input_monitoring";
-            }
-            return resp;
         }
+    }
+}
 
-        BOOL anyPermDenied = NO;
-        IOReturn firstPermRet = kIOReturnSuccess;
-        NSString *firstPermErr = nil;
+NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi) {
+    pthread_mutex_lock(&g_hid_io_lock);
+    IOHIDManagerRef mgr = NULL;
+    BOOL mgrOpen = NO;
+    IOHIDDeviceRef chosenDev = NULL;
+    BOOL devOpen = NO;
+    BOOL sessionAttached = NO;
+    @autoreleasepool {
+        @try {
+            IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+            NSString *accessStr = md_input_monitoring_access_string(access);
+            NSDictionary *appIdentity = md_app_identity_dict();
 
-        NSSet *devs = (__bridge_transfer NSSet *)IOHIDManagerCopyDevices(mgr);
-        for (id obj in devs) {
-            IOHIDDeviceRef dev = (__bridge IOHIDDeviceRef)obj;
-            BOOL isBleHidpp = NO;
-            if (!device_has_hidpp_channel(dev, &isBleHidpp)) {
-                continue;
+            mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+            if (!mgr) {
+                return @{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": @NO,
+                    @"input_monitoring_access": accessStr,
+                    @"error": @"Failed to create IOHIDManager",
+                    @"app_identity": appIdentity
+                };
             }
-            int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
-            int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
-            int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
-            NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
-            NSString *devKey = make_device_key(vid, pid, serial, loc);
-            if ([seenKeys containsObject:devKey]) {
-                continue;
+            NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x046D) };
+            IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
+            IOReturn kr = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
+            if (kr != kIOReturnSuccess) {
+                BOOL permDenied = md_is_tcc_denied(kr) || (access == kIOHIDAccessTypeDenied);
+                NSString *errMsg = permDenied
+                    ? [NSString stringWithFormat:@"IOHIDManagerOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(kr)]
+                    : [NSString stringWithFormat:@"IOHIDManagerOpen failed (%@)", md_io_return_hex(kr)];
+                NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": md_json_bool(permDenied),
+                    @"input_monitoring_access": accessStr,
+                    @"io_return": @(kr),
+                    @"io_return_hex": md_io_return_hex(kr),
+                    @"error": errMsg,
+                    @"app_identity": appIdentity
+                }];
+                if (permDenied) {
+                    errResp[@"permission_kind"] = @"input_monitoring";
+                }
+                return errResp;
             }
-            [seenKeys addObject:devKey];
+            mgrOpen = YES;
 
-            IOReturn openRes = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
+            NSSet *devs = (__bridge_transfer NSSet *)IOHIDManagerCopyDevices(mgr);
+            uint8_t chosenIdx = HIDPP_DEV_DIRECT;
+
+            /* Prefer exact device_key match; if empty, prefer ERGO M575 then first HID++ device. */
+            NSMutableArray<NSValue *> *candidates = [NSMutableArray array];
+            for (id obj in devs) {
+                IOHIDDeviceRef dev = (__bridge IOHIDDeviceRef)obj;
+                BOOL isBle = NO;
+                if (!device_has_hidpp_channel(dev, &isBle)) continue;
+
+                int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
+                int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
+                int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
+                NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
+                NSString *devKey = make_device_key(vid, pid, serial, loc);
+                NSString *modelKey = [NSString stringWithFormat:@"%04llX:%04llX",
+                                      (unsigned long long)vid, (unsigned long long)pid];
+
+                if (targetDeviceKey.length > 0) {
+                    if ([targetDeviceKey isEqualToString:devKey] || [targetDeviceKey isEqualToString:modelKey]) {
+                        chosenDev = (IOHIDDeviceRef)CFRetain(dev);
+                        chosenIdx = HIDPP_DEV_DIRECT;
+                        break;
+                    }
+                    if ([targetDeviceKey hasPrefix:[devKey stringByAppendingString:@":slot"]]) {
+                        NSString *suffix = [targetDeviceKey substringFromIndex:devKey.length + 5];
+                        int slot = [suffix intValue];
+                        if (slot >= 1 && slot <= 6) {
+                            chosenDev = (IOHIDDeviceRef)CFRetain(dev);
+                            chosenIdx = (uint8_t)slot;
+                            break;
+                        }
+                    }
+                } else {
+                    NSString *prod = hid_prop_string(dev, CFSTR(kIOHIDProductKey));
+                    BOOL isM575 = (vid == 0x046D && pid == 0xB027) ||
+                                  ([prod rangeOfString:@"M575" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                    if (isM575) {
+                        chosenDev = (IOHIDDeviceRef)CFRetain(dev);
+                        chosenIdx = HIDPP_DEV_DIRECT;
+                        break;
+                    }
+                    [candidates addObject:[NSValue valueWithPointer:dev]];
+                }
+            }
+
+            if (!chosenDev && targetDeviceKey.length == 0 && candidates.count > 0) {
+                IOHIDDeviceRef firstCand = (IOHIDDeviceRef)candidates[0].pointerValue;
+                if (firstCand) {
+                    chosenDev = (IOHIDDeviceRef)CFRetain(firstCand);
+                    chosenIdx = HIDPP_DEV_DIRECT;
+                }
+            }
+            /* Keep devs alive until CFRetain(chosenDev) completes above under ARC -O2. */
+            (void)devs;
+
+            if (!chosenDev) {
+                BOOL permDenied = (access == kIOHIDAccessTypeDenied);
+                if (!permDenied && access != kIOHIDAccessTypeGranted) {
+                    NSMutableArray *ro = probe_logitech_hidpp_readonly(YES, kIOReturnNotPermitted, @"TCC blocked");
+                    if (ro.count > 0) {
+                        permDenied = YES;
+                    }
+                }
+                NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": md_json_bool(permDenied),
+                    @"input_monitoring_access": accessStr,
+                    @"error": permDenied
+                        ? @"IOHIDDeviceOpen blocked by macOS Input Monitoring TCC"
+                        : @"Target Logitech HID++ 2.0 mouse not found",
+                    @"app_identity": appIdentity
+                }];
+                if (permDenied) {
+                    errResp[@"permission_kind"] = @"input_monitoring";
+                    errResp[@"io_return"] = @(kIOReturnNotPermitted);
+                    errResp[@"io_return_hex"] = md_io_return_hex(kIOReturnNotPermitted);
+                }
+                return errResp;
+            }
+
+            IOReturn openRes = IOHIDDeviceOpen(chosenDev, kIOHIDOptionsTypeNone);
             if (openRes != kIOReturnSuccess) {
-                BOOL devPermDenied = md_is_tcc_denied(openRes);
-                NSString *err = devPermDenied
+                BOOL permDenied = md_is_tcc_denied(openRes);
+                NSString *errMsg = permDenied
                     ? [NSString stringWithFormat:@"IOHIDDeviceOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(openRes)]
                     : [NSString stringWithFormat:@"IOHIDDeviceOpen failed (%@)", md_io_return_hex(openRes)];
-                if (devPermDenied && !anyPermDenied) {
-                    anyPermDenied = YES;
-                    firstPermRet = openRes;
-                    firstPermErr = err;
+                NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": md_json_bool(permDenied),
+                    @"input_monitoring_access": accessStr,
+                    @"io_return": @(openRes),
+                    @"io_return_hex": md_io_return_hex(openRes),
+                    @"error": errMsg,
+                    @"app_identity": appIdentity
+                }];
+                if (permDenied) {
+                    errResp[@"permission_kind"] = @"input_monitoring";
                 }
-                [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0, devPermDenied, openRes, err)];
-                continue;
+                return errResp;
             }
-            hidpp_session_attach(dev);
+            devOpen = YES;
+            hidpp_session_attach(chosenDev);
+            sessionAttached = YES;
 
             uint8_t featIdx = 0;
             uint8_t featVer = 0;
@@ -764,341 +1008,121 @@ NSDictionary *md_list_hidpp_devices_result(void) {
             uint16_t curDpi = 0, defDpi = 0;
             NSString *err = nil;
 
-            BOOL ok = query_dpi_on_open_device(dev, HIDPP_DEV_DIRECT, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err);
-            if (ok) {
-                [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, YES, featIdx, featVer, onboardProfiles, &caps, curDpi, defDpi, NO, kIOReturnSuccess, nil)];
-            } else if (!isBleHidpp) {
-                /* Possible USB receiver (Bolt / Unifying): probe slots 1..6 cleanly */
-                BOOL foundSlot = NO;
-                for (uint8_t slot = 1; slot <= 6; slot++) {
-                    NSString *slotErr = nil;
-                    uint8_t slotVer = 0;
-                    BOOL slotOB = NO;
-                    if (query_dpi_on_open_device(dev, slot, &featIdx, &slotVer, &slotOB, &caps, &curDpi, &defDpi, &slotErr)) {
-                        NSMutableDictionary *slotDict = build_device_dict(dev, slot, YES, featIdx, slotVer, slotOB, &caps, curDpi, defDpi, NO, kIOReturnSuccess, nil);
-                        slotDict[@"device_key"] = [NSString stringWithFormat:@"%@:slot%u", devKey, slot];
-                        [results addObject:slotDict];
-                        foundSlot = YES;
-                    }
-                }
-                if (!foundSlot) {
-                    [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0, NO, kIOReturnSuccess, err)];
-                }
-            } else {
-                [results addObject:build_device_dict(dev, HIDPP_DEV_DIRECT, NO, 0, 0, NO, NULL, 0, 0, NO, kIOReturnSuccess, err)];
+            if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
+                return @{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": @NO,
+                    @"input_monitoring_access": accessStr,
+                    @"error": err ?: @"Failed to query DPI capabilities before writing",
+                    @"app_identity": appIdentity
+                };
             }
 
-            hidpp_session_detach(dev);
-            IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
-        }
-
-        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-        CFRelease(mgr);
-
-        /*
-         * On newer macOS versions, IOHIDManagerOpen may succeed while IOHIDManagerCopyDevices
-         * returns an empty set when TCC Input Monitoring (ListenEvent) is not granted.
-         * Cross-check read-only IORegistry so we never misreport TCC denial as "no device".
-         */
-        if (results.count == 0 && access != kIOHIDAccessTypeGranted) {
-            NSString *roErr = @"IOHIDDeviceOpen blocked by macOS Input Monitoring TCC";
-            NSMutableArray<NSDictionary *> *roDevs = probe_logitech_hidpp_readonly(YES, kIOReturnNotPermitted, roErr);
-            if (roDevs.count > 0 || access == kIOHIDAccessTypeDenied) {
-                anyPermDenied = YES;
-                firstPermRet = kIOReturnNotPermitted;
-                firstPermErr = roErr;
-                [results addObjectsFromArray:roDevs];
-            }
-        }
-
-        sort_device_results(results);
-
-        NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithDictionary:@{
-            @"devices": results,
-            @"permission_denied": md_json_bool(anyPermDenied),
-            @"input_monitoring_access": accessStr,
-            @"app_identity": appIdentity
-        }];
-        if (anyPermDenied) {
-            resp[@"permission_kind"] = @"input_monitoring";
-            resp[@"io_return"] = @(firstPermRet);
-            resp[@"io_return_hex"] = md_io_return_hex(firstPermRet);
-            if (firstPermErr.length > 0) {
-                resp[@"error"] = firstPermErr;
-            }
-        }
-
-        pthread_mutex_unlock(&g_hid_io_lock);
-        return resp;
-    }
-}
-
-NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi) {
-    pthread_mutex_lock(&g_hid_io_lock);
-    @autoreleasepool {
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
-        NSString *accessStr = md_input_monitoring_access_string(access);
-        NSDictionary *appIdentity = md_app_identity_dict();
-
-        IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-        if (!mgr) {
-            pthread_mutex_unlock(&g_hid_io_lock);
-            return @{
-                @"ok": @NO,
-                @"readback_verified": @NO,
-                @"permission_denied": @NO,
-                @"input_monitoring_access": accessStr,
-                @"error": @"Failed to create IOHIDManager",
-                @"app_identity": appIdentity
+            uint16_t snapped = hidpp20_snap_dpi(&caps, requestedDpi);
+            uint8_t setParams[3] = {
+                0x00, /* sensor 0 */
+                (uint8_t)(snapped >> 8),
+                (uint8_t)(snapped & 0xFF)
             };
-        }
-        NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x046D) };
-        IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
-        IOReturn kr = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
-        if (kr != kIOReturnSuccess) {
-            CFRelease(mgr);
-            BOOL permDenied = md_is_tcc_denied(kr) || (access == kIOHIDAccessTypeDenied);
-            NSString *errMsg = permDenied
-                ? [NSString stringWithFormat:@"IOHIDManagerOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(kr)]
-                : [NSString stringWithFormat:@"IOHIDManagerOpen failed (%@)", md_io_return_hex(kr)];
-            pthread_mutex_unlock(&g_hid_io_lock);
-            NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"ok": @NO,
-                @"readback_verified": @NO,
-                @"permission_denied": md_json_bool(permDenied),
-                @"input_monitoring_access": accessStr,
-                @"io_return": @(kr),
-                @"io_return_hex": md_io_return_hex(kr),
-                @"error": errMsg,
-                @"app_identity": appIdentity
-            }];
-            if (permDenied) {
-                errResp[@"permission_kind"] = @"input_monitoring";
+            uint8_t frame[HIDPP_LONG_LEN];
+            if (!hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err)) {
+                return @{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": @NO,
+                    @"input_monitoring_access": accessStr,
+                    @"error": err ?: @"Failed to write HID++ 2.0 DPI",
+                    @"app_identity": appIdentity
+                };
             }
-            return errResp;
-        }
 
-        NSSet *devs = (__bridge_transfer NSSet *)IOHIDManagerCopyDevices(mgr);
-        IOHIDDeviceRef chosenDev = NULL;
-        uint8_t chosenIdx = HIDPP_DEV_DIRECT;
-
-        /* Prefer exact device_key match; if empty, prefer ERGO M575 then first HID++ device. */
-        NSMutableArray<NSValue *> *candidates = [NSMutableArray array];
-        for (id obj in devs) {
-            IOHIDDeviceRef dev = (__bridge IOHIDDeviceRef)obj;
-            BOOL isBle = NO;
-            if (!device_has_hidpp_channel(dev, &isBle)) continue;
-
-            int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
-            int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
-            int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
-            NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
-            NSString *devKey = make_device_key(vid, pid, serial, loc);
-            NSString *modelKey = [NSString stringWithFormat:@"%04llX:%04llX",
-                                  (unsigned long long)vid, (unsigned long long)pid];
-
-            if (targetDeviceKey.length > 0) {
-                if ([targetDeviceKey isEqualToString:devKey] || [targetDeviceKey isEqualToString:modelKey]) {
-                    chosenDev = dev;
-                    chosenIdx = HIDPP_DEV_DIRECT;
-                    break;
+            /* Strict readback via getSensorDpi (func 2) to confirm hardware truly applied snapped DPI. */
+            uint8_t sensor0[1] = { 0x00 };
+            uint16_t verifiedCur = 0;
+            uint16_t verifiedDef = defDpi;
+            BOOL readbackParsed = NO;
+            NSString *rbErr = nil;
+            for (int rbTry = 0; rbTry < 2; rbTry++) {
+                if (rbTry > 0) {
+                    usleep(40000); /* 40ms settle for BLE GATT commit */
                 }
-                if ([targetDeviceKey hasPrefix:[devKey stringByAppendingString:@":slot"]]) {
-                    NSString *suffix = [targetDeviceKey substringFromIndex:devKey.length + 5];
-                    int slot = [suffix intValue];
-                    if (slot >= 1 && slot <= 6) {
-                        chosenDev = dev;
-                        chosenIdx = (uint8_t)slot;
+                if (hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x02, sensor0, 1, frame, &rbErr) &&
+                    hidpp20_parse_sensor_dpi(frame, NULL, &verifiedCur, &verifiedDef)) {
+                    readbackParsed = YES;
+                    if (verifiedCur == snapped) {
                         break;
                     }
                 }
-            } else {
-                NSString *prod = hid_prop_string(dev, CFSTR(kIOHIDProductKey));
-                BOOL isM575 = (vid == 0x046D && pid == 0xB027) ||
-                              ([prod rangeOfString:@"M575" options:NSCaseInsensitiveSearch].location != NSNotFound);
-                if (isM575) {
-                    chosenDev = dev;
-                    chosenIdx = HIDPP_DEV_DIRECT;
-                    break;
-                }
-                [candidates addObject:[NSValue valueWithPointer:dev]];
             }
-        }
 
-        if (!chosenDev && targetDeviceKey.length == 0 && candidates.count > 0) {
-            chosenDev = (IOHIDDeviceRef)candidates[0].pointerValue;
-            chosenIdx = HIDPP_DEV_DIRECT;
-        }
+            BOOL readbackVerified = readbackParsed && (verifiedCur == snapped);
+            uint16_t reportDpi = readbackParsed ? verifiedCur : curDpi;
 
-        if (!chosenDev) {
-            IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-            CFRelease(mgr);
-            BOOL permDenied = (access == kIOHIDAccessTypeDenied);
-            if (!permDenied && access != kIOHIDAccessTypeGranted) {
-                NSMutableArray *ro = probe_logitech_hidpp_readonly(YES, kIOReturnNotPermitted, @"TCC blocked");
-                if (ro.count > 0) {
-                    permDenied = YES;
-                }
+            NSMutableDictionary *devDict = build_device_dict(
+                chosenDev, chosenIdx, YES, featIdx, featVer, onboardProfiles,
+                &caps, reportDpi, verifiedDef, NO, kIOReturnSuccess, nil
+            );
+            if (chosenIdx != HIDPP_DEV_DIRECT) {
+                devDict[@"device_key"] = [NSString stringWithFormat:@"%@:slot%u", devDict[@"device_key"], chosenIdx];
             }
-            pthread_mutex_unlock(&g_hid_io_lock);
-            NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"ok": @NO,
-                @"readback_verified": @NO,
-                @"permission_denied": md_json_bool(permDenied),
-                @"input_monitoring_access": accessStr,
-                @"error": permDenied
-                    ? @"IOHIDDeviceOpen blocked by macOS Input Monitoring TCC"
-                    : @"Target Logitech HID++ 2.0 mouse not found",
-                @"app_identity": appIdentity
-            }];
-            if (permDenied) {
-                errResp[@"permission_kind"] = @"input_monitoring";
-                errResp[@"io_return"] = @(kIOReturnNotPermitted);
-                errResp[@"io_return_hex"] = md_io_return_hex(kIOReturnNotPermitted);
+
+            if (!readbackVerified) {
+                NSString *mismatchErr = readbackParsed
+                    ? [NSString stringWithFormat:@"Hardware DPI readback mismatch (expected %u, got %u)", snapped, verifiedCur]
+                    : (rbErr ?: @"DPI write completed but hardware readback verification failed");
+                return @{
+                    @"ok": @NO,
+                    @"readback_verified": @NO,
+                    @"permission_denied": @NO,
+                    @"input_monitoring_access": accessStr,
+                    @"requested_dpi": @(requestedDpi),
+                    @"snapped_dpi": @(snapped),
+                    @"applied_dpi": @(reportDpi),
+                    @"previous_dpi": @(curDpi),
+                    @"device": devDict,
+                    @"error": mismatchErr,
+                    @"app_identity": appIdentity
+                };
             }
-            return errResp;
-        }
 
-        IOReturn openRes = IOHIDDeviceOpen(chosenDev, kIOHIDOptionsTypeNone);
-        if (openRes != kIOReturnSuccess) {
-            IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-            CFRelease(mgr);
-            BOOL permDenied = md_is_tcc_denied(openRes);
-            NSString *errMsg = permDenied
-                ? [NSString stringWithFormat:@"IOHIDDeviceOpen denied by macOS Input Monitoring TCC (%@)", md_io_return_hex(openRes)]
-                : [NSString stringWithFormat:@"IOHIDDeviceOpen failed (%@)", md_io_return_hex(openRes)];
-            pthread_mutex_unlock(&g_hid_io_lock);
-            NSMutableDictionary *errResp = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"ok": @NO,
-                @"readback_verified": @NO,
-                @"permission_denied": md_json_bool(permDenied),
-                @"input_monitoring_access": accessStr,
-                @"io_return": @(openRes),
-                @"io_return_hex": md_io_return_hex(openRes),
-                @"error": errMsg,
-                @"app_identity": appIdentity
-            }];
-            if (permDenied) {
-                errResp[@"permission_kind"] = @"input_monitoring";
-            }
-            return errResp;
-        }
-        hidpp_session_attach(chosenDev);
-
-        uint8_t featIdx = 0;
-        uint8_t featVer = 0;
-        BOOL onboardProfiles = NO;
-        hidpp_dpi_caps_t caps;
-        memset(&caps, 0, sizeof(caps));
-        uint16_t curDpi = 0, defDpi = 0;
-        NSString *err = nil;
-
-        if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
-            hidpp_session_detach(chosenDev);
-            IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
-            IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-            CFRelease(mgr);
-            pthread_mutex_unlock(&g_hid_io_lock);
             return @{
-                @"ok": @NO,
-                @"readback_verified": @NO,
-                @"permission_denied": @NO,
-                @"input_monitoring_access": accessStr,
-                @"error": err ?: @"Failed to query DPI capabilities before writing",
-                @"app_identity": appIdentity
-            };
-        }
-
-        uint16_t snapped = hidpp20_snap_dpi(&caps, requestedDpi);
-        uint8_t setParams[3] = {
-            0x00, /* sensor 0 */
-            (uint8_t)(snapped >> 8),
-            (uint8_t)(snapped & 0xFF)
-        };
-        uint8_t frame[HIDPP_LONG_LEN];
-        if (!hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err)) {
-            hidpp_session_detach(chosenDev);
-            IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
-            IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-            CFRelease(mgr);
-            pthread_mutex_unlock(&g_hid_io_lock);
-            return @{
-                @"ok": @NO,
-                @"readback_verified": @NO,
-                @"permission_denied": @NO,
-                @"input_monitoring_access": accessStr,
-                @"error": err ?: @"Failed to write HID++ 2.0 DPI",
-                @"app_identity": appIdentity
-            };
-        }
-
-        /* Strict readback via getSensorDpi (func 2) to confirm hardware truly applied snapped DPI. */
-        uint8_t sensor0[1] = { 0x00 };
-        uint16_t verifiedCur = 0;
-        uint16_t verifiedDef = defDpi;
-        BOOL readbackParsed = NO;
-        NSString *rbErr = nil;
-        for (int rbTry = 0; rbTry < 2; rbTry++) {
-            if (rbTry > 0) {
-                usleep(40000); /* 40ms settle for BLE GATT commit */
-            }
-            if (hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x02, sensor0, 1, frame, &rbErr) &&
-                hidpp20_parse_sensor_dpi(frame, NULL, &verifiedCur, &verifiedDef)) {
-                readbackParsed = YES;
-                if (verifiedCur == snapped) {
-                    break;
-                }
-            }
-        }
-
-        BOOL readbackVerified = readbackParsed && (verifiedCur == snapped);
-        uint16_t reportDpi = readbackParsed ? verifiedCur : curDpi;
-
-        NSMutableDictionary *devDict = build_device_dict(
-            chosenDev, chosenIdx, YES, featIdx, featVer, onboardProfiles,
-            &caps, reportDpi, verifiedDef, NO, kIOReturnSuccess, nil
-        );
-        if (chosenIdx != HIDPP_DEV_DIRECT) {
-            devDict[@"device_key"] = [NSString stringWithFormat:@"%@:slot%u", devDict[@"device_key"], chosenIdx];
-        }
-
-        hidpp_session_detach(chosenDev);
-        IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
-        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-        CFRelease(mgr);
-        pthread_mutex_unlock(&g_hid_io_lock);
-
-        if (!readbackVerified) {
-            NSString *mismatchErr = readbackParsed
-                ? [NSString stringWithFormat:@"Hardware DPI readback mismatch (expected %u, got %u)", snapped, verifiedCur]
-                : (rbErr ?: @"DPI write completed but hardware readback verification failed");
-            return @{
-                @"ok": @NO,
-                @"readback_verified": @NO,
+                @"ok": @YES,
+                @"readback_verified": @YES,
                 @"permission_denied": @NO,
                 @"input_monitoring_access": accessStr,
                 @"requested_dpi": @(requestedDpi),
                 @"snapped_dpi": @(snapped),
-                @"applied_dpi": @(reportDpi),
+                @"applied_dpi": @(verifiedCur),
                 @"previous_dpi": @(curDpi),
                 @"device": devDict,
-                @"error": mismatchErr,
                 @"app_identity": appIdentity
             };
+        } @catch (NSException *ex) {
+            return @{
+                @"ok": @NO,
+                @"readback_verified": @NO,
+                @"permission_denied": @NO,
+                @"error": ex.reason ?: @"HID DPI write exception"
+            };
+        } @finally {
+            if (chosenDev) {
+                if (sessionAttached) {
+                    hidpp_session_detach(chosenDev);
+                }
+                if (devOpen) {
+                    IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
+                }
+                CFRelease(chosenDev);
+            }
+            if (mgr) {
+                if (mgrOpen) {
+                    IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
+                }
+                CFRelease(mgr);
+            }
+            pthread_mutex_unlock(&g_hid_io_lock);
         }
-
-        return @{
-            @"ok": @YES,
-            @"readback_verified": @YES,
-            @"permission_denied": @NO,
-            @"input_monitoring_access": accessStr,
-            @"requested_dpi": @(requestedDpi),
-            @"snapped_dpi": @(snapped),
-            @"applied_dpi": @(verifiedCur),
-            @"previous_dpi": @(curDpi),
-            @"device": devDict,
-            @"app_identity": appIdentity
-        };
     }
 }
 
@@ -1132,55 +1156,69 @@ static md_monitor_t g_monitor = {
     .cond = PTHREAD_COND_INITIALIZER,
 };
 
+static void md_monitor_invoke_callback(md_monitor_t *mon, const char *kind, const char *msg, const char *payload) {
+    if (!mon) return;
+    pthread_mutex_lock(&mon->lock);
+    md_monitor_event_fn cb = mon->callback;
+    void *ctx = mon->callback_ctx;
+    BOOL stopped = mon->stop_requested;
+    pthread_mutex_unlock(&mon->lock);
+    if (!stopped && cb) {
+        cb(kind ?: "dpi_event", msg ?: "", payload ?: "{}", ctx);
+    }
+}
+
 static void md_monitor_emit_device_iterator(md_monitor_t *mon, io_iterator_t iter, const char *kind, BOOL emit) {
-    io_service_t svc = 0;
-    NSMutableSet<NSString *> *emittedKeys = emit ? [NSMutableSet set] : nil;
-    while ((svc = IOIteratorNext(iter)) != 0) {
-        if (!emit) {
+    @try {
+        io_service_t svc = 0;
+        NSMutableSet<NSString *> *emittedKeys = emit ? [NSMutableSet set] : nil;
+        while ((svc = IOIteratorNext(iter)) != 0) {
+            if (!emit) {
+                IOObjectRelease(svc);
+                continue;
+            }
+            int64_t vid = reg_prop_int(svc, CFSTR(kIOHIDVendorIDKey), NULL);
+            BOOL isBle = NO;
+            if (vid != 0x046D || !registry_service_has_hidpp_channel(svc, &isBle)) {
+                IOObjectRelease(svc);
+                continue;
+            }
+            int64_t pid = reg_prop_int(svc, CFSTR(kIOHIDProductIDKey), NULL);
+            int64_t loc = reg_prop_int(svc, CFSTR(kIOHIDLocationIDKey), NULL);
+            NSString *serial = reg_prop_string(svc, CFSTR(kIOHIDSerialNumberKey));
+            NSString *product = reg_prop_string(svc, CFSTR(kIOHIDProductKey));
+            NSString *transport = reg_prop_string(svc, CFSTR(kIOHIDTransportKey));
             IOObjectRelease(svc);
-            continue;
-        }
-        int64_t vid = reg_prop_int(svc, CFSTR(kIOHIDVendorIDKey), NULL);
-        BOOL isBle = NO;
-        if (vid != 0x046D || !registry_service_has_hidpp_channel(svc, &isBle)) {
-            IOObjectRelease(svc);
-            continue;
-        }
-        int64_t pid = reg_prop_int(svc, CFSTR(kIOHIDProductIDKey), NULL);
-        int64_t loc = reg_prop_int(svc, CFSTR(kIOHIDLocationIDKey), NULL);
-        NSString *serial = reg_prop_string(svc, CFSTR(kIOHIDSerialNumberKey));
-        NSString *product = reg_prop_string(svc, CFSTR(kIOHIDProductKey));
-        NSString *transport = reg_prop_string(svc, CFSTR(kIOHIDTransportKey));
-        IOObjectRelease(svc);
 
-        if (product.length == 0) {
-            product = (vid == 0x046D && pid == 0xB027)
-                ? @"ERGO M575"
-                : [NSString stringWithFormat:@"Logitech HID (0x%04llX)", (unsigned long long)pid];
-        }
-        NSString *devKey = make_device_key(vid, pid, serial, loc);
-        if ([emittedKeys containsObject:devKey]) {
-            continue;
-        }
-        [emittedKeys addObject:devKey];
+            if (product.length == 0) {
+                product = (vid == 0x046D && pid == 0xB027)
+                    ? @"ERGO M575"
+                    : [NSString stringWithFormat:@"Logitech HID (0x%04llX)", (unsigned long long)pid];
+            }
+            NSString *devKey = make_device_key(vid, pid, serial, loc);
+            if ([emittedKeys containsObject:devKey]) {
+                continue;
+            }
+            [emittedKeys addObject:devKey];
 
-        NSString *modelKey = [NSString stringWithFormat:@"%04llX:%04llX",
-                              (unsigned long long)vid, (unsigned long long)pid];
-        NSDictionary *payloadObj = @{
-            @"device_key": devKey,
-            @"model_key": modelKey,
-            @"product": product,
-            @"transport": transport.length > 0 ? transport : @"HID"
-        };
-        NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payloadObj options:0 error:nil];
-        NSString *payloadStr = payloadData
-            ? [[NSString alloc] initWithData:payloadData encoding:NSUTF8StringEncoding]
-            : @"{}";
-        NSString *msg = [NSString stringWithFormat:@"%@ (%@)", product, transport.length > 0 ? transport : @"HID"];
+            NSString *modelKey = [NSString stringWithFormat:@"%04llX:%04llX",
+                                  (unsigned long long)vid, (unsigned long long)pid];
+            NSDictionary *payloadObj = @{
+                @"device_key": devKey,
+                @"model_key": modelKey,
+                @"product": product,
+                @"transport": transport.length > 0 ? transport : @"HID"
+            };
+            NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payloadObj options:0 error:nil];
+            NSString *payloadStr = payloadData
+                ? [[NSString alloc] initWithData:payloadData encoding:NSUTF8StringEncoding]
+                : @"{}";
+            NSString *msg = [NSString stringWithFormat:@"%@ (%@)", product, transport.length > 0 ? transport : @"HID"];
 
-        if (mon->callback) {
-            mon->callback(kind, msg.UTF8String, payloadStr.UTF8String, mon->callback_ctx);
+            md_monitor_invoke_callback(mon, kind, msg.UTF8String, payloadStr.UTF8String);
         }
+    } @catch (NSException *ex) {
+        (void)ex;
     }
 }
 
@@ -1205,20 +1243,24 @@ static void md_on_power_message(void *refcon, io_service_t service, uint32_t mes
     md_monitor_t *mon = (md_monitor_t *)refcon;
     if (!mon) return;
 
-    switch (messageType) {
-    case kIOMessageCanSystemSleep:
-    case kIOMessageSystemWillSleep:
-        if (mon->root_power_domain != MACH_PORT_NULL) {
-            IOAllowPowerChange(mon->root_power_domain, (intptr_t)messageArgument);
+    @autoreleasepool {
+        @try {
+            switch (messageType) {
+            case kIOMessageCanSystemSleep:
+            case kIOMessageSystemWillSleep:
+                if (mon->root_power_domain != MACH_PORT_NULL) {
+                    IOAllowPowerChange(mon->root_power_domain, (intptr_t)messageArgument);
+                }
+                break;
+            case kIOMessageSystemHasPoweredOn:
+                md_monitor_invoke_callback(mon, "dpi_system_wake", "macOS system wake detected", "{}");
+                break;
+            default:
+                break;
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
         }
-        break;
-    case kIOMessageSystemHasPoweredOn:
-        if (mon->callback) {
-            mon->callback("dpi_system_wake", "macOS system wake detected", "{}", mon->callback_ctx);
-        }
-        break;
-    default:
-        break;
     }
 }
 
@@ -1269,12 +1311,17 @@ static void *md_monitor_thread_main(void *arg) {
         pthread_mutex_lock(&mon->lock);
         mon->run_loop = (CFRunLoopRef)CFRetain(rl);
         mon->runloop_ready = YES;
-        BOOL shouldRun = !mon->stop_requested;
         pthread_cond_broadcast(&mon->cond);
         pthread_mutex_unlock(&mon->lock);
 
-        if (shouldRun) {
-            CFRunLoopRun();
+        for (;;) {
+            pthread_mutex_lock(&mon->lock);
+            BOOL shouldStop = mon->stop_requested;
+            pthread_mutex_unlock(&mon->lock);
+            if (shouldStop) {
+                break;
+            }
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
         }
 
         if (mon->power_notifier != IO_OBJECT_NULL) {

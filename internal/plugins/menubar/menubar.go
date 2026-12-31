@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -65,6 +66,7 @@ type Plugin struct {
 	moveCancel            context.CancelFunc
 	eventPumpStop         chan struct{}
 	eventPumpDone         chan struct{}
+	oldPumpDones          []chan struct{}
 	autoCollapseStop      *time.Timer
 	autoCollapseGen       uint64
 	reconcileTimer        *time.Timer
@@ -238,7 +240,7 @@ func (p *Plugin) SetTrayVisibility(trayVisible, fullScreen bool) {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 	if changed && listener != nil {
-		listener(p.Status())
+		p.notifyStatus(listener)
 	}
 }
 
@@ -279,6 +281,47 @@ func (p *Plugin) Activate() error {
 	return nil
 }
 
+func (p *Plugin) getTimings() (settleInterval, settleMaxWait, verifyDelay, collapseDelay time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.settleInterval, p.settleMaxWait, p.verifyDelay, p.collapseDelay
+}
+
+func (p *Plugin) notifyStatus(listener func(Status)) {
+	if listener == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] menubar status listener recovered panic: %v\n", r)
+		}
+	}()
+	listener(p.Status())
+}
+
+func (p *Plugin) notifyConfig(listener func(config.MenuBarConfig), cfg config.MenuBarConfig) {
+	if listener == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[tuck] menubar config listener recovered panic: %v\n", r)
+		}
+	}()
+	listener(cfg.Clone())
+}
+
+func (p *Plugin) spawnSafe(label string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] menubar %s recovered panic: %v\n", label, r)
+			}
+		}()
+		fn()
+	}()
+}
+
 // StartNativeController mounts Tuck's native status items after Tuck's tray icon exists,
 // strictly refusing to mount spacers if a confirmed external manager conflict is present.
 func (p *Plugin) StartNativeController() {
@@ -286,6 +329,7 @@ func (p *Plugin) StartNativeController() {
 	p.deferNativeStart = false
 	active := p.state == plugin.StateActive && p.cfg.Enabled
 	enableNative := p.enableNativeItems
+	settleInterval := p.settleInterval
 	p.generation++
 	gen := p.generation
 	p.mu.Unlock()
@@ -301,14 +345,14 @@ func (p *Plugin) StartNativeController() {
 	p.startEventPump()
 	p.syncNativeController(gen, false)
 
-	go func() {
-		if p.settleInterval > 0 {
-			time.Sleep(p.settleInterval * 3)
+	p.spawnSafe("startup-refresh", func() {
+		if settleInterval > 0 {
+			time.Sleep(settleInterval * 3)
 		}
 		p.RefreshGeometry(gen)
 		p.resolveAXAsync(gen)
 		p.maybeScheduleReconcile("startup")
-	}()
+	})
 }
 
 func (p *Plugin) Deactivate() error {
@@ -333,16 +377,14 @@ func (p *Plugin) Deactivate() error {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
-	p.stopEventPump()
+	p.stopEventPump(true)
 	if wasNative || p.enableNativeItems {
 		_ = p.backend.SetController(ControllerState{
 			Enabled:    false,
 			Generation: gen,
 		})
 	}
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 	return nil
 }
 
@@ -357,8 +399,9 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	next.Normalize()
 
 	p.mu.Lock()
-	prev := p.cfg
-	p.cfg = next
+	prev := p.cfg.Clone()
+	p.cfg = next.Clone()
+	settleInterval := p.settleInterval
 	if !slices.Equal(prev.HiddenItems, next.HiddenItems) ||
 		!slices.Equal(prev.AlwaysHiddenItems, next.AlwaysHiddenItems) ||
 		prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
@@ -390,12 +433,12 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 			p.startEventPump()
 			p.syncNativeController(gen, false)
 			if prev.Collapsed != next.Collapsed || prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
-				go func(g uint64) {
-					if p.settleInterval > 0 {
-						time.Sleep(p.settleInterval * 3)
+				p.spawnSafe("apply-config-refresh", func() {
+					if settleInterval > 0 {
+						time.Sleep(settleInterval * 3)
 					}
-					p.RefreshGeometry(g)
-				}(gen)
+					p.RefreshGeometry(gen)
+				})
 			}
 		} else {
 			p.mu.Lock()
@@ -403,7 +446,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 			p.nativeActive = false
 			p.mu.Unlock()
 			if wasNative || !next.Enabled {
-				p.stopEventPump()
+				p.stopEventPump(true)
 				_ = p.backend.SetController(ControllerState{Enabled: false, Generation: gen})
 			}
 		}
@@ -418,9 +461,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 			prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled) {
 		p.maybeScheduleReconcile("config_update")
 	}
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 	return nil
 }
 
@@ -449,6 +490,9 @@ func (p *Plugin) startEventPump() {
 		p.mu.Unlock()
 		return
 	}
+	if p.eventPumpDone != nil {
+		p.oldPumpDones = append(p.oldPumpDones, p.eventPumpDone)
+	}
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	p.eventPumpStop = stopCh
@@ -457,6 +501,11 @@ func (p *Plugin) startEventPump() {
 
 	go func() {
 		defer close(doneCh)
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] menubar event pump recovered panic: %v\n", r)
+			}
+		}()
 		for {
 			select {
 			case <-stopCh:
@@ -472,22 +521,45 @@ func (p *Plugin) startEventPump() {
 			if !ok {
 				continue
 			}
-			p.HandleNativeEvent(ev)
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						fmt.Fprintf(os.Stderr, "[tuck] menubar HandleNativeEvent recovered panic: %v\n", r)
+					}
+				}()
+				p.HandleNativeEvent(ev)
+			}()
 		}
 	}()
 }
 
-func (p *Plugin) stopEventPump() {
+// stopEventPump signals the native event pump to exit. When wait is false, it
+// returns immediately without waiting on doneCh so calling it from inside the
+// event pump goroutine (e.g. layout_changed -> enterReadOnlyConflictLocked)
+// can never self-deadlock. Deactivate/ApplyConfig pass wait=true to drain all
+// pumps cleanly.
+func (p *Plugin) stopEventPump(wait bool) {
 	p.mu.Lock()
 	stopCh := p.eventPumpStop
-	doneCh := p.eventPumpDone
 	p.eventPumpStop = nil
-	p.eventPumpDone = nil
+	var dones []chan struct{}
+	if wait {
+		if len(p.oldPumpDones) > 0 {
+			dones = append(dones, p.oldPumpDones...)
+			p.oldPumpDones = nil
+		}
+		if p.eventPumpDone != nil {
+			dones = append(dones, p.eventPumpDone)
+			p.eventPumpDone = nil
+		}
+	}
 	p.mu.Unlock()
 	if stopCh != nil {
 		close(stopCh)
 		p.backend.WakeEvents()
-		<-doneCh
+	}
+	for _, ch := range dones {
+		<-ch
 	}
 }
 
@@ -503,13 +575,13 @@ func (p *Plugin) enterReadOnlyConflictLocked(snap LiveSnapshot) {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
-	p.stopEventPump()
+	// Non-blocking stop: this method can run on the event pump goroutine itself
+	// via layout_changed -> RefreshGeometry -> enterReadOnlyConflictLocked.
+	p.stopEventPump(false)
 	if wasNative {
 		_ = p.backend.SetController(ControllerState{Enabled: false, Generation: gen})
 	}
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 }
 
 func (p *Plugin) syncNativeController(gen uint64, showDragMarkers bool) {
@@ -618,26 +690,23 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		listener := p.onStatusChange
 		p.mu.Unlock()
 		p.syncNativeController(nextGen, true)
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyStatus(listener)
 	case "sys_drag_end":
 		p.mu.Lock()
 		p.systemDragActive = false
 		p.generation++
 		nextGen := p.generation
+		settleInterval := p.settleInterval
 		listener := p.onStatusChange
 		p.mu.Unlock()
 		p.syncNativeController(nextGen, false)
-		go func(g uint64) {
-			if p.settleInterval > 0 {
-				time.Sleep(p.settleInterval * 2)
+		p.spawnSafe("sys-drag-end-refresh", func() {
+			if settleInterval > 0 {
+				time.Sleep(settleInterval * 2)
 			}
-			p.RefreshGeometry(g)
-		}(nextGen)
-		if listener != nil {
-			listener(p.Status())
-		}
+			p.RefreshGeometry(nextGen)
+		})
+		p.notifyStatus(listener)
 	case "layout_changed":
 		p.RefreshGeometry(gen)
 	}
@@ -658,9 +727,7 @@ func (p *Plugin) probeGeometryAndApply(gen uint64, allowStale bool) (LiveSnapsho
 		}
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyStatus(listener)
 		return LiveSnapshot{}, err
 	}
 
@@ -768,9 +835,7 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 		p.maybeScheduleReconcile(reason)
 	}
 
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 	return true
 }
 
@@ -824,7 +889,7 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 	timeoutMs := p.axTimeoutMs
 	p.mu.Unlock()
 
-	go func() {
+	p.spawnSafe("resolve-ax", func() {
 		defer func() {
 			p.mu.Lock()
 			p.axInFlight = false
@@ -870,10 +935,8 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		if shouldReconcile {
 			p.maybeScheduleReconcile("ax_resolved")
 		}
-		if listener != nil {
-			listener(p.Status())
-		}
-	}()
+		p.notifyStatus(listener)
+	})
 }
 
 func (p *Plugin) maybeCaptureIconsAsync(gen uint64) {
@@ -909,7 +972,7 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 	p.metrics.PixelCaptureRequests++
 	p.mu.Unlock()
 
-	go func() {
+	p.spawnSafe("capture-icons", func() {
 		defer func() {
 			p.mu.Lock()
 			p.iconInFlight = false
@@ -947,10 +1010,8 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 		p.metrics.LastPixelCaptureMs = time.Since(t0).Milliseconds()
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
-	}()
+		p.notifyStatus(listener)
+	})
 }
 
 // =========================================================================
@@ -961,8 +1022,9 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 func (p *Plugin) SetCollapsed(collapsed bool) bool {
 	p.mu.Lock()
 	if p.readOnlyConflict {
+		cur := p.cfg.Collapsed
 		p.mu.Unlock()
-		return p.cfg.Collapsed
+		return cur
 	}
 	p.cfg.Collapsed = collapsed
 	p.generation++
@@ -971,6 +1033,7 @@ func (p *Plugin) SetCollapsed(collapsed bool) bool {
 	autoSec := p.cfg.AutoCollapseSec
 	expandMode := p.cfg.ExpandMode
 	nativeOn := p.nativeActive
+	settleInterval := p.settleInterval
 	if collapsed {
 		p.cancelAutoCollapseLocked()
 		p.tuckBar.Open = false
@@ -980,19 +1043,17 @@ func (p *Plugin) SetCollapsed(collapsed bool) bool {
 
 	if nativeOn {
 		p.syncNativeController(gen, false)
-		go func(g uint64) {
-			if p.settleInterval > 0 {
-				time.Sleep(p.settleInterval * 2)
+		p.spawnSafe("set-collapsed-refresh", func() {
+			if settleInterval > 0 {
+				time.Sleep(settleInterval * 2)
 			}
-			p.RefreshGeometry(g)
-		}(gen)
+			p.RefreshGeometry(gen)
+		})
 	}
 	if !collapsed && autoCollapse && expandMode == "inline" && !p.backend.IsMouseInBar() {
 		p.scheduleAutoCollapse(autoSec)
 	}
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 	return collapsed
 }
 
@@ -1026,9 +1087,7 @@ func (p *Plugin) OpenTuckBar(anchorX, anchorY int, displayID uint32) {
 	p.mu.Unlock()
 
 	p.captureVisibleIconsAsync(gen)
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 }
 
 // CloseTuckBar dismisses the floating Tuck Bar panel cleanly.
@@ -1040,8 +1099,8 @@ func (p *Plugin) CloseTuckBar() {
 	p.tuckBarBlurHiddenAt = time.Time{}
 	listener := p.onStatusChange
 	p.mu.Unlock()
-	if wasOpen && listener != nil {
-		listener(p.Status())
+	if wasOpen {
+		p.notifyStatus(listener)
 	}
 }
 
@@ -1057,8 +1116,8 @@ func (p *Plugin) NotifyTuckBarHiddenByBlur() {
 	}
 	listener := p.onStatusChange
 	p.mu.Unlock()
-	if wasOpen && listener != nil {
-		listener(p.Status())
+	if wasOpen {
+		p.notifyStatus(listener)
 	}
 }
 
@@ -1079,11 +1138,11 @@ func (p *Plugin) NotifyAccessibilityGranted() {
 	gen := p.generation
 	p.mu.Unlock()
 
-	go func() {
+	p.spawnSafe("ax-granted-refresh", func() {
 		p.RefreshGeometry(gen)
 		p.resolveAXAsync(gen)
 		p.maybeScheduleReconcile("accessibility_granted")
-	}()
+	})
 }
 
 // NotifyScreenCaptureGranted refreshes geometry & triggers on-demand 2x icon capture once
@@ -1098,10 +1157,10 @@ func (p *Plugin) NotifyScreenCaptureGranted() {
 	gen := p.generation
 	p.mu.Unlock()
 
-	go func() {
+	p.spawnSafe("sc-granted-refresh", func() {
 		p.RefreshGeometry(gen)
 		p.maybeCaptureIconsAsync(gen)
-	}()
+	})
 }
 
 func (p *Plugin) cancelReconcileTimerLocked() {
@@ -1155,12 +1214,17 @@ func (p *Plugin) maybeScheduleReconcile(reason string) {
 	rGen := p.reconcileGen
 	if delay <= 0 {
 		p.mu.Unlock()
-		go func() {
+		p.spawnSafe("reconcile", func() {
 			p.ReconcileSavedZones(reason)
-		}()
+		})
 		return
 	}
 	p.reconcileTimer = time.AfterFunc(delay, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] menubar reconcile timer recovered panic: %v\n", r)
+			}
+		}()
 		p.mu.Lock()
 		valid := rGen == p.reconcileGen
 		if valid {
@@ -1183,6 +1247,11 @@ func (p *Plugin) scheduleDeferredReconcileLocked(reason string) {
 	rGen := p.reconcileGen
 	delay := p.reconcileDefer
 	p.reconcileTimer = time.AfterFunc(delay, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] menubar deferred reconcile recovered panic: %v\n", r)
+			}
+		}()
 		p.mu.Lock()
 		valid := rGen == p.reconcileGen
 		if valid {
@@ -1285,9 +1354,7 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 		p.lastActionNote = fmt.Sprintf("已按保存配置自动收纳 %d 个顶栏图标", moved)
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyStatus(listener)
 	}
 	return moved
 }
@@ -1312,9 +1379,7 @@ func (p *Plugin) SetTuckBarShowAlwaysHidden(show bool) {
 	p.tuckBar.Items = p.collectTuckBarItemsLocked()
 	listener := p.onStatusChange
 	p.mu.Unlock()
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 }
 
 func (p *Plugin) collectTuckBarItemsLocked() []LiveMenuItem {
@@ -1364,12 +1429,11 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	gen := p.generation
 	autoCollapse := p.cfg.AutoCollapse
 	autoSec := p.cfg.AutoCollapseSec
+	cfgSnap := p.cfg.Clone()
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 
 	defer func() {
 		cancel()
@@ -1388,20 +1452,18 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 				p.syncNativeController(curGen, false)
 			}
 		}
-		if stListener != nil {
-			stListener(p.Status())
-		}
+		p.notifyStatus(stListener)
 	}()
 
 	// 1. Temporarily expand spacer(s) so the real macOS item slides onto the visible menu bar.
 	if err := p.backend.SetController(ControllerState{
 		Enabled:               true,
 		HiddenCollapsed:       false,
-		AlwaysHiddenEnabled:   p.cfg.AlwaysHiddenEnabled,
+		AlwaysHiddenEnabled:   cfgSnap.AlwaysHiddenEnabled,
 		AlwaysHiddenCollapsed: !needAHExpand,
-		Style:                 p.cfg.SeparatorStyle,
-		Trigger:               p.cfg.ExpandTrigger,
-		HoverDelayMs:          p.cfg.HoverDelayMs,
+		Style:                 cfgSnap.SeparatorStyle,
+		Trigger:               cfgSnap.ExpandTrigger,
+		HoverDelayMs:          cfgSnap.HoverDelayMs,
 		Generation:            gen,
 	}); err != nil {
 		return err
@@ -1517,9 +1579,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		}
 		listener := p.onStatusChange
 		p.mu.Unlock()
-		if listener != nil {
-			listener(p.Status())
-		}
+		p.notifyStatus(listener)
 		return "", fmt.Errorf("%s", msg)
 	}
 
@@ -1605,15 +1665,16 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 			p.userMoveCooldownUntil = time.Now().Add(cooldownDur)
 		}
 		stillActive := p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
-		latestCfg := p.cfg
+		latestCfg := p.cfg.Clone()
+		collapseDelay := p.collapseDelay
 		curGen := p.generation
 		p.mu.Unlock()
 
 		if stillActive {
 			if expandedTemporarily {
 				p.syncNativeController(curGen, false)
-				if p.collapseDelay > 0 {
-					time.Sleep(p.collapseDelay)
+				if collapseDelay > 0 {
+					time.Sleep(collapseDelay)
 				}
 			}
 			// Always re-arm auto-collapse on every exit path (including early returns!) when expanded inline.
@@ -1627,7 +1688,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	// Expand spacers temporarily so hidden/always-hidden icons slide on-screen for Cmd+Drag.
 	p.mu.Lock()
 	needExpand := p.cfg.Collapsed || p.cfg.ExpandMode == "tuck_bar" || needAHExpand
-	cfgSnap := p.cfg
+	cfgSnap := p.cfg.Clone()
 	p.mu.Unlock()
 
 	if needExpand {
@@ -1710,11 +1771,12 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	if ctx.Err() != nil {
 		return fail("移动途中模块已停用，已安全中止", false)
 	}
-	if p.verifyDelay > 0 {
+	_, _, verifyDelay, _ := p.getTimings()
+	if verifyDelay > 0 {
 		select {
 		case <-ctx.Done():
 			return fail("移动途中模块已停用，已安全中止", false)
-		case <-time.After(p.verifyDelay):
+		case <-time.After(verifyDelay):
 		}
 	}
 
@@ -1738,7 +1800,8 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 // waitStableGeometry polls fast geometry-only snapshots until spacers settle and two consecutive
 // probes report identical separator/item X positions (no bloated fixed sleeps).
 func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (LiveSnapshot, error) {
-	deadline := time.Now().Add(p.settleMaxWait)
+	settleInterval, settleMaxWait, _, _ := p.getTimings()
+	deadline := time.Now().Add(settleMaxWait)
 	var prev LiveSnapshot
 	havePrev := false
 	stableCount := 0
@@ -1772,14 +1835,14 @@ func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (L
 		prev = snap
 		havePrev = true
 
-		if p.settleMaxWait <= 0 || time.Now().After(deadline) {
+		if settleMaxWait <= 0 || time.Now().After(deadline) {
 			return snap, nil
 		}
-		if p.settleInterval > 0 {
+		if settleInterval > 0 {
 			select {
 			case <-ctx.Done():
 				return LiveSnapshot{}, ctx.Err()
-			case <-time.After(p.settleInterval):
+			case <-time.After(settleInterval):
 			}
 		}
 	}
@@ -1811,7 +1874,7 @@ func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, note str
 	if sk := it.StableKey(); sk != "" {
 		p.reconcileAttempted[sk] = intent.TargetSection
 	}
-	cfgCopy := p.cfg
+	cfgCopy := p.cfg.Clone()
 	p.lastError = ""
 	p.lastActionNote = note
 	p.metrics.MoveSuccesses++
@@ -1820,12 +1883,8 @@ func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, note str
 	cfgListener := p.onConfigChange
 	p.mu.Unlock()
 
-	if cfgListener != nil {
-		cfgListener(cfgCopy)
-	}
-	if statusListener != nil {
-		statusListener(p.Status())
-	}
+	p.notifyConfig(cfgListener, cfgCopy)
+	p.notifyStatus(statusListener)
 }
 
 // =========================================================================
@@ -1848,6 +1907,11 @@ func (p *Plugin) scheduleAutoCollapse(sec int) {
 	p.cancelAutoCollapseLocked()
 	gen := p.autoCollapseGen
 	p.autoCollapseStop = time.AfterFunc(time.Duration(sec)*time.Second, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] menubar auto-collapse recovered panic: %v\n", r)
+			}
+		}()
 		p.onAutoCollapseTimer(gen)
 	})
 	p.mu.Unlock()
@@ -1860,6 +1924,9 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 		return
 	}
 	autoSec := p.cfg.AutoCollapseSec
+	if autoSec < 2 {
+		autoSec = 5
+	}
 	nativeOn := p.nativeActive
 	p.mu.Unlock()
 
@@ -1868,6 +1935,11 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 		p.mu.Lock()
 		if timerGen == p.autoCollapseGen && p.state == plugin.StateActive && p.cfg.AutoCollapse {
 			p.autoCollapseStop = time.AfterFunc(time.Duration(autoSec)*time.Second, func() {
+				defer func() {
+					if r := recover(); r != nil {
+						fmt.Fprintf(os.Stderr, "[tuck] menubar auto-collapse retry recovered panic: %v\n", r)
+					}
+				}()
 				p.onAutoCollapseTimer(timerGen)
 			})
 		}
@@ -1892,9 +1964,7 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 	if nativeOn {
 		p.syncNativeController(nextGen, false)
 	}
-	if listener != nil {
-		listener(p.Status())
-	}
+	p.notifyStatus(listener)
 }
 
 // =========================================================================

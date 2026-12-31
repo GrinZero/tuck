@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 
 	"github.com/pocketlake/tuck/internal/sysbridge"
 )
@@ -52,7 +51,12 @@ func CopyTextToClipboard(text string) error {
 
 // CaptureFullDisplayPNG captures the primary display silently via macOS screencapture.
 func CaptureFullDisplayPNG() ([]byte, error) {
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("tuck-capture-%d.png", os.Getpid()))
+	f, err := os.CreateTemp("", "tuck-capture-*.png")
+	if err != nil {
+		return nil, fmt.Errorf("create temp capture file: %w", err)
+	}
+	tmp := f.Name()
+	_ = f.Close()
 	defer func() { _ = os.Remove(tmp) }()
 	cmd := exec.Command("/usr/sbin/screencapture", "-x", "-t", "png", tmp)
 	if out, err := cmd.CombinedOutput(); err != nil {

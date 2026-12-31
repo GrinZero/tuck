@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -173,6 +174,11 @@ func (p *Plugin) notify() {
 	fn := p.onChange
 	p.mu.Unlock()
 	if fn != nil {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] capture status listener recovered panic: %v\n", r)
+			}
+		}()
 		fn(p.Status())
 	}
 }
@@ -222,6 +228,9 @@ func (p *Plugin) CaptureScreen(isDark bool) (img image.Image, pngBytes []byte, f
 
 // AddPin creates and stores a new desktop pin from an annotated image.
 func (p *Plugin) AddPin(title string, img image.Image) (PinItem, error) {
+	if img == nil {
+		return PinItem{}, fmt.Errorf("nil pin image")
+	}
 	raw, err := EncodeImage(img, "png")
 	if err != nil {
 		return PinItem{}, err
@@ -236,6 +245,10 @@ func (p *Plugin) AddPinFromPNG(title string, raw []byte, logicalW, logicalH int,
 	if len(raw) == 0 {
 		return PinItem{}, fmt.Errorf("empty pin PNG data")
 	}
+	if math.IsNaN(screenX) || math.IsInf(screenX, 0) || math.IsNaN(screenY) || math.IsInf(screenY, 0) {
+		screenX, screenY = 0, 0
+		hasOrigin = false
+	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
 	pixelW, pixelH := logicalW, logicalH
 	if err == nil && cfg.Width > 0 && cfg.Height > 0 {
@@ -246,6 +259,12 @@ func (p *Plugin) AddPinFromPNG(title string, raw []byte, logicalW, logicalH int,
 	}
 	if logicalH <= 0 {
 		logicalH = pixelH
+	}
+	if logicalW > 16384 {
+		logicalW = 16384
+	}
+	if logicalH > 16384 {
+		logicalH = 16384
 	}
 	p.mu.Lock()
 	seq := p.nextPinSeq

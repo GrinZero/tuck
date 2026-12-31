@@ -161,11 +161,31 @@ func RenderAnnotatedImage(baseImg image.Image, region Rect2D, annotations []Anno
 	return RenderAnnotatedImageScaled(baseImg, region, annotations, 1.0)
 }
 
+const (
+	maxRenderDim      = 16384
+	maxPreviewDim     = 4096
+	maxBrushRadius    = 512.0
+	maxLineSteps      = 8192
+	maxEllipseSegs    = 1024
+	maxTextRunes      = 512
+	maxGlyphPixelSize = 32
+)
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func isFinitePoint(p Point2D) bool {
+	return isFinite(p.X) && isFinite(p.Y)
+}
+
 // RenderAnnotatedImageScaled crops baseImg to pixel region and renders logical-coordinate annotations
 // scaled by backingScale (e.g. 2.0 on Retina displays) so exported bitmaps match live display pixels 1:1.
 func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations []Annotation, scale float64) *image.RGBA {
-	if scale <= 0 {
+	if !isFinite(scale) || scale <= 0 {
 		scale = 1.0
+	} else if scale > 8.0 {
+		scale = 8.0
 	}
 	if baseImg == nil {
 		w, h := region.W, region.H
@@ -175,10 +195,19 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 		if h <= 0 {
 			h = 380
 		}
+		if w > maxPreviewDim {
+			w = maxPreviewDim
+		}
+		if h > maxPreviewDim {
+			h = maxPreviewDim
+		}
 		baseImg = GeneratePreviewCanvas(w, h, true)
 		region = Rect2D{X: 0, Y: 0, W: w, H: h}
 	}
 	b := baseImg.Bounds()
+	if b.Empty() {
+		return image.NewRGBA(image.Rect(0, 0, 1, 1))
+	}
 	crop := b
 	if region.W > 0 && region.H > 0 {
 		r := image.Rect(b.Min.X+region.X, b.Min.Y+region.Y, b.Min.X+region.X+region.W, b.Min.Y+region.Y+region.H)
@@ -187,7 +216,14 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 			crop = b
 		}
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
+	outW, outH := crop.Dx(), crop.Dy()
+	if outW > maxRenderDim {
+		outW = maxRenderDim
+	}
+	if outH > maxRenderDim {
+		outH = maxRenderDim
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
 	draw.Draw(dst, dst.Bounds(), baseImg, crop.Min, draw.Src)
 
 	scalePt := func(pt Point2D) Point2D {
@@ -197,20 +233,34 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 	for _, a := range annotations {
 		col := ParseHexColor(a.ColorHex)
 		sw := a.StrokeWidth
-		if sw <= 0 {
+		if !isFinite(sw) || sw <= 0 {
 			sw = 3.0
+		} else if sw > 128.0 {
+			sw = 128.0
 		}
 		swPx := sw * scale
 		start := scalePt(a.Start)
 		end := scalePt(a.End)
 		switch a.Tool {
 		case ToolMosaic:
+			if !isFinitePoint(start) || !isFinitePoint(end) {
+				continue
+			}
 			applyMosaic(dst, start, end, int(math.Max(8*scale, swPx*3.5)))
 		case ToolRect:
+			if !isFinitePoint(start) || !isFinitePoint(end) {
+				continue
+			}
 			drawRectStroke(dst, start, end, swPx, col)
 		case ToolEllipse:
+			if !isFinitePoint(start) || !isFinitePoint(end) {
+				continue
+			}
 			drawEllipseStroke(dst, start, end, swPx, col)
 		case ToolArrow:
+			if !isFinitePoint(start) || !isFinitePoint(end) {
+				continue
+			}
 			drawArrow(dst, start, end, swPx, col)
 		case ToolPen:
 			pts := a.Points
@@ -218,11 +268,21 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 				pts = []Point2D{a.Start, a.End}
 			}
 			for i := 1; i < len(pts); i++ {
-				drawThickLine(dst, scalePt(pts[i-1]), scalePt(pts[i]), swPx, col)
+				p0, p1 := scalePt(pts[i-1]), scalePt(pts[i])
+				if !isFinitePoint(p0) || !isFinitePoint(p1) {
+					continue
+				}
+				drawThickLine(dst, p0, p1, swPx, col)
 			}
 		case ToolNumber:
+			if !isFinitePoint(start) {
+				continue
+			}
 			drawNumberBadgeScaled(dst, start, a.Number, col, scale)
 		case ToolText:
+			if !isFinitePoint(start) {
+				continue
+			}
 			drawTextAnnotation(dst, start, a.Text, swPx, col, scale)
 		}
 	}
@@ -231,6 +291,9 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 
 // EncodeImage encodes img as PNG or JPEG bytes.
 func EncodeImage(img image.Image, format string) ([]byte, error) {
+	if img == nil {
+		return nil, fmt.Errorf("cannot encode nil image")
+	}
 	var buf bytes.Buffer
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "jpg", "jpeg":
@@ -253,6 +316,12 @@ func GeneratePreviewCanvas(w, h int, isDark bool) *image.RGBA {
 	}
 	if h < 80 {
 		h = 280
+	}
+	if w > maxPreviewDim {
+		w = maxPreviewDim
+	}
+	if h > maxPreviewDim {
+		h = maxPreviewDim
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	bg := color.RGBA{R: 0x16, G: 0x20, B: 0x34, A: 0xFF}
@@ -316,10 +385,20 @@ func blendPixel(img *image.RGBA, x, y int, c color.RGBA, alpha float64) {
 }
 
 func drawFilledCircle(img *image.RGBA, cx, cy, r float64, c color.RGBA) {
-	minX := int(math.Floor(cx - r - 1))
-	maxX := int(math.Ceil(cx + r + 1))
-	minY := int(math.Floor(cy - r - 1))
-	maxY := int(math.Ceil(cy + r + 1))
+	if img == nil || !isFinite(cx) || !isFinite(cy) || !isFinite(r) || r <= 0 {
+		return
+	}
+	if r > maxBrushRadius {
+		r = maxBrushRadius
+	}
+	b := img.Bounds()
+	minX := max(b.Min.X, int(math.Floor(cx-r-1)))
+	maxX := min(b.Max.X-1, int(math.Ceil(cx+r+1)))
+	minY := max(b.Min.Y, int(math.Floor(cy-r-1)))
+	maxY := min(b.Max.Y-1, int(math.Ceil(cy+r+1)))
+	if minX > maxX || minY > maxY {
+		return
+	}
 	for y := minY; y <= maxY; y++ {
 		for x := minX; x <= maxX; x++ {
 			d := math.Hypot(float64(x)-cx, float64(y)-cy)
@@ -333,15 +412,24 @@ func drawFilledCircle(img *image.RGBA, cx, cy, r float64, c color.RGBA) {
 }
 
 func drawThickLine(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA) {
+	if img == nil || !isFinitePoint(p0) || !isFinitePoint(p1) || !isFinite(width) {
+		return
+	}
 	dx := p1.X - p0.X
 	dy := p1.Y - p0.Y
 	dist := math.Hypot(dx, dy)
-	r := math.Max(1.0, width*0.5)
+	if !isFinite(dist) {
+		return
+	}
+	r := math.Min(maxBrushRadius, math.Max(1.0, width*0.5))
 	if dist < 0.5 {
 		drawFilledCircle(img, p0.X, p0.Y, r, c)
 		return
 	}
 	steps := int(math.Ceil(dist * 1.5))
+	if steps > maxLineSteps {
+		steps = maxLineSteps
+	}
 	for i := 0; i <= steps; i++ {
 		t := float64(i) / float64(steps)
 		drawFilledCircle(img, p0.X+dx*t, p0.Y+dy*t, r, c)
@@ -349,6 +437,9 @@ func drawThickLine(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA)
 }
 
 func drawRectStroke(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA) {
+	if img == nil || !isFinitePoint(p0) || !isFinitePoint(p1) {
+		return
+	}
 	x0, x1 := math.Min(p0.X, p1.X), math.Max(p0.X, p1.X)
 	y0, y1 := math.Min(p0.Y, p1.Y), math.Max(p0.Y, p1.Y)
 	drawThickLine(img, Point2D{x0, y0}, Point2D{x1, y0}, width, c)
@@ -358,14 +449,20 @@ func drawRectStroke(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA
 }
 
 func drawEllipseStroke(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA) {
+	if img == nil || !isFinitePoint(p0) || !isFinitePoint(p1) {
+		return
+	}
 	cx := (p0.X + p1.X) * 0.5
 	cy := (p0.Y + p1.Y) * 0.5
 	rx := math.Abs(p1.X-p0.X) * 0.5
 	ry := math.Abs(p1.Y-p0.Y) * 0.5
-	if rx < 1 || ry < 1 {
+	if !isFinite(cx) || !isFinite(cy) || !isFinite(rx) || !isFinite(ry) || rx < 1 || ry < 1 {
 		return
 	}
 	segs := int(math.Max(48, (rx+ry)*1.2))
+	if segs > maxEllipseSegs {
+		segs = maxEllipseSegs
+	}
 	prev := Point2D{X: cx + rx, Y: cy}
 	for i := 1; i <= segs; i++ {
 		ang := (2.0 * math.Pi * float64(i)) / float64(segs)
@@ -376,9 +473,12 @@ func drawEllipseStroke(img *image.RGBA, p0, p1 Point2D, width float64, c color.R
 }
 
 func drawArrow(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA) {
+	if img == nil || !isFinitePoint(p0) || !isFinitePoint(p1) || !isFinite(width) {
+		return
+	}
 	drawThickLine(img, p0, p1, width, c)
 	ang := math.Atan2(p1.Y-p0.Y, p1.X-p0.X)
-	headLen := math.Max(12, width*4.2)
+	headLen := math.Min(maxBrushRadius, math.Max(12, width*4.2))
 	spread := 0.45
 	left := Point2D{
 		X: p1.X - headLen*math.Cos(ang-spread),
@@ -393,14 +493,23 @@ func drawArrow(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA) {
 }
 
 func applyMosaic(img *image.RGBA, p0, p1 Point2D, block int) {
+	if img == nil || !isFinitePoint(p0) || !isFinitePoint(p1) {
+		return
+	}
 	if block < 6 {
 		block = 10
+	} else if block > 512 {
+		block = 512
 	}
 	b := img.Bounds()
-	x0 := max(b.Min.X, int(math.Min(p0.X, p1.X)))
-	y0 := max(b.Min.Y, int(math.Min(p0.Y, p1.Y)))
-	x1 := min(b.Max.X, int(math.Max(p0.X, p1.X)))
-	y1 := min(b.Max.Y, int(math.Max(p0.Y, p1.Y)))
+	minXf := math.Min(p0.X, p1.X)
+	maxXf := math.Max(p0.X, p1.X)
+	minYf := math.Min(p0.Y, p1.Y)
+	maxYf := math.Max(p0.Y, p1.Y)
+	x0 := max(b.Min.X, int(math.Max(float64(b.Min.X), math.Min(float64(b.Max.X), minXf))))
+	y0 := max(b.Min.Y, int(math.Max(float64(b.Min.Y), math.Min(float64(b.Max.Y), minYf))))
+	x1 := min(b.Max.X, int(math.Max(float64(b.Min.X), math.Min(float64(b.Max.X), maxXf))))
+	y1 := min(b.Max.Y, int(math.Max(float64(b.Min.Y), math.Min(float64(b.Max.Y), maxYf))))
 	for by := y0; by < y1; by += block {
 		for bx := x0; bx < x1; bx += block {
 			ex := min(bx+block, x1)
@@ -470,6 +579,9 @@ func drawNumberBadgeScaled(img *image.RGBA, center Point2D, num int, c color.RGB
 }
 
 func drawTextAnnotation(img *image.RGBA, origin Point2D, text string, strokeWidthPx float64, c color.RGBA, scale float64) {
+	if img == nil || !isFinitePoint(origin) || !isFinite(strokeWidthPx) || !isFinite(scale) {
+		return
+	}
 	txt := strings.TrimSpace(text)
 	if txt == "" {
 		return
@@ -478,7 +590,13 @@ func drawTextAnnotation(img *image.RGBA, origin Point2D, text string, strokeWidt
 	if px < int(math.Round(2*scale)) {
 		px = max(2, int(math.Round(2*scale)))
 	}
+	if px > maxGlyphPixelSize {
+		px = maxGlyphPixelSize
+	}
 	runes := []rune(txt)
+	if len(runes) > maxTextRunes {
+		runes = runes[:maxTextRunes]
+	}
 	charW := 5 * px
 	gap := max(1, px)
 	charH := 7 * px
@@ -494,8 +612,13 @@ func drawTextAnnotation(img *image.RGBA, origin Point2D, text string, strokeWidt
 	if luma < 75 {
 		bg = color.RGBA{0xF8, 0xFA, 0xFC, 0xE6}
 	}
-	for y := y0; y < y0+charH+padY*2; y++ {
-		for x := x0; x < x0+totalW+padX*2; x++ {
+	b := img.Bounds()
+	minY := max(b.Min.Y, y0)
+	maxY := min(b.Max.Y, y0+charH+padY*2)
+	minX := max(b.Min.X, x0)
+	maxX := min(b.Max.X, x0+totalW+padX*2)
+	for y := minY; y < maxY; y++ {
+		for x := minX; x < maxX; x++ {
 			blendPixel(img, x, y, bg, float64(bg.A)/255.0)
 		}
 	}
@@ -504,7 +627,6 @@ func drawTextAnnotation(img *image.RGBA, origin Point2D, text string, strokeWidt
 	for i, r := range runes {
 		drawBitmapGlyph5x7(img, gx+i*(charW+gap), gy, r, px, c)
 	}
-	_ = fmt.Sprintf("")
 }
 
 var bitmapFont5x7 = map[rune][7]uint8{

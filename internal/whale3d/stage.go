@@ -243,7 +243,11 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 	}
 
 	drawFrame = func(at time.Time) {
-		if st.dev == nil || st.suspended || cx.Disposed() || st.bgPipe == nil || st.meshPipe == nil {
+		if st.dev == nil || st.suspended || cx.Disposed() || st.bgPipe == nil || st.meshPipe == nil || st.bgUBO == nil || st.bgGroup == nil || st.scene == nil {
+			return
+		}
+		w, h := st.dev.SurfaceSize()
+		if w <= 0 || h <= 0 {
 			return
 		}
 		dt := float32(0.016)
@@ -335,7 +339,6 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			}
 		}
 
-		w, h := st.dev.SurfaceSize()
 		vp := computeViewportNDC(w, h)
 
 		accent := SceneAccentRGB(mode, keepAwakeOn)
@@ -368,8 +371,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			whaleLiftY = 0.06
 		}
 
-		var traverse func(idx int, parent Mat4)
-		traverse = func(idx int, parent Mat4) {
+		visiting := make([]bool, len(st.scene.Nodes))
+		var traverse func(idx int, parent Mat4, depth int)
+		traverse = func(idx int, parent Mat4, depth int) {
+			if idx < 0 || idx >= len(st.scene.Nodes) || depth > 128 || visiting[idx] {
+				return
+			}
+			visiting[idx] = true
+			defer func() { visiting[idx] = false }()
 			n := st.scene.Nodes[idx]
 			m := Mat4Mul(parent, n.LocalMatrix)
 			switch n.Name {
@@ -390,11 +399,11 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			}
 			worldMats[idx] = m
 			for _, child := range n.Children {
-				traverse(child, m)
+				traverse(child, m, depth+1)
 			}
 		}
 		for _, rootIdx := range st.scene.RootNodes {
-			traverse(rootIdx, Mat4Identity())
+			traverse(rootIdx, Mat4Identity(), 0)
 		}
 
 		// Upload whale + keycap uniforms
@@ -402,6 +411,9 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		for i := range st.draws {
 			d := &st.draws[i]
 			if d.isKeyNode && mode != SceneSideChord {
+				continue
+			}
+			if d.nodeIdx < 0 || d.nodeIdx >= len(worldMats) || d.ubo == nil {
 				continue
 			}
 			m := worldMats[d.nodeIdx]
@@ -456,6 +468,9 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		}
 
 		frame := st.dev.BeginFrame(at)
+		if frame == nil {
+			return
+		}
 		pass := frame.BeginRenderPass(gpu.RenderPassDesc{
 			Label: "tuck-whale-stage",
 			ColorAttachments: []gpu.ColorAttachment{{
@@ -469,6 +484,10 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 				ClearDepth:   1.0,
 			},
 		})
+		if pass == nil {
+			st.dev.EndFrame(frame)
+			return
+		}
 
 		// Pass 1: radial gradient + scene mood halo + soft ground shadow
 		pass.SetPipeline(st.bgPipe)
@@ -510,6 +529,10 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 
 	buildResources := func(dev *gpu.Device) {
 		st.releaseResources()
+		if dev == nil || st.scene == nil {
+			st.dev = nil
+			return
+		}
 		st.dev = dev
 		st.lastAt = time.Time{}
 		if isSRGBSurfaceFormat(dev.SurfaceFormat()) {
@@ -528,9 +551,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			{Binding: 0, Visibility: gpu.StageVertex | gpu.StageFragment, Type: gpu.BindingUniform},
 		})
 		if bErr != nil {
+			st.releaseResources()
 			return
 		}
-		bgMod := gpu.MustCompileWGSL(bgWGSL)
+		bgMod, bErr := compileWGSL(bgWGSL)
+		if bErr != nil {
+			st.releaseResources()
+			return
+		}
 		st.bgPipe, bErr = dev.CreatePipeline(nil, gpu.PipelineDesc{
 			Label:       "tuck-stage-bg",
 			Vertex:      gpu.ShaderStage{Module: bgMod, EntryPoint: "vs_bg"},
@@ -546,6 +574,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			Targets: []gpu.ColorTargetState{{Format: dev.SurfaceFormat()}},
 		})
 		if bErr != nil {
+			st.releaseResources()
 			return
 		}
 		st.bgUBO, bErr = dev.CreateBuffer(nil, gpu.BufferDesc{
@@ -553,12 +582,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			Size:  48, // 3 x vec4<f32>
 		})
 		if bErr != nil {
+			st.releaseResources()
 			return
 		}
 		st.bgGroup, bErr = dev.CreateBindGroup(nil, st.bgLayout, []gpu.BindGroupEntry{
 			{Binding: 0, Buffer: st.bgUBO},
 		})
 		if bErr != nil {
+			st.releaseResources()
 			return
 		}
 
@@ -566,9 +597,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			{Binding: 0, Visibility: gpu.StageVertex | gpu.StageFragment, Type: gpu.BindingUniform},
 		})
 		if bErr != nil {
+			st.releaseResources()
 			return
 		}
-		whaleMod := gpu.MustCompileWGSL(whaleWGSL)
+		whaleMod, bErr := compileWGSL(whaleWGSL)
+		if bErr != nil {
+			st.releaseResources()
+			return
+		}
 		st.meshPipe, bErr = dev.CreatePipeline(nil, gpu.PipelineDesc{
 			Label:    "tuck-whale-mesh",
 			Vertex:   gpu.ShaderStage{Module: whaleMod, EntryPoint: "vs_main"},
@@ -595,18 +631,40 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			Targets: []gpu.ColorTargetState{{Format: dev.SurfaceFormat()}},
 		})
 		if bErr != nil {
+			st.releaseResources()
 			return
 		}
 
+		closePartial := func(vb, ib, ubo *gpu.Buffer) {
+			if ubo != nil {
+				_ = ubo.Close()
+			}
+			if ib != nil {
+				_ = ib.Close()
+			}
+			if vb != nil {
+				_ = vb.Close()
+			}
+		}
+
 		// Upload glTF whale + side-keycap meshes, tagging keycap subtree so it renders only in SceneSideChord.
-		var collect func(idx int, underKey bool)
-		collect = func(idx int, underKey bool) {
+		visiting := make([]bool, len(st.scene.Nodes))
+		var collect func(idx int, underKey bool, depth int)
+		collect = func(idx int, underKey bool, depth int) {
+			if idx < 0 || idx >= len(st.scene.Nodes) || depth > 128 || visiting[idx] {
+				return
+			}
+			visiting[idx] = true
+			defer func() { visiting[idx] = false }()
 			n := st.scene.Nodes[idx]
 			inKey := underKey || n.Name == "UpKey" || n.Name == "DownKey"
 			isEye := n.Name == "EyeL" || n.Name == "EyeR"
 			if n.MeshIndex >= 0 && n.MeshIndex < len(st.scene.Meshes) {
 				mesh := st.scene.Meshes[n.MeshIndex]
 				for pIdx, prim := range mesh.Primitives {
+					if len(prim.Vertices) == 0 || len(prim.Indices) == 0 {
+						continue
+					}
 					vb, err1 := dev.CreateBuffer(nil, gpu.BufferDesc{
 						Usage: gpu.UsageVertex,
 						Data:  packFloat32Slice(prim.Vertices),
@@ -620,12 +678,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 						Size:  44 * 4,
 					})
 					if err1 != nil || err2 != nil || err3 != nil {
+						closePartial(vb, ib, ubo)
 						continue
 					}
 					bg, err4 := dev.CreateBindGroup(nil, st.meshLayout, []gpu.BindGroupEntry{
 						{Binding: 0, Buffer: ubo},
 					})
 					if err4 != nil {
+						closePartial(vb, ib, ubo)
 						continue
 					}
 					mat := Material{BaseColor: [3]float32{1, 1, 1}, Roughness: 0.4}
@@ -648,15 +708,18 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 				}
 			}
 			for _, child := range n.Children {
-				collect(child, inKey)
+				collect(child, inKey, depth+1)
 			}
 		}
 		for _, rootIdx := range st.scene.RootNodes {
-			collect(rootIdx, false)
+			collect(rootIdx, false, 0)
 		}
 
 		// Upload procedural 3D props for Overview, MenuBar, Capture, KeepAwake.
 		for _, part := range loadSceneProps() {
+			if len(part.Prim.Vertices) == 0 || len(part.Prim.Indices) == 0 {
+				continue
+			}
 			vb, err1 := dev.CreateBuffer(nil, gpu.BufferDesc{
 				Usage: gpu.UsageVertex,
 				Data:  packFloat32Slice(part.Prim.Vertices),
@@ -670,12 +733,14 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 				Size:  44 * 4,
 			})
 			if err1 != nil || err2 != nil || err3 != nil {
+				closePartial(vb, ib, ubo)
 				continue
 			}
 			bg, err4 := dev.CreateBindGroup(nil, st.meshLayout, []gpu.BindGroupEntry{
 				{Binding: 0, Buffer: ubo},
 			})
 			if err4 != nil {
+				closePartial(vb, ib, ubo)
 				continue
 			}
 			st.props = append(st.props, gpuPropItem{

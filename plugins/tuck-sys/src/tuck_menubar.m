@@ -106,6 +106,33 @@ static inline NSNumber *tuckJSONBool(BOOL v) {
     return [NSNumber numberWithBool:v ? YES : NO];
 }
 
+static char *tuck_mb_strdup_nsstring(NSString *str, const char *fallback) {
+    const char *cstr = str ? [str UTF8String] : NULL;
+    if (!cstr) {
+        cstr = fallback ? fallback : "";
+    }
+    return strdup(cstr);
+}
+
+static BOOL tuckReadDoubleDefault(NSUserDefaults *ud, NSString *key, double *outVal) {
+    if (!ud || !key) return NO;
+    id obj = [ud objectForKey:key];
+    if (!obj || ![obj respondsToSelector:@selector(doubleValue)]) return NO;
+    double v = [obj doubleValue];
+    if (!isfinite(v)) return NO;
+    if (outVal) *outVal = v;
+    return YES;
+}
+
+static void tuckRunOnMainSyncIfAppRunning(dispatch_block_t block) {
+    if (!block) return;
+    if ([NSThread isMainThread]) {
+        block();
+    } else if (NSApp != nil) {
+        dispatch_sync(dispatch_get_main_queue(), block);
+    }
+}
+
 static void tuckEnsureMenuBarState(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -124,12 +151,15 @@ static void tuckPushMenuBarEvent(NSDictionary *ev) {
     if (!ev) return;
     tuckEnsureMenuBarState();
     [gTuckEventCond lock];
-    if (gTuckEventQueue.count >= kTuckMaxEventQueue) {
-        [gTuckEventQueue removeObjectAtIndex:0];
+    @try {
+        if (gTuckEventQueue.count >= kTuckMaxEventQueue) {
+            [gTuckEventQueue removeObjectAtIndex:0];
+        }
+        [gTuckEventQueue addObject:ev];
+        [gTuckEventCond signal];
+    } @finally {
+        [gTuckEventCond unlock];
     }
-    [gTuckEventQueue addObject:ev];
-    [gTuckEventCond signal];
-    [gTuckEventCond unlock];
 }
 
 static void tuckCurrentSeparatorAnchor(int *outX, int *outY, uint32_t *outDispID) {
@@ -192,17 +222,23 @@ static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
 @implementation TuckMenuBarButtonTarget
 - (void)onSeparatorClick:(id)sender {
     (void)sender;
-    atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
-    int ax = 0, ay = 32;
-    uint32_t disp = 0;
-    tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
-    tuckPushMenuBarEvent(@{
-        @"type": @"toggle",
-        @"source": @"click",
-        @"anchor_x": @(ax),
-        @"anchor_y": @(ay),
-        @"display_id": @(disp),
-    });
+    @autoreleasepool {
+        @try {
+            atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
+            int ax = 0, ay = 32;
+            uint32_t disp = 0;
+            tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
+            tuckPushMenuBarEvent(@{
+                @"type": @"toggle",
+                @"source": @"click",
+                @"anchor_x": @(ax),
+                @"anchor_y": @(ay),
+                @"display_id": @(disp),
+            });
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
 }
 @end
 
@@ -286,24 +322,30 @@ static void tuckHandleHoverMoveEvent(void) {
         int delayMs = atomic_load(&gTuckHoverDelayMs);
         if (delayMs < 100) delayMs = 250;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            if (token != gTuckHoverToken || !atomic_load(&gTuckMenuBarEnabled) || !atomic_load(&gTuckHiddenCollapsed)) {
-                return;
-            }
-            NSPoint nowLoc = [NSEvent mouseLocation];
-            if (gTuckSeparatorItem && gTuckSeparatorItem.button && gTuckSeparatorItem.button.window) {
-                NSRect curFrame = gTuckSeparatorItem.button.window.frame;
-                if (NSPointInRect(nowLoc, NSInsetRect(curFrame, -16, -6))) {
-                    atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
-                    int ax = 0, ay = 32;
-                    uint32_t disp = 0;
-                    tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
-                    tuckPushMenuBarEvent(@{
-                        @"type": @"show",
-                        @"source": @"hover",
-                        @"anchor_x": @(ax),
-                        @"anchor_y": @(ay),
-                        @"display_id": @(disp),
-                    });
+            @autoreleasepool {
+                @try {
+                    if (token != gTuckHoverToken || !atomic_load(&gTuckMenuBarEnabled) || !atomic_load(&gTuckHiddenCollapsed)) {
+                        return;
+                    }
+                    NSPoint nowLoc = [NSEvent mouseLocation];
+                    if (gTuckSeparatorItem && gTuckSeparatorItem.button && gTuckSeparatorItem.button.window) {
+                        NSRect curFrame = gTuckSeparatorItem.button.window.frame;
+                        if (NSPointInRect(nowLoc, NSInsetRect(curFrame, -16, -6))) {
+                            atomic_fetch_add(&gTuckMenuBarTriggerSeq, 1);
+                            int ax = 0, ay = 32;
+                            uint32_t disp = 0;
+                            tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
+                            tuckPushMenuBarEvent(@{
+                                @"type": @"show",
+                                @"source": @"hover",
+                                @"anchor_x": @(ax),
+                                @"anchor_y": @(ay),
+                                @"display_id": @(disp),
+                            });
+                        }
+                    }
+                } @catch (NSException *ex) {
+                    (void)ex;
                 }
             }
         });
@@ -389,18 +431,18 @@ static void tuckInstallTriggerMonitorsIfChanged(NSString *trigger) {
     if ([trigger isEqualToString:@"hover"]) {
         gTuckHoverGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *ev) {
             (void)ev;
-            tuckHandleHoverMoveEvent();
+            @try { tuckHandleHoverMoveEvent(); } @catch (NSException *ex) { (void)ex; }
         }];
         gTuckHoverLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *ev) {
-            tuckHandleHoverMoveEvent();
+            @try { tuckHandleHoverMoveEvent(); } @catch (NSException *ex) { (void)ex; }
             return ev;
         }];
     } else if ([trigger isEqualToString:@"scroll"]) {
         gTuckScrollGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^(NSEvent *ev) {
-            tuckHandleScrollEvent(ev);
+            @try { tuckHandleScrollEvent(ev); } @catch (NSException *ex) { (void)ex; }
         }];
         gTuckScrollLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent *(NSEvent *ev) {
-            tuckHandleScrollEvent(ev);
+            @try { tuckHandleScrollEvent(ev); } @catch (NSException *ex) { (void)ex; }
             return ev;
         }];
     }
@@ -410,10 +452,10 @@ static void tuckInstallAuxMonitorsOnce(void) {
     if (gTuckSysDragGlobalMonitor == nil) {
         NSEventMask dragMask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskFlagsChanged;
         gTuckSysDragGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:dragMask handler:^(NSEvent *ev) {
-            tuckHandleSysDragEvent(ev);
+            @try { tuckHandleSysDragEvent(ev); } @catch (NSException *ex) { (void)ex; }
         }];
         gTuckSysDragLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:dragMask handler:^NSEvent *(NSEvent *ev) {
-            tuckHandleSysDragEvent(ev);
+            @try { tuckHandleSysDragEvent(ev); } @catch (NSException *ex) { (void)ex; }
             return ev;
         }];
     }
@@ -422,10 +464,10 @@ static void tuckInstallAuxMonitorsOnce(void) {
         gTuckMouseWasInBar = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
         gTuckLeaveGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *ev) {
             (void)ev;
-            tuckHandleLeaveBarEvent();
+            @try { tuckHandleLeaveBarEvent(); } @catch (NSException *ex) { (void)ex; }
         }];
         gTuckLeaveLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *ev) {
-            tuckHandleLeaveBarEvent();
+            @try { tuckHandleLeaveBarEvent(); } @catch (NSException *ex) { (void)ex; }
             return ev;
         }];
     }
@@ -434,23 +476,31 @@ static void tuckInstallAuxMonitorsOnce(void) {
         NSNotificationCenter *wsNC = [[NSWorkspace sharedWorkspace] notificationCenter];
         gTuckObsLaunch = [wsNC addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
-            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_launch"});
+            @try { tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_launch"}); } @catch (NSException *ex) { (void)ex; }
         }];
         gTuckObsTerminate = [wsNC addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
-            [gTuckAXCacheLock lock];
-            gTuckAXCacheUpdatedAt = 0;
-            [gTuckAXCacheLock unlock];
-            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_terminate"});
+            @try {
+                [gTuckAXCacheLock lock];
+                gTuckAXCacheUpdatedAt = 0;
+                [gTuckAXCacheLock unlock];
+                tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_terminate"});
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }];
         gTuckObsSpace = [wsNC addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
-            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"space_change"});
+            @try { tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"space_change"}); } @catch (NSException *ex) { (void)ex; }
         }];
         gTuckObsScreen = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
-            tuckRefreshPrimaryScreenMetricsOnMain();
-            tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"screen_change"});
+            @try {
+                tuckRefreshPrimaryScreenMetricsOnMain();
+                tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"screen_change"});
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }];
     }
 }
@@ -462,46 +512,55 @@ static void tuckSanitizeSavedStatusItemPositions(void) {
     NSString *ahSepKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep";
     NSString *ahSpacerKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer";
 
-    NSNumber *sepPos = [ud objectForKey:sepKey];
-    NSNumber *spacerPos = [ud objectForKey:spacerKey];
-    NSNumber *ahSepPos = [ud objectForKey:ahSepKey];
-    NSNumber *ahSpacerPos = [ud objectForKey:ahSpacerKey];
+    double sepVal = 0.0, spacerVal = 0.0, ahSepVal = 0.0, ahSpacerVal = 0.0;
+    BOOL hasSep = tuckReadDoubleDefault(ud, sepKey, &sepVal);
+    BOOL hasSpacer = tuckReadDoubleDefault(ud, spacerKey, &spacerVal);
+    BOOL hasAHSep = tuckReadDoubleDefault(ud, ahSepKey, &ahSepVal);
+    BOOL hasAHSpacer = tuckReadDoubleDefault(ud, ahSpacerKey, &ahSpacerVal);
 
     // Valid preferred position order (larger = further LEFT):
     // trayItemPos < sepPos <= spacerPos <= ahSepPos <= ahSpacerPos.
     BOOL reset = NO;
-    if (sepPos != nil && spacerPos != nil && [spacerPos doubleValue] < [sepPos doubleValue]) {
+    if (([ud objectForKey:sepKey] != nil && !hasSep) ||
+        ([ud objectForKey:spacerKey] != nil && !hasSpacer) ||
+        ([ud objectForKey:ahSepKey] != nil && !hasAHSep) ||
+        ([ud objectForKey:ahSpacerKey] != nil && !hasAHSpacer)) {
         reset = YES;
     }
-    if (spacerPos != nil && ahSepPos != nil && [ahSepPos doubleValue] < [spacerPos doubleValue]) {
+    if (hasSep && hasSpacer && spacerVal < sepVal) {
         reset = YES;
     }
-    if (ahSepPos != nil && ahSpacerPos != nil && [ahSpacerPos doubleValue] < [ahSepPos doubleValue]) {
+    if (hasSpacer && hasAHSep && ahSepVal < spacerVal) {
+        reset = YES;
+    }
+    if (hasAHSep && hasAHSpacer && ahSpacerVal < ahSepVal) {
         reset = YES;
     }
 
     NSDictionary<NSString *, id> *all = [ud dictionaryRepresentation];
     BOOL hasTrayRightOfSep = NO;
     NSMutableArray<NSString *> *badTrayKeys = [NSMutableArray array];
-    double sepVal = sepPos ? [sepPos doubleValue] : 0.0;
-    double spacerVal = spacerPos ? [spacerPos doubleValue] : sepVal;
-    double guardPos = (sepPos != nil) ? sepVal : spacerVal;
+    double guardPos = hasSep ? sepVal : (hasSpacer ? spacerVal : 0.0);
 
-    for (NSString *k in all) {
+    for (id kObj in all) {
+        if (![kObj isKindOfClass:[NSString class]]) continue;
+        NSString *k = (NSString *)kObj;
         if ([k hasPrefix:@"NSStatusItem Preferred Position Item-"]) {
             id val = all[k];
             if ([val respondsToSelector:@selector(doubleValue)]) {
                 double v = [val doubleValue];
-                if (guardPos > 0.0 && v >= guardPos - 1.0) {
+                if (!isfinite(v)) {
                     [badTrayKeys addObject:k];
-                } else if (sepPos != nil && v < sepVal - 1.0) {
+                } else if (guardPos > 0.0 && v >= guardPos - 1.0) {
+                    [badTrayKeys addObject:k];
+                } else if (hasSep && v < sepVal - 1.0) {
                     hasTrayRightOfSep = YES;
                 }
             }
         }
     }
 
-    if (badTrayKeys.count > 0 || (sepPos != nil && !hasTrayRightOfSep)) {
+    if (badTrayKeys.count > 0 || (hasSep && !hasTrayRightOfSep)) {
         reset = YES;
     }
     for (NSString *k in badTrayKeys) {
@@ -586,12 +645,19 @@ uint64_t tuck_menubar_trigger_seq(void) {
 }
 
 void tuck_menubar_sanitize_positions(void) {
-    if ([NSThread isMainThread]) {
-        tuckSanitizeSavedStatusItemPositions();
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            @try {
+                tuckSanitizeSavedStatusItemPositions();
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+    };
+    if ([NSThread isMainThread] || NSApp == nil) {
+        work();
     } else {
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            tuckSanitizeSavedStatusItemPositions();
-        });
+        dispatch_sync(dispatch_get_main_queue(), work);
     }
 }
 
@@ -621,29 +687,38 @@ void tuck_menubar_wake_events(void) {
 
 char *tuck_menubar_wait_event_json(int32_t timeout_ms) {
     @autoreleasepool {
-        tuckEnsureMenuBarState();
-        [gTuckEventCond lock];
-        if (gTuckEventQueue.count == 0 && !atomic_load(&gTuckEventWakeFlag) && timeout_ms > 0) {
-            NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
-            [gTuckEventCond waitUntilDate:until];
-        }
-        NSDictionary *ev = nil;
-        if (gTuckEventQueue.count > 0) {
-            ev = gTuckEventQueue.firstObject;
-            [gTuckEventQueue removeObjectAtIndex:0];
-        }
-        atomic_store(&gTuckEventWakeFlag, false);
-        [gTuckEventCond unlock];
+        @try {
+            tuckEnsureMenuBarState();
+            if (timeout_ms > 60000) timeout_ms = 60000;
+            NSDictionary *ev = nil;
+            [gTuckEventCond lock];
+            @try {
+                if (gTuckEventQueue.count == 0 && !atomic_load(&gTuckEventWakeFlag) && timeout_ms > 0) {
+                    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
+                    [gTuckEventCond waitUntilDate:until];
+                }
+                if (gTuckEventQueue.count > 0) {
+                    ev = gTuckEventQueue.firstObject;
+                    [gTuckEventQueue removeObjectAtIndex:0];
+                }
+                atomic_store(&gTuckEventWakeFlag, false);
+            } @finally {
+                [gTuckEventCond unlock];
+            }
 
-        if (!ev) {
+            if (!ev) {
+                return strdup("");
+            }
+            NSData *data = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
+            if (!data) {
+                return strdup("");
+            }
+            NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            return tuck_mb_strdup_nsstring(str, "");
+        } @catch (NSException *ex) {
+            (void)ex;
             return strdup("");
         }
-        NSData *data = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
-        if (!data) {
-            return strdup("");
-        }
-        NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        return strdup(str ? str.UTF8String : "");
     }
 }
 
@@ -658,126 +733,140 @@ void tuck_menubar_set_controller_v2(
     int32_t hover_delay_ms,
     uint64_t generation
 ) {
-    NSString *styleStr = style ? [NSString stringWithUTF8String:style] : @"chevron";
-    NSString *triggerStr = trigger ? [NSString stringWithUTF8String:trigger] : @"click";
-    if (hover_delay_ms < 100) hover_delay_ms = 250;
-    if (hover_delay_ms > 1200) hover_delay_ms = 1200;
-    atomic_store(&gTuckHoverDelayMs, hover_delay_ms);
+    @autoreleasepool {
+        NSString *styleStr = (style ? [NSString stringWithUTF8String:style] : nil) ?: @"chevron";
+        NSString *triggerStr = (trigger ? [NSString stringWithUTF8String:trigger] : nil) ?: @"click";
+        if (hover_delay_ms < 100) hover_delay_ms = 250;
+        if (hover_delay_ms > 1200) hover_delay_ms = 1200;
+        atomic_store(&gTuckHoverDelayMs, hover_delay_ms);
 
-    dispatch_block_t work = ^{
-        if (NSApp == nil) {
-            return;
-        }
-        tuckEnsureMenuBarState();
-        tuckRefreshPrimaryScreenMetricsOnMain();
-        NSStatusBar *bar = [NSStatusBar systemStatusBar];
+        dispatch_block_t work = ^{
+            @autoreleasepool {
+                @try {
+                    if (NSApp == nil) {
+                        return;
+                    }
+                    tuckEnsureMenuBarState();
+                    tuckRefreshPrimaryScreenMetricsOnMain();
+                    NSStatusBar *bar = [NSStatusBar systemStatusBar];
 
-        if (!enabled) {
-            atomic_store(&gTuckMenuBarEnabled, false);
-            atomic_store(&gTuckHiddenCollapsed, false);
-            atomic_store(&gTuckAlwaysHiddenEnabled, false);
-            atomic_store(&gTuckAlwaysHiddenCollapsed, false);
-            tuckClearTriggerMonitors();
-            tuckClearAuxMonitors();
-            tuckClearWorkspaceObservers();
-            if (gTuckAHSpacerItem != nil) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
-            if (gTuckAHSeparatorItem != nil) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
-            if (gTuckSpacerItem != nil) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
-            if (gTuckSeparatorItem != nil) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
-            atomic_store(&gTuckSepWindowNumber, 0);
-            atomic_store(&gTuckSpacerWindowNumber, 0);
-            atomic_store(&gTuckAHSepWindowNumber, 0);
-            atomic_store(&gTuckAHSpacerWindowNumber, 0);
-            gTuckAppliedStyle = nil;
-            tuckPushMenuBarEvent(@{
-                @"type": @"applied",
-                @"generation": @(generation),
-                @"enabled": tuckJSONBool(NO),
-            });
-            return;
-        }
+                    if (!enabled) {
+                        atomic_store(&gTuckMenuBarEnabled, false);
+                        atomic_store(&gTuckHiddenCollapsed, false);
+                        atomic_store(&gTuckAlwaysHiddenEnabled, false);
+                        atomic_store(&gTuckAlwaysHiddenCollapsed, false);
+                        tuckClearTriggerMonitors();
+                        tuckClearAuxMonitors();
+                        tuckClearWorkspaceObservers();
+                        if (gTuckAHSpacerItem != nil) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
+                        if (gTuckAHSeparatorItem != nil) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
+                        if (gTuckSpacerItem != nil) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
+                        if (gTuckSeparatorItem != nil) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
+                        atomic_store(&gTuckSepWindowNumber, 0);
+                        atomic_store(&gTuckSpacerWindowNumber, 0);
+                        atomic_store(&gTuckAHSepWindowNumber, 0);
+                        atomic_store(&gTuckAHSpacerWindowNumber, 0);
+                        gTuckAppliedStyle = nil;
+                        tuckPushMenuBarEvent(@{
+                            @"type": @"applied",
+                            @"generation": @(generation),
+                            @"enabled": tuckJSONBool(NO),
+                        });
+                        return;
+                    }
 
-        BOOL newlyCreated = (gTuckSeparatorItem == nil || gTuckSpacerItem == nil);
-        if (newlyCreated) {
-            tuckSanitizeSavedStatusItemPositions();
-        }
-        tuckCreateStatusItems(bar, always_hidden_enabled != 0);
+                    BOOL newlyCreated = (gTuckSeparatorItem == nil || gTuckSpacerItem == nil);
+                    if (newlyCreated) {
+                        tuckSanitizeSavedStatusItemPositions();
+                    }
+                    tuckCreateStatusItems(bar, always_hidden_enabled != 0);
 
-        NSString *wantTitle = tuckSeparatorTitle(styleStr.UTF8String, hidden_collapsed, show_drag_markers);
-        if (![gTuckSeparatorItem.button.title isEqualToString:wantTitle]) {
-            gTuckSeparatorItem.button.title = wantTitle;
-        }
-        if (gTuckAppliedStyle == nil || ![gTuckAppliedStyle isEqualToString:styleStr]) {
-            gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-            gTuckAppliedStyle = [styleStr copy];
-        }
+                    NSString *wantTitle = tuckSeparatorTitle(styleStr.UTF8String, hidden_collapsed, show_drag_markers);
+                    if (gTuckSeparatorItem.button) {
+                        if (![gTuckSeparatorItem.button.title isEqualToString:wantTitle]) {
+                            gTuckSeparatorItem.button.title = wantTitle;
+                        }
+                        if (gTuckAppliedStyle == nil || ![gTuckAppliedStyle isEqualToString:styleStr]) {
+                            gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+                            gTuckAppliedStyle = [styleStr copy];
+                        }
+                    }
 
-        CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
-        if (fabs(gTuckSpacerItem.length - wantSpacerLen) > 0.5) {
-            gTuckSpacerItem.length = wantSpacerLen;
-        }
+                    CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
+                    if (gTuckSpacerItem && fabs(gTuckSpacerItem.length - wantSpacerLen) > 0.5) {
+                        gTuckSpacerItem.length = wantSpacerLen;
+                    }
 
-        if (always_hidden_enabled && gTuckAHSeparatorItem && gTuckAHSpacerItem) {
-            NSString *ahTitle = show_drag_markers ? @"⫴" : (always_hidden_collapsed ? @"" : @"·");
-            CGFloat ahSepLen = show_drag_markers ? 20.0 : (always_hidden_collapsed ? 0.0 : 14.0);
-            CGFloat ahSpacerLen = (always_hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
-            if (![gTuckAHSeparatorItem.button.title isEqualToString:ahTitle]) {
-                gTuckAHSeparatorItem.button.title = ahTitle;
-                gTuckAHSeparatorItem.button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+                    if (always_hidden_enabled && gTuckAHSeparatorItem && gTuckAHSpacerItem) {
+                        NSString *ahTitle = show_drag_markers ? @"⫴" : (always_hidden_collapsed ? @"" : @"·");
+                        CGFloat ahSepLen = show_drag_markers ? 20.0 : (always_hidden_collapsed ? 0.0 : 14.0);
+                        CGFloat ahSpacerLen = (always_hidden_collapsed && !show_drag_markers) ? 10000.0 : 0.0;
+                        if (gTuckAHSeparatorItem.button && ![gTuckAHSeparatorItem.button.title isEqualToString:ahTitle]) {
+                            gTuckAHSeparatorItem.button.title = ahTitle;
+                            gTuckAHSeparatorItem.button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+                        }
+                        if (fabs(gTuckAHSeparatorItem.length - ahSepLen) > 0.5) {
+                            gTuckAHSeparatorItem.length = ahSepLen;
+                        }
+                        if (fabs(gTuckAHSpacerItem.length - ahSpacerLen) > 0.5) {
+                            gTuckAHSpacerItem.length = ahSpacerLen;
+                        }
+                    }
+
+                    // Verify physical order: spacer MUST sit to the LEFT of separator.
+                    NSWindow *sepWin = gTuckSeparatorItem.button.window;
+                    NSWindow *spacerWin = gTuckSpacerItem.button.window;
+                    if (sepWin != nil && spacerWin != nil) {
+                        CGFloat sepMinX = NSMinX(sepWin.frame);
+                        CGFloat spacerMinX = NSMinX(spacerWin.frame);
+                        if (spacerMinX > sepMinX + 2.0) {
+                            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator"];
+                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
+                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
+                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
+                            if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
+                            if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
+                            if (gTuckSpacerItem) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
+                            if (gTuckSeparatorItem) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
+                            tuckCreateStatusItems(bar, always_hidden_enabled != 0);
+                            if (gTuckSeparatorItem.button) {
+                                gTuckSeparatorItem.button.title = wantTitle;
+                                gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+                            }
+                            if (gTuckSpacerItem) {
+                                gTuckSpacerItem.length = wantSpacerLen;
+                            }
+                        }
+                    }
+
+                    tuckUpdateStatusItemWindowNumbers();
+                    atomic_store(&gTuckMenuBarEnabled, true);
+                    atomic_store(&gTuckHiddenCollapsed, hidden_collapsed != 0);
+                    atomic_store(&gTuckAlwaysHiddenEnabled, always_hidden_enabled != 0);
+                    atomic_store(&gTuckAlwaysHiddenCollapsed, always_hidden_collapsed != 0);
+                    if (hidden_collapsed) {
+                        gTuckHoverArmed = YES;
+                    }
+                    tuckInstallTriggerMonitorsIfChanged(triggerStr);
+                    tuckInstallAuxMonitorsOnce();
+
+                    tuckPushMenuBarEvent(@{
+                        @"type": @"applied",
+                        @"generation": @(generation),
+                        @"enabled": tuckJSONBool(YES),
+                    });
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
             }
-            if (fabs(gTuckAHSeparatorItem.length - ahSepLen) > 0.5) {
-                gTuckAHSeparatorItem.length = ahSepLen;
-            }
-            if (fabs(gTuckAHSpacerItem.length - ahSpacerLen) > 0.5) {
-                gTuckAHSpacerItem.length = ahSpacerLen;
-            }
+        };
+
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
         }
-
-        // Verify physical order: spacer MUST sit to the LEFT of separator.
-        NSWindow *sepWin = gTuckSeparatorItem.button.window;
-        NSWindow *spacerWin = gTuckSpacerItem.button.window;
-        if (sepWin != nil && spacerWin != nil) {
-            CGFloat sepMinX = NSMinX(sepWin.frame);
-            CGFloat spacerMinX = NSMinX(spacerWin.frame);
-            if (spacerMinX > sepMinX + 2.0) {
-                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator"];
-                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
-                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
-                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
-                if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
-                if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
-                [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil;
-                [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil;
-                tuckCreateStatusItems(bar, always_hidden_enabled != 0);
-                gTuckSeparatorItem.button.title = wantTitle;
-                gTuckSeparatorItem.button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-                gTuckSpacerItem.length = wantSpacerLen;
-            }
-        }
-
-        tuckUpdateStatusItemWindowNumbers();
-        atomic_store(&gTuckMenuBarEnabled, true);
-        atomic_store(&gTuckHiddenCollapsed, hidden_collapsed != 0);
-        atomic_store(&gTuckAlwaysHiddenEnabled, always_hidden_enabled != 0);
-        atomic_store(&gTuckAlwaysHiddenCollapsed, always_hidden_collapsed != 0);
-        if (hidden_collapsed) {
-            gTuckHoverArmed = YES;
-        }
-        tuckInstallTriggerMonitorsIfChanged(triggerStr);
-        tuckInstallAuxMonitorsOnce();
-
-        tuckPushMenuBarEvent(@{
-            @"type": @"applied",
-            @"generation": @(generation),
-            @"enabled": tuckJSONBool(YES),
-        });
-    };
-
-    if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
     }
 }
 
@@ -842,27 +931,51 @@ static NSData *tuckEncodeVisibleCGImagePNG(CGImageRef cg) {
     if (!cg) return nil;
     size_t w = CGImageGetWidth(cg);
     size_t h = CGImageGetHeight(cg);
-    if (w < 4 || h < 4) return nil;
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
-    if (!rep) return nil;
-    if (rep.bitmapData && rep.samplesPerPixel >= 4) {
-        const uint8_t *px = rep.bitmapData;
-        NSInteger bpr = rep.bytesPerRow;
-        NSInteger spp = rep.samplesPerPixel;
-        size_t nonZero = 0;
-        for (size_t y = 0; y < h && nonZero < 10; y++) {
-            const uint8_t *row = px + y * (size_t)bpr;
-            for (size_t x = 0; x < w; x++) {
-                if (row[x * (size_t)spp + 3] > 12) {
-                    nonZero++;
-                    if (nonZero >= 10) break;
-                }
+    if (w < 4 || h < 4 || w > 2048 || h > 2048) return nil;
+
+    // Normalize any CGImage (including 10-bit/16-bit/float16 HDR or planar bitmaps) into a
+    // canonical 8-bit RGBA sRGB buffer so alpha inspection can never read out of bounds.
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) return nil;
+    size_t bpr = w * 4;
+    uint8_t *buf = (uint8_t *)calloc(h, bpr);
+    if (!buf) {
+        CGColorSpaceRelease(cs);
+        return nil;
+    }
+    CGContextRef bctx = CGBitmapContextCreate(
+        buf, w, h, 8, bpr, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(cs);
+    if (!bctx) {
+        free(buf);
+        return nil;
+    }
+    CGContextDrawImage(bctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
+
+    size_t nonZero = 0;
+    for (size_t y = 0; y < h && nonZero < 10; y++) {
+        const uint8_t *row = buf + y * bpr;
+        for (size_t x = 0; x < w; x++) {
+            if (row[x * 4 + 3] > 12) {
+                nonZero++;
+                if (nonZero >= 10) break;
             }
         }
-        if (nonZero < 10) {
-            return nil;
-        }
     }
+    if (nonZero < 10) {
+        CGContextRelease(bctx);
+        free(buf);
+        return nil;
+    }
+    CGImageRef normCG = CGBitmapContextCreateImage(bctx);
+    CGContextRelease(bctx);
+    free(buf);
+    if (!normCG) return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:normCG];
+    CGImageRelease(normCG);
+    if (!rep) return nil;
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 
@@ -874,6 +987,12 @@ static NSString *tuckEncodePNGToBase64(NSBitmapImageRep *rep) {
 }
 
 static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CGFloat heightPt, NSString *badgeText) {
+    if (!symbolName || symbolName.length == 0) return @"";
+    if (!isfinite(widthPt) || widthPt < 16.0) widthPt = 28.0;
+    if (!isfinite(heightPt) || heightPt < 16.0) heightPt = 28.0;
+    if (widthPt > 256.0) widthPt = 256.0;
+    if (heightPt > 256.0) heightPt = 256.0;
+
     if (@available(macOS 11.0, *)) {
         NSImage *sym = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
         if (!sym) return @"";
@@ -898,43 +1017,51 @@ static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CG
                         bitsPerPixel:0];
         if (!rep) return @"";
         rep.size = NSMakeSize(widthPt, heightPt);
+        NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        if (!gc) return @"";
         [NSGraphicsContext saveGraphicsState];
-        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
-        [[NSColor clearColor] setFill];
-        NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
+        @try {
+            [NSGraphicsContext setCurrentContext:gc];
+            [[NSColor clearColor] setFill];
+            NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
 
-        NSSize iconSz = sym.size;
-        CGFloat scale = fmin(20.5 / fmax(1.0, iconSz.width), 19.5 / fmax(1.0, iconSz.height));
-        CGFloat dw = iconSz.width * scale;
-        CGFloat dh = iconSz.height * scale;
-        CGFloat dx = badgeText.length > 0 ? 6.0 : (widthPt - dw) * 0.5;
-        CGFloat dy = (heightPt - dh) * 0.5;
-        [sym drawInRect:NSMakeRect(dx, dy, dw, dh) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:0.96];
+            NSSize iconSz = sym.size;
+            CGFloat iw = isfinite(iconSz.width) ? fmax(1.0, iconSz.width) : 18.0;
+            CGFloat ih = isfinite(iconSz.height) ? fmax(1.0, iconSz.height) : 18.0;
+            CGFloat scale = fmin(20.5 / iw, 19.5 / ih);
+            CGFloat dw = iw * scale;
+            CGFloat dh = ih * scale;
+            CGFloat dx = badgeText.length > 0 ? 6.0 : (widthPt - dw) * 0.5;
+            CGFloat dy = (heightPt - dh) * 0.5;
+            [sym drawInRect:NSMakeRect(dx, dy, dw, dh) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:0.96];
 
-        if (rep.bitmapData && rep.samplesPerPixel >= 4) {
-            uint8_t *px = rep.bitmapData;
-            NSInteger bpr = rep.bytesPerRow;
-            NSInteger spp = rep.samplesPerPixel;
-            for (NSInteger y = 0; y < ph; y++) {
-                uint8_t *row = px + (size_t)y * (size_t)bpr;
-                for (NSInteger x = 0; x < pw; x++) {
-                    uint8_t a = row[(size_t)x * (size_t)spp + 3];
-                    if (a > 0) {
-                        row[(size_t)x * (size_t)spp + 0] = a;
-                        row[(size_t)x * (size_t)spp + 1] = a;
-                        row[(size_t)x * (size_t)spp + 2] = a;
+            if (rep.bitmapData && !rep.isPlanar && rep.bitsPerSample == 8 && rep.samplesPerPixel >= 4 &&
+                rep.pixelsWide >= pw && rep.pixelsHigh >= ph && rep.bytesPerRow >= pw * rep.samplesPerPixel) {
+                uint8_t *px = rep.bitmapData;
+                NSInteger bpr = rep.bytesPerRow;
+                NSInteger spp = rep.samplesPerPixel;
+                for (NSInteger y = 0; y < ph; y++) {
+                    uint8_t *row = px + (size_t)y * (size_t)bpr;
+                    for (NSInteger x = 0; x < pw; x++) {
+                        uint8_t a = row[(size_t)x * (size_t)spp + 3];
+                        if (a > 0) {
+                            row[(size_t)x * (size_t)spp + 0] = a;
+                            row[(size_t)x * (size_t)spp + 1] = a;
+                            row[(size_t)x * (size_t)spp + 2] = a;
+                        }
                     }
                 }
             }
+            if (badgeText.length > 0) {
+                NSDictionary *attrs = @{
+                    NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                };
+                [badgeText drawAtPoint:NSMakePoint(dx + dw + 4.0, (heightPt - 16.0) * 0.5) withAttributes:attrs];
+            }
+        } @finally {
+            [NSGraphicsContext restoreGraphicsState];
         }
-        if (badgeText.length > 0) {
-            NSDictionary *attrs = @{
-                NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
-                NSForegroundColorAttributeName: [NSColor whiteColor],
-            };
-            [badgeText drawAtPoint:NSMakePoint(dx + dw + 4.0, (heightPt - 16.0) * 0.5) withAttributes:attrs];
-        }
-        [NSGraphicsContext restoreGraphicsState];
         return tuckEncodePNGToBase64(rep);
     }
     return @"";
@@ -942,6 +1069,11 @@ static NSString *tuckRenderSFSymbolPNG(NSString *symbolName, CGFloat widthPt, CG
 
 static NSString *tuckRenderAppIconPNG(NSImage *appIcon, CGFloat widthPt, CGFloat heightPt, NSString *badgeText) {
     if (!appIcon) return @"";
+    if (!isfinite(widthPt) || widthPt < 16.0) widthPt = 28.0;
+    if (!isfinite(heightPt) || heightPt < 16.0) heightPt = 28.0;
+    if (widthPt > 256.0) widthPt = 256.0;
+    if (heightPt > 256.0) heightPt = 256.0;
+
     NSInteger pw = (NSInteger)fmax(56, round(widthPt * 2.0));
     NSInteger ph = (NSInteger)fmax(56, round(heightPt * 2.0));
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
@@ -957,27 +1089,32 @@ static NSString *tuckRenderAppIconPNG(NSImage *appIcon, CGFloat widthPt, CGFloat
                     bitsPerPixel:0];
     if (!rep) return @"";
     rep.size = NSMakeSize(widthPt, heightPt);
+    NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (!gc) return @"";
     [NSGraphicsContext saveGraphicsState];
-    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
-    [[NSColor clearColor] setFill];
-    NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
+    @try {
+        [NSGraphicsContext setCurrentContext:gc];
+        [[NSColor clearColor] setFill];
+        NSRectFill(NSMakeRect(0, 0, widthPt, heightPt));
 
-    CGFloat side = 20.0;
-    NSDictionary *badgeAttrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor whiteColor],
-    };
-    CGFloat badgeW = badgeText.length > 0 ? [badgeText sizeWithAttributes:badgeAttrs].width : 0.0;
-    CGFloat totalW = side + (badgeText.length > 0 ? (4.0 + badgeW) : 0.0);
-    CGFloat dx = (widthPt - totalW) * 0.5;
-    CGFloat dy = (heightPt - side) * 0.5;
-    [appIcon drawInRect:NSMakeRect(dx, dy, side, side) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:0.98];
+        CGFloat side = 20.0;
+        NSDictionary *badgeAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor whiteColor],
+        };
+        CGFloat badgeW = badgeText.length > 0 ? [badgeText sizeWithAttributes:badgeAttrs].width : 0.0;
+        CGFloat totalW = side + (badgeText.length > 0 ? (4.0 + badgeW) : 0.0);
+        CGFloat dx = (widthPt - totalW) * 0.5;
+        CGFloat dy = (heightPt - side) * 0.5;
+        [appIcon drawInRect:NSMakeRect(dx, dy, side, side) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:0.98];
 
-    if (badgeText.length > 0) {
-        NSSize bSz = [badgeText sizeWithAttributes:badgeAttrs];
-        [badgeText drawAtPoint:NSMakePoint(dx + side + 4.0, (heightPt - bSz.height) * 0.5) withAttributes:badgeAttrs];
+        if (badgeText.length > 0) {
+            NSSize bSz = [badgeText sizeWithAttributes:badgeAttrs];
+            [badgeText drawAtPoint:NSMakePoint(dx + side + 4.0, (heightPt - bSz.height) * 0.5) withAttributes:badgeAttrs];
+        }
+    } @finally {
+        [NSGraphicsContext restoreGraphicsState];
     }
-    [NSGraphicsContext restoreGraphicsState];
     return tuckEncodePNGToBase64(rep);
 }
 
@@ -1153,20 +1290,30 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
 
     int activeSepDispIdx = -1;
     NSArray *arr = (__bridge NSArray *)list;
-    for (NSDictionary *win in arr) {
-        NSNumber *layerNum = win[(id)kCGWindowLayer];
-        if (!layerNum || [layerNum intValue] != statusLayer) continue;
+    for (id winObj in arr) {
+        if (![winObj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *win = (NSDictionary *)winObj;
+        id layerObj = win[(id)kCGWindowLayer];
+        if (![layerObj isKindOfClass:[NSNumber class]] || [(NSNumber *)layerObj intValue] != statusLayer) continue;
 
-        NSDictionary *boundsDict = win[(id)kCGWindowBounds];
+        id boundsObj = win[(id)kCGWindowBounds];
         CGRect rect = CGRectZero;
-        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+        if (![boundsObj isKindOfClass:[NSDictionary class]] ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &rect)) continue;
+        if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
+            !isfinite(rect.size.width) || !isfinite(rect.size.height)) continue;
         if (rect.size.height < 18.0 || rect.size.height > 44.0) continue;
 
-        CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
-        pid_t ownerPID = (pid_t)[win[(id)kCGWindowOwnerPID] intValue];
-        NSString *title = win[(id)kCGWindowName] ?: @"";
-        NSString *ownerName = win[(id)kCGWindowOwnerName] ?: @"";
-        BOOL winOnScreen = [win[(id)kCGWindowIsOnscreen] boolValue];
+        id widObj = win[(id)kCGWindowNumber];
+        id pidObj = win[(id)kCGWindowOwnerPID];
+        id titleObj = win[(id)kCGWindowName];
+        id ownerObj = win[(id)kCGWindowOwnerName];
+        id onScrObj = win[(id)kCGWindowIsOnscreen];
+        CGWindowID wid = [widObj isKindOfClass:[NSNumber class]] ? (CGWindowID)[(NSNumber *)widObj unsignedIntValue] : 0;
+        pid_t ownerPID = [pidObj isKindOfClass:[NSNumber class]] ? (pid_t)[(NSNumber *)pidObj intValue] : 0;
+        NSString *title = [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"";
+        NSString *ownerName = [ownerObj isKindOfClass:[NSString class]] ? (NSString *)ownerObj : @"";
+        BOOL winOnScreen = [onScrObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)onScrObj boolValue] : NO;
 
         NSDictionary *rec = @{
             @"wid": @(wid),
@@ -1504,13 +1651,18 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
 
 char *tuck_menubar_probe_geometry_json(void) {
     @autoreleasepool {
-        NSDictionary *env = tuckCollectGeometrySnapshotDict();
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:env options:0 error:nil];
-        if (!jsonData) {
+        @try {
+            NSDictionary *env = tuckCollectGeometrySnapshotDict();
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:env options:0 error:nil];
+            if (!jsonData) {
+                return strdup("{\"screen_capture_access\":false,\"accessibility_trusted\":false,\"items\":[]}");
+            }
+            NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            return tuck_mb_strdup_nsstring(str, "{\"items\":[]}");
+        } @catch (NSException *ex) {
+            (void)ex;
             return strdup("{\"screen_capture_access\":false,\"accessibility_trusted\":false,\"items\":[]}");
         }
-        NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        return strdup(str ? str.UTF8String : "{\"items\":[]}");
     }
 }
 
@@ -1520,129 +1672,178 @@ char *tuck_menubar_probe_geometry_json(void) {
 
 char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
     @autoreleasepool {
-        tuckEnsureMenuBarState();
-        if (!AXIsProcessTrusted()) {
+        @try {
+            tuckEnsureMenuBarState();
+            if (!AXIsProcessTrusted()) {
+                return strdup("{\"trusted\":false,\"identities\":{}}");
+            }
+            if (timeout_ms < 100) timeout_ms = 350;
+            if (timeout_ms > 2000) timeout_ms = 2000;
+
+            CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+            double budgetSec = (double)timeout_ms / 1000.0;
+
+            NSMutableArray<NSDictionary *> *axItems = [NSMutableArray array];
+            NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+            for (NSRunningApplication *app in apps) {
+                if (CFAbsoluteTimeGetCurrent() - start >= budgetSec) {
+                    break;
+                }
+                if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
+                AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
+                if (!appEl) continue;
+                AXUIElementSetMessagingTimeout(appEl, 0.04f);
+
+                CFTypeRef extras = NULL;
+                if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras) == kAXErrorSuccess && extras) {
+                    if (CFGetTypeID(extras) == AXUIElementGetTypeID()) {
+                        AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.04f);
+                        CFTypeRef children = NULL;
+                        if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+                            if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+                                NSArray *arr = (__bridge NSArray *)children;
+                                for (id child in arr) {
+                                    CFTypeRef childCF = (__bridge CFTypeRef)child;
+                                    if (!childCF || CFGetTypeID(childCF) != AXUIElementGetTypeID()) continue;
+                                    AXUIElementRef cEl = (AXUIElementRef)childCF;
+                                    AXUIElementSetMessagingTimeout(cEl, 0.05f);
+                                    CFTypeRef posVal = NULL, sizeVal = NULL, titleVal = NULL, descVal = NULL;
+                                    AXUIElementCopyAttributeValue(cEl, kAXPositionAttribute, &posVal);
+                                    AXUIElementCopyAttributeValue(cEl, kAXSizeAttribute, &sizeVal);
+                                    AXUIElementCopyAttributeValue(cEl, kAXTitleAttribute, &titleVal);
+                                    AXUIElementCopyAttributeValue(cEl, kAXDescriptionAttribute, &descVal);
+                                    CGPoint pt = CGPointZero;
+                                    CGSize sz = CGSizeZero;
+                                    if (posVal) {
+                                        if (CFGetTypeID(posVal) == AXValueGetTypeID()) {
+                                            AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pt);
+                                        }
+                                        CFRelease(posVal);
+                                    }
+                                    if (sizeVal) {
+                                        if (CFGetTypeID(sizeVal) == AXValueGetTypeID()) {
+                                            AXValueGetValue((AXValueRef)sizeVal, kAXValueCGSizeType, &sz);
+                                        }
+                                        CFRelease(sizeVal);
+                                    }
+                                    NSString *t = @"";
+                                    if (titleVal) {
+                                        if (CFGetTypeID(titleVal) == CFStringGetTypeID()) {
+                                            t = (__bridge_transfer NSString *)titleVal;
+                                        } else {
+                                            CFRelease(titleVal);
+                                        }
+                                    }
+                                    NSString *d = @"";
+                                    if (descVal) {
+                                        if (CFGetTypeID(descVal) == CFStringGetTypeID()) {
+                                            d = (__bridge_transfer NSString *)descVal;
+                                        } else {
+                                            CFRelease(descVal);
+                                        }
+                                    }
+                                    if (!isfinite(pt.x) || !isfinite(pt.y) || !isfinite(sz.width) || !isfinite(sz.height)) continue;
+                                    if (sz.width < 4 || sz.width > 500) continue;
+                                    [axItems addObject:@{
+                                        @"app_name": app.localizedName ?: @"",
+                                        @"bundle_id": app.bundleIdentifier ?: @"",
+                                        @"pid": @(app.processIdentifier),
+                                        @"x": @((int)round(pt.x)),
+                                        @"y": @((int)round(pt.y)),
+                                        @"w": @((int)round(sz.width)),
+                                        @"title": t ?: @"",
+                                        @"desc": d ?: @"",
+                                    }];
+                                }
+                            }
+                            CFRelease(children);
+                        }
+                    }
+                    CFRelease(extras);
+                }
+                CFRelease(appEl);
+            }
+
+            // Match AX items against current CG status windows by stable row + center X.
+            CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+            NSMutableDictionary<NSString *, NSDictionary *> *outMap = [NSMutableDictionary dictionary];
+            if (list) {
+                @try {
+                    int32_t statusLayer = CGWindowLevelForKey(kCGStatusWindowLevelKey);
+                    NSMutableSet<NSNumber *> *usedAX = [NSMutableSet set];
+                    NSMutableDictionary<NSNumber *, NSDictionary *> *freshCache = [NSMutableDictionary dictionary];
+
+                    NSArray *wins = (__bridge NSArray *)list;
+                    for (id winObj in wins) {
+                        if (![winObj isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *win = (NSDictionary *)winObj;
+                        id layerObj = win[(id)kCGWindowLayer];
+                        if (![layerObj isKindOfClass:[NSNumber class]] || [(NSNumber *)layerObj intValue] != statusLayer) continue;
+                        id boundsObj = win[(id)kCGWindowBounds];
+                        CGRect rect = CGRectZero;
+                        if (![boundsObj isKindOfClass:[NSDictionary class]] ||
+                            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &rect)) continue;
+                        if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
+                            !isfinite(rect.size.width) || !isfinite(rect.size.height)) continue;
+                        if (rect.size.height < 18.0 || rect.size.height > 44.0 || rect.size.width < 12.0 || rect.size.width > 460.0) continue;
+
+                        id widObj = win[(id)kCGWindowNumber];
+                        if (![widObj isKindOfClass:[NSNumber class]]) continue;
+                        CGWindowID wid = (CGWindowID)[(NSNumber *)widObj unsignedIntValue];
+                        int cx = (int)llround(rect.origin.x + rect.size.width / 2.0);
+                        int wy = (int)llround(rect.origin.y);
+
+                        NSDictionary *matched = nil;
+                        NSInteger bestIdx = -1;
+                        int bestDist = 14;
+                        for (NSUInteger i = 0; i < axItems.count; i++) {
+                            if ([usedAX containsObject:@(i)]) continue;
+                            NSDictionary *ax = axItems[i];
+                            if (abs([ax[@"y"] intValue] - wy) > 14) continue;
+                            int axCenterX = [ax[@"x"] intValue] + [ax[@"w"] intValue] / 2;
+                            int dist = abs(axCenterX - cx);
+                            if (dist <= bestDist) {
+                                bestDist = dist;
+                                matched = ax;
+                                bestIdx = (NSInteger)i;
+                            }
+                        }
+                        if (bestIdx >= 0 && matched) {
+                            [usedAX addObject:@(bestIdx)];
+                            freshCache[@(wid)] = matched;
+                            outMap[[NSString stringWithFormat:@"%u", wid]] = matched;
+                        }
+                    }
+
+                    [gTuckAXCacheLock lock];
+                    @try {
+                        // Merge into cache (preserve recent entries for off-screen windows whose AX center wasn't on-screen).
+                        if (CFAbsoluteTimeGetCurrent() - gTuckAXCacheUpdatedAt > kTuckAXCacheTTL) {
+                            [gTuckAXByWID removeAllObjects];
+                        }
+                        [gTuckAXByWID addEntriesFromDictionary:freshCache];
+                        gTuckAXCacheUpdatedAt = CFAbsoluteTimeGetCurrent();
+                    } @finally {
+                        [gTuckAXCacheLock unlock];
+                    }
+                } @finally {
+                    CFRelease(list);
+                }
+            }
+
+            NSDictionary *resp = @{
+                @"trusted": tuckJSONBool(YES),
+                @"elapsed_ms": @((int)llround((CFAbsoluteTimeGetCurrent() - start) * 1000.0)),
+                @"identities": outMap,
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            if (!jsonData) return strdup("{\"trusted\":true,\"identities\":{}}");
+            NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            return tuck_mb_strdup_nsstring(str, "{\"trusted\":true,\"identities\":{}}");
+        } @catch (NSException *ex) {
+            (void)ex;
             return strdup("{\"trusted\":false,\"identities\":{}}");
         }
-        if (timeout_ms < 100) timeout_ms = 350;
-        if (timeout_ms > 2000) timeout_ms = 2000;
-
-        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-        double budgetSec = (double)timeout_ms / 1000.0;
-
-        NSMutableArray<NSDictionary *> *axItems = [NSMutableArray array];
-        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
-        for (NSRunningApplication *app in apps) {
-            if (CFAbsoluteTimeGetCurrent() - start >= budgetSec) {
-                break;
-            }
-            if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
-            AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
-            if (!appEl) continue;
-            AXUIElementSetMessagingTimeout(appEl, 0.04f);
-
-            CFTypeRef extras = NULL;
-            if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras) == kAXErrorSuccess && extras) {
-                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.04f);
-                CFTypeRef children = NULL;
-                if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
-                    NSArray *arr = (__bridge NSArray *)children;
-                    for (id child in arr) {
-                        AXUIElementRef cEl = (__bridge AXUIElementRef)child;
-                        AXUIElementSetMessagingTimeout(cEl, 0.05f);
-                        CFTypeRef posVal = NULL, sizeVal = NULL, titleVal = NULL, descVal = NULL;
-                        AXUIElementCopyAttributeValue(cEl, kAXPositionAttribute, &posVal);
-                        AXUIElementCopyAttributeValue(cEl, kAXSizeAttribute, &sizeVal);
-                        AXUIElementCopyAttributeValue(cEl, kAXTitleAttribute, &titleVal);
-                        AXUIElementCopyAttributeValue(cEl, kAXDescriptionAttribute, &descVal);
-                        CGPoint pt = CGPointZero;
-                        CGSize sz = CGSizeZero;
-                        if (posVal) { AXValueGetValue(posVal, kAXValueCGPointType, &pt); CFRelease(posVal); }
-                        if (sizeVal) { AXValueGetValue(sizeVal, kAXValueCGSizeType, &sz); CFRelease(sizeVal); }
-                        NSString *t = titleVal ? (__bridge_transfer NSString *)titleVal : @"";
-                        NSString *d = descVal ? (__bridge_transfer NSString *)descVal : @"";
-                        if (sz.width < 4 || sz.width > 500) continue;
-                        [axItems addObject:@{
-                            @"app_name": app.localizedName ?: @"",
-                            @"bundle_id": app.bundleIdentifier ?: @"",
-                            @"pid": @(app.processIdentifier),
-                            @"x": @((int)round(pt.x)),
-                            @"y": @((int)round(pt.y)),
-                            @"w": @((int)round(sz.width)),
-                            @"title": t ?: @"",
-                            @"desc": d ?: @"",
-                        }];
-                    }
-                    CFRelease(children);
-                }
-                CFRelease(extras);
-            }
-            CFRelease(appEl);
-        }
-
-        // Match AX items against current CG status windows by stable row + center X.
-        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
-        NSMutableDictionary<NSString *, NSDictionary *> *outMap = [NSMutableDictionary dictionary];
-        if (list) {
-            int32_t statusLayer = CGWindowLevelForKey(kCGStatusWindowLevelKey);
-            NSMutableSet<NSNumber *> *usedAX = [NSMutableSet set];
-            NSMutableDictionary<NSNumber *, NSDictionary *> *freshCache = [NSMutableDictionary dictionary];
-
-            NSArray *wins = (__bridge NSArray *)list;
-            for (NSDictionary *win in wins) {
-                NSNumber *layerNum = win[(id)kCGWindowLayer];
-                if (!layerNum || [layerNum intValue] != statusLayer) continue;
-                NSDictionary *boundsDict = win[(id)kCGWindowBounds];
-                CGRect rect = CGRectZero;
-                if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
-                if (rect.size.height < 18.0 || rect.size.height > 44.0 || rect.size.width < 12.0 || rect.size.width > 460.0) continue;
-
-                CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
-                int cx = (int)llround(rect.origin.x + rect.size.width / 2.0);
-                int wy = (int)llround(rect.origin.y);
-
-                NSDictionary *matched = nil;
-                NSInteger bestIdx = -1;
-                int bestDist = 14;
-                for (NSUInteger i = 0; i < axItems.count; i++) {
-                    if ([usedAX containsObject:@(i)]) continue;
-                    NSDictionary *ax = axItems[i];
-                    if (abs([ax[@"y"] intValue] - wy) > 14) continue;
-                    int axCenterX = [ax[@"x"] intValue] + [ax[@"w"] intValue] / 2;
-                    int dist = abs(axCenterX - cx);
-                    if (dist <= bestDist) {
-                        bestDist = dist;
-                        matched = ax;
-                        bestIdx = (NSInteger)i;
-                    }
-                }
-                if (bestIdx >= 0 && matched) {
-                    [usedAX addObject:@(bestIdx)];
-                    freshCache[@(wid)] = matched;
-                    outMap[[NSString stringWithFormat:@"%u", wid]] = matched;
-                }
-            }
-            CFRelease(list);
-
-            [gTuckAXCacheLock lock];
-            // Merge into cache (preserve recent entries for off-screen windows whose AX center wasn't on-screen).
-            if (CFAbsoluteTimeGetCurrent() - gTuckAXCacheUpdatedAt > kTuckAXCacheTTL) {
-                [gTuckAXByWID removeAllObjects];
-            }
-            [gTuckAXByWID addEntriesFromDictionary:freshCache];
-            gTuckAXCacheUpdatedAt = CFAbsoluteTimeGetCurrent();
-            [gTuckAXCacheLock unlock];
-        }
-
-        NSDictionary *resp = @{
-            @"trusted": tuckJSONBool(YES),
-            @"elapsed_ms": @((int)llround((CFAbsoluteTimeGetCurrent() - start) * 1000.0)),
-            @"identities": outMap,
-        };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
-        if (!jsonData) return strdup("{\"trusted\":true,\"identities\":{}}");
-        NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        return strdup(str ? str.UTF8String : "{\"trusted\":true,\"identities\":{}}");
     }
 }
 
@@ -1652,142 +1853,176 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
 
 char *tuck_menubar_capture_icons_json(const char *wids_csv) {
     @autoreleasepool {
-        tuckEnsureMenuBarState();
-        BOOL hasScreenCap = NO;
-        if (@available(macOS 10.15, *)) {
-            hasScreenCap = CGPreflightScreenCaptureAccess();
-        } else {
-            hasScreenCap = YES;
-        }
-        if (!hasScreenCap) {
-            // Revocation hygiene: immediately drop captured sensitive pixels from cache.
-            tuck_menubar_clear_icon_cache();
-        }
-
-        NSMutableSet<NSNumber *> *wantedWIDs = [NSMutableSet set];
-        if (wids_csv && wids_csv[0] != '\0') {
-            NSString *csv = [NSString stringWithUTF8String:wids_csv];
-            for (NSString *tok in [csv componentsSeparatedByString:@","]) {
-                long long v = [tok longLongValue];
-                if (v > 0) [wantedWIDs addObject:@((uint32_t)v)];
+        @try {
+            tuckEnsureMenuBarState();
+            BOOL hasScreenCap = NO;
+            if (@available(macOS 10.15, *)) {
+                hasScreenCap = CGPreflightScreenCaptureAccess();
+            } else {
+                hasScreenCap = YES;
             }
-        }
-        if (wantedWIDs.count == 0) {
-            return strdup(hasScreenCap
-                ? "{\"screen_capture_access\":true,\"icons\":{}}"
-                : "{\"screen_capture_access\":false,\"icons\":{}}");
-        }
+            if (!hasScreenCap) {
+                // Revocation hygiene: immediately drop captured sensitive pixels from cache.
+                tuck_menubar_clear_icon_cache();
+            }
 
-        tuck_CGWindowListCreateImageFn captureFn = hasScreenCap ? tuckGetCGWindowListCreateImage() : NULL;
-        NSDictionary<NSNumber *, NSDictionary *> *axCacheSnap = nil;
-        [gTuckAXCacheLock lock];
-        axCacheSnap = [gTuckAXByWID copy];
-        [gTuckAXCacheLock unlock];
-
-        // Look up metadata for wanted window IDs.
-        NSMutableDictionary<NSNumber *, NSDictionary *> *winMeta = [NSMutableDictionary dictionary];
-        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
-        if (list) {
-            for (NSDictionary *win in (__bridge NSArray *)list) {
-                CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
-                if (![wantedWIDs containsObject:@(wid)]) continue;
-                NSDictionary *boundsDict = win[(id)kCGWindowBounds];
-                CGRect rect = CGRectZero;
-                if (boundsDict) {
-                    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect);
+            NSMutableSet<NSNumber *> *wantedWIDs = [NSMutableSet set];
+            if (wids_csv && wids_csv[0] != '\0') {
+                NSString *csv = [NSString stringWithUTF8String:wids_csv];
+                if (csv) {
+                    for (NSString *tok in [csv componentsSeparatedByString:@","]) {
+                        if (wantedWIDs.count >= 256) break;
+                        long long v = [tok longLongValue];
+                        if (v > 0 && v <= UINT32_MAX) [wantedWIDs addObject:@((uint32_t)v)];
+                    }
                 }
-                winMeta[@(wid)] = @{
-                    @"title": win[(id)kCGWindowName] ?: @"",
-                    @"owner": win[(id)kCGWindowOwnerName] ?: @"",
-                    @"pid": win[(id)kCGWindowOwnerPID] ?: @(0),
-                    @"w": @((int)fmax(24, llround(rect.size.width))),
-                    @"h": @((int)fmax(24, llround(rect.size.height))),
-                };
             }
-            CFRelease(list);
-        }
+            if (wantedWIDs.count == 0) {
+                return strdup(hasScreenCap
+                    ? "{\"screen_capture_access\":true,\"icons\":{}}"
+                    : "{\"screen_capture_access\":false,\"icons\":{}}");
+            }
 
-        NSMutableDictionary<NSString *, NSDictionary *> *iconsOut = [NSMutableDictionary dictionary];
-        for (NSNumber *widNum in wantedWIDs) {
-            CGWindowID wid = [widNum unsignedIntValue];
-            NSDictionary *meta = winMeta[widNum];
-            NSDictionary *ax = axCacheSnap[widNum];
-            NSString *winTitle = meta ? (meta[@"title"] ?: @"") : @"";
-            NSString *axApp = ax ? (ax[@"app_name"] ?: @"") : @"";
-            NSString *axBundle = ax ? (ax[@"bundle_id"] ?: @"") : @"";
-            NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
-            NSString *axTitle = ax ? (ax[@"title"] ?: @"") : @"";
-            pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : (meta ? (pid_t)[meta[@"pid"] intValue] : 0);
-            CGFloat width = meta ? [meta[@"w"] doubleValue] : 28.0;
-            CGFloat height = meta ? [meta[@"h"] doubleValue] : 28.0;
+            tuck_CGWindowListCreateImageFn captureFn = hasScreenCap ? tuckGetCGWindowListCreateImage() : NULL;
+            NSDictionary<NSNumber *, NSDictionary *> *axCacheSnap = nil;
+            [gTuckAXCacheLock lock];
+            @try {
+                axCacheSnap = [gTuckAXByWID copy];
+            } @finally {
+                [gTuckAXCacheLock unlock];
+            }
 
-            NSString *cacheKey = axBundle.length > 0
-                ? [NSString stringWithFormat:@"%@::%@", axBundle, winTitle.length > 0 ? winTitle : @"item"]
-                : [NSString stringWithFormat:@"w%u", wid];
+            // Look up metadata for wanted window IDs.
+            NSMutableDictionary<NSNumber *, NSDictionary *> *winMeta = [NSMutableDictionary dictionary];
+            CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+            if (list) {
+                @try {
+                    for (id winObj in (__bridge NSArray *)list) {
+                        if (![winObj isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *win = (NSDictionary *)winObj;
+                        id widObj = win[(id)kCGWindowNumber];
+                        if (![widObj isKindOfClass:[NSNumber class]]) continue;
+                        CGWindowID wid = (CGWindowID)[(NSNumber *)widObj unsignedIntValue];
+                        if (![wantedWIDs containsObject:@(wid)]) continue;
+                        id boundsObj = win[(id)kCGWindowBounds];
+                        CGRect rect = CGRectZero;
+                        if ([boundsObj isKindOfClass:[NSDictionary class]]) {
+                            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsObj, &rect);
+                        }
+                        double rw = isfinite(rect.size.width) ? fmax(24.0, fmin(256.0, rect.size.width)) : 28.0;
+                        double rh = isfinite(rect.size.height) ? fmax(24.0, fmin(256.0, rect.size.height)) : 28.0;
+                        id titleObj = win[(id)kCGWindowName];
+                        id ownerObj = win[(id)kCGWindowOwnerName];
+                        id pidObj = win[(id)kCGWindowOwnerPID];
+                        winMeta[@(wid)] = @{
+                            @"title": [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"",
+                            @"owner": [ownerObj isKindOfClass:[NSString class]] ? (NSString *)ownerObj : @"",
+                            @"pid": [pidObj isKindOfClass:[NSNumber class]] ? (NSNumber *)pidObj : @(0),
+                            @"w": @((int)llround(rw)),
+                            @"h": @((int)llround(rh)),
+                        };
+                    }
+                } @finally {
+                    CFRelease(list);
+                }
+            }
 
-            NSString *pngB64 = @"";
-            BOOL hasReal = NO;
-            NSString *src = @"fallback";
+            NSMutableDictionary<NSString *, NSDictionary *> *iconsOut = [NSMutableDictionary dictionary];
+            for (NSNumber *widNum in wantedWIDs) {
+                CGWindowID wid = [widNum unsignedIntValue];
+                NSDictionary *meta = winMeta[widNum];
+                NSDictionary *ax = axCacheSnap[widNum];
+                NSString *winTitle = meta ? (meta[@"title"] ?: @"") : @"";
+                NSString *axApp = ax ? (ax[@"app_name"] ?: @"") : @"";
+                NSString *axBundle = ax ? (ax[@"bundle_id"] ?: @"") : @"";
+                NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
+                NSString *axTitle = ax ? (ax[@"title"] ?: @"") : @"";
+                pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : (meta ? (pid_t)[meta[@"pid"] intValue] : 0);
+                CGFloat width = meta ? [meta[@"w"] doubleValue] : 28.0;
+                CGFloat height = meta ? [meta[@"h"] doubleValue] : 28.0;
 
-            if (captureFn != NULL) {
-                CGImageRef cg = captureFn(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
-                                          kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
-                if (cg != NULL) {
-                    NSData *pngData = tuckEncodeVisibleCGImagePNG(cg);
-                    CGImageRelease(cg);
-                    if (pngData && pngData.length > 0) {
-                        pngB64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
-                        if (pngB64.length > 0) {
-                            hasReal = YES;
-                            src = @"live";
-                            tuckSaveMemCachedIcon(cacheKey, pngB64, YES, @"live");
+                NSString *cacheKey = axBundle.length > 0
+                    ? [NSString stringWithFormat:@"%@::%@", axBundle, winTitle.length > 0 ? winTitle : @"item"]
+                    : [NSString stringWithFormat:@"w%u", wid];
+
+                NSString *pngB64 = @"";
+                BOOL hasReal = NO;
+                NSString *src = @"fallback";
+
+                if (captureFn != NULL) {
+                    CGImageRef cg = captureFn(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
+                                              kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+                    if (cg != NULL) {
+                        NSData *pngData = tuckEncodeVisibleCGImagePNG(cg);
+                        CGImageRelease(cg);
+                        if (pngData && pngData.length > 0) {
+                            pngB64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+                            if (pngB64.length > 0) {
+                                hasReal = YES;
+                                src = @"live";
+                                tuckSaveMemCachedIcon(cacheKey, pngB64, YES, @"live");
+                            }
                         }
                     }
                 }
-            }
 
-            if (pngB64.length == 0 && hasScreenCap) {
-                NSDictionary *cached = tuckLoadMemCachedIcon(cacheKey);
-                if (cached) {
-                    pngB64 = cached[@"png_b64"] ?: @"";
-                    hasReal = [cached[@"has_real_pixels"] boolValue];
-                    src = @"cache";
-                }
-            }
-
-            if (pngB64.length == 0) {
-                if ([winTitle isEqualToString:@"WiFi"] || [axDesc hasPrefix:@"Wi"]) {
-                    pngB64 = tuckRenderSFSymbolPNG(@"wifi", width, height, @"");
-                } else if ([winTitle isEqualToString:@"Battery"]) {
-                    pngB64 = tuckRenderSFSymbolPNG(@"battery.100", width, height, @"");
-                } else if ([winTitle isEqualToString:@"BentoBox-0"]) {
-                    pngB64 = tuckRenderSFSymbolPNG(@"switch.2", width, height, @"");
-                } else if ([axApp isEqualToString:@"Spotlight"]) {
-                    pngB64 = tuckRenderSFSymbolPNG(@"magnifyingglass", width, height, @"");
-                } else if (axPID > 0) {
-                    NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:axPID];
-                    if (runApp && runApp.icon) {
-                        NSString *badge = [axTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                        pngB64 = tuckRenderAppIconPNG(runApp.icon, width, height, badge);
+                if (pngB64.length == 0 && hasScreenCap) {
+                    NSDictionary *cached = tuckLoadMemCachedIcon(cacheKey);
+                    if (cached) {
+                        pngB64 = cached[@"png_b64"] ?: @"";
+                        hasReal = [cached[@"has_real_pixels"] boolValue];
+                        src = @"cache";
                     }
                 }
+
+                if (pngB64.length == 0) {
+                    __block NSString *fallbackB64 = @"";
+                    tuckRunOnMainSyncIfAppRunning(^{
+                        @autoreleasepool {
+                            @try {
+                                if ([winTitle isEqualToString:@"WiFi"] || [axDesc hasPrefix:@"Wi"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"wifi", width, height, @"");
+                                } else if ([winTitle isEqualToString:@"Battery"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"battery.100", width, height, @"");
+                                } else if ([winTitle isEqualToString:@"BentoBox-0"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"switch.2", width, height, @"");
+                                } else if ([axApp isEqualToString:@"Spotlight"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"magnifyingglass", width, height, @"");
+                                } else if (axPID > 0) {
+                                    NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:axPID];
+                                    if (runApp && runApp.icon) {
+                                        NSString *badge = [axTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                                        fallbackB64 = tuckRenderAppIconPNG(runApp.icon, width, height, badge);
+                                    }
+                                }
+                            } @catch (NSException *ex) {
+                                (void)ex;
+                                fallbackB64 = @"";
+                            }
+                        }
+                    });
+                    pngB64 = fallbackB64 ?: @"";
+                }
+
+                iconsOut[[NSString stringWithFormat:@"%u", wid]] = @{
+                    @"png_b64": pngB64 ?: @"",
+                    @"has_real_pixels": tuckJSONBool(hasReal),
+                    @"source": src,
+                };
             }
 
-            iconsOut[[NSString stringWithFormat:@"%u", wid]] = @{
-                @"png_b64": pngB64 ?: @"",
-                @"has_real_pixels": tuckJSONBool(hasReal),
-                @"source": src,
+            NSDictionary *resp = @{
+                @"screen_capture_access": tuckJSONBool(hasScreenCap),
+                @"icons": iconsOut,
             };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            if (!jsonData) return strdup("{\"screen_capture_access\":false,\"icons\":{}}");
+            NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            return tuck_mb_strdup_nsstring(str, "{\"screen_capture_access\":false,\"icons\":{}}");
+        } @catch (NSException *ex) {
+            (void)ex;
+            return strdup("{\"screen_capture_access\":false,\"icons\":{}}");
         }
-
-        NSDictionary *resp = @{
-            @"screen_capture_access": tuckJSONBool(hasScreenCap),
-            @"icons": iconsOut,
-        };
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
-        if (!jsonData) return strdup("{\"screen_capture_access\":false,\"icons\":{}}");
-        NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        return strdup(str ? str.UTF8String : "{\"screen_capture_access\":false,\"icons\":{}}");
     }
 }
 
@@ -1895,7 +2130,7 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
     if (!AXIsProcessTrusted()) {
         return -1;
     }
-    if (abs(from_x - to_x) < 4) {
+    if (llabs((long long)from_x - (long long)to_x) < 4) {
         return -2;
     }
     if (tuckAnyUserMouseButtonOrModifierActive()) {

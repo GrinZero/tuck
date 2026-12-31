@@ -5,12 +5,20 @@
 
 #include "chord_fsm.h"
 
-#include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
 typedef void (*sc_action_notify_fn)(const char *slot_name, const char *expr, const char *action_kind, void *ctx);
+
+#define SC_MAX_PENDING_NOTIFIES 8
+
+typedef struct sc_pending_notify {
+    char slot_name[32];
+    char expr[64];
+    char action_kind[24];
+} sc_pending_notify_t;
 
 typedef struct sc_tap_engine {
     pthread_mutex_t lock;
@@ -19,6 +27,7 @@ typedef struct sc_tap_engine {
 
     bool live_requested;
     bool running;
+    bool thread_started;
     bool stop_requested;
     pthread_t thread;
     CFRunLoopRef runloop;
@@ -34,17 +43,15 @@ typedef struct sc_tap_engine {
     char last_action[128];
     char last_error[160];
 
+    sc_pending_notify_t pending_notifies[SC_MAX_PENDING_NOTIFIES];
+    size_t pending_notify_count;
+
     sc_action_notify_fn notify_fn;
     void *notify_ctx;
 } sc_tap_engine_t;
 
 static uint64_t monotonic_ms(void) {
-    static mach_timebase_info_data_t tb = {0, 0};
-    if (tb.denom == 0) {
-        mach_timebase_info(&tb);
-    }
-    uint64_t t = mach_absolute_time();
-    return (t * tb.numer) / (tb.denom * 1000000ULL);
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
 }
 
 static bool lookup_keycode(const char *key, CGKeyCode *out_code, bool *out_is_fn_key) {
@@ -186,10 +193,48 @@ static void engine_fsm_action_cb(const sc_action_event_t *ev, void *user_data) {
         break;
     }
     atomic_fetch_add(&eng->action_count, 1);
+    const char *slot = ev->slot_name ? ev->slot_name : "slot";
     snprintf(eng->last_action, sizeof(eng->last_action), "%s -> %s (%s)",
-             ev->slot_name ? ev->slot_name : "slot", ev->binding.expr, kind_str);
-    if (eng->notify_fn) {
-        eng->notify_fn(ev->slot_name ? ev->slot_name : "slot", ev->binding.expr, kind_str, eng->notify_ctx);
+             slot, ev->binding.expr, kind_str);
+    /* Queue notification to fire AFTER eng->lock is released to avoid re-entrancy deadlocks. */
+    if (eng->notify_fn && eng->pending_notify_count < SC_MAX_PENDING_NOTIFIES) {
+        sc_pending_notify_t *pn = &eng->pending_notifies[eng->pending_notify_count++];
+        snprintf(pn->slot_name, sizeof(pn->slot_name), "%s", slot);
+        snprintf(pn->expr, sizeof(pn->expr), "%s", ev->binding.expr);
+        snprintf(pn->action_kind, sizeof(pn->action_kind), "%s", kind_str);
+    }
+}
+
+static size_t drain_pending_notifies_locked(
+    sc_tap_engine_t *eng,
+    sc_pending_notify_t *out_items,
+    sc_action_notify_fn *out_fn,
+    void **out_ctx
+) {
+    size_t n = eng->pending_notify_count;
+    if (n > SC_MAX_PENDING_NOTIFIES) {
+        n = SC_MAX_PENDING_NOTIFIES;
+    }
+    if (n > 0) {
+        memcpy(out_items, eng->pending_notifies, n * sizeof(sc_pending_notify_t));
+        eng->pending_notify_count = 0;
+    }
+    *out_fn = eng->notify_fn;
+    *out_ctx = eng->notify_ctx;
+    return n;
+}
+
+static void dispatch_pending_notifies(
+    const sc_pending_notify_t *items,
+    size_t count,
+    sc_action_notify_fn fn,
+    void *ctx
+) {
+    if (!fn || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        fn(items[i].slot_name, items[i].expr, items[i].action_kind, ctx);
     }
 }
 
@@ -210,10 +255,22 @@ static void reschedule_timer_locked(sc_tap_engine_t *eng) {
 static void deadline_timer_cb(CFRunLoopTimerRef timer, void *info) {
     (void)timer;
     sc_tap_engine_t *eng = (sc_tap_engine_t *)info;
-    pthread_mutex_lock(&eng->lock);
-    sc_fsm_tick(&eng->fsm, monotonic_ms());
-    reschedule_timer_locked(eng);
-    pthread_mutex_unlock(&eng->lock);
+    if (!eng) return;
+    @autoreleasepool {
+        @try {
+            sc_pending_notify_t pending[SC_MAX_PENDING_NOTIFIES];
+            sc_action_notify_fn fn = NULL;
+            void *ctx = NULL;
+            pthread_mutex_lock(&eng->lock);
+            sc_fsm_tick(&eng->fsm, monotonic_ms());
+            reschedule_timer_locked(eng);
+            size_t count = drain_pending_notifies_locked(eng, pending, &fn, &ctx);
+            pthread_mutex_unlock(&eng->lock);
+            dispatch_pending_notifies(pending, count, fn, ctx);
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
 }
 
 static CGEventRef event_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *user_info) {
@@ -239,110 +296,162 @@ static CGEventRef event_tap_callback(CGEventTapProxy proxy, CGEventType type, CG
         return event;
     }
 
-    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        pthread_mutex_lock(&eng->lock);
-        sc_fsm_reset(&eng->fsm, monotonic_ms());
-        if (eng->tap) {
-            CGEventTapEnable(eng->tap, true);
+    @autoreleasepool {
+        @try {
+            sc_pending_notify_t pending[SC_MAX_PENDING_NOTIFIES];
+            sc_action_notify_fn fn = NULL;
+            void *ctx = NULL;
+            size_t count = 0;
+
+            if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+                pthread_mutex_lock(&eng->lock);
+                sc_fsm_reset(&eng->fsm, monotonic_ms());
+                if (eng->tap && !eng->stop_requested) {
+                    CGEventTapEnable(eng->tap, true);
+                }
+                reschedule_timer_locked(eng);
+                count = drain_pending_notifies_locked(eng, pending, &fn, &ctx);
+                pthread_mutex_unlock(&eng->lock);
+                dispatch_pending_notifies(pending, count, fn, ctx);
+                return event;
+            }
+
+            int64_t btn = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+            pthread_mutex_lock(&eng->lock);
+            bool intercept = sc_fsm_should_intercept(&eng->fsm.cfg, btn);
+            if (!intercept) {
+                pthread_mutex_unlock(&eng->lock);
+                return event;
+            }
+
+            atomic_fetch_add(&eng->intercepted_count, 1);
+            uint64_t now = monotonic_ms();
+            CGEventRef ret = event;
+            if (type == kCGEventOtherMouseDown) {
+                sc_fsm_on_button_down(&eng->fsm, btn, now);
+                reschedule_timer_locked(eng);
+                ret = NULL;
+            } else if (type == kCGEventOtherMouseUp) {
+                sc_fsm_on_button_up(&eng->fsm, btn, now);
+                reschedule_timer_locked(eng);
+                ret = NULL;
+            } else if (type == kCGEventOtherMouseDragged) {
+                ret = NULL;
+            }
+            count = drain_pending_notifies_locked(eng, pending, &fn, &ctx);
+            pthread_mutex_unlock(&eng->lock);
+            dispatch_pending_notifies(pending, count, fn, ctx);
+            return ret;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return event;
         }
-        reschedule_timer_locked(eng);
-        pthread_mutex_unlock(&eng->lock);
-        return event;
     }
-
-    int64_t btn = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
-    pthread_mutex_lock(&eng->lock);
-    bool intercept = sc_fsm_should_intercept(&eng->fsm.cfg, btn);
-    if (!intercept) {
-        pthread_mutex_unlock(&eng->lock);
-        return event;
-    }
-
-    atomic_fetch_add(&eng->intercepted_count, 1);
-    uint64_t now = monotonic_ms();
-    if (type == kCGEventOtherMouseDown) {
-        sc_fsm_on_button_down(&eng->fsm, btn, now);
-        reschedule_timer_locked(eng);
-        pthread_mutex_unlock(&eng->lock);
-        return NULL;
-    } else if (type == kCGEventOtherMouseUp) {
-        sc_fsm_on_button_up(&eng->fsm, btn, now);
-        reschedule_timer_locked(eng);
-        pthread_mutex_unlock(&eng->lock);
-        return NULL;
-    } else if (type == kCGEventOtherMouseDragged) {
-        pthread_mutex_unlock(&eng->lock);
-        return NULL;
-    }
-    pthread_mutex_unlock(&eng->lock);
-    return event;
 }
 
 static void *tap_thread_main(void *arg) {
     sc_tap_engine_t *eng = (sc_tap_engine_t *)arg;
     @autoreleasepool {
-        CGEventMask mask = CGEventMaskBit(kCGEventOtherMouseDown) |
-                           CGEventMaskBit(kCGEventOtherMouseUp) |
-                           CGEventMaskBit(kCGEventOtherMouseDragged);
-        CFMachPortRef tap = CGEventTapCreate(
-            kCGSessionEventTap,
-            kCGHeadInsertEventTap,
-            kCGEventTapOptionDefault,
-            mask,
-            event_tap_callback,
-            eng
-        );
-        if (!tap) {
+        @try {
+            CGEventMask mask = CGEventMaskBit(kCGEventOtherMouseDown) |
+                               CGEventMaskBit(kCGEventOtherMouseUp) |
+                               CGEventMaskBit(kCGEventOtherMouseDragged);
+            CFMachPortRef tap = CGEventTapCreate(
+                kCGSessionEventTap,
+                kCGHeadInsertEventTap,
+                kCGEventTapOptionDefault,
+                mask,
+                event_tap_callback,
+                eng
+            );
+            if (!tap) {
+                pthread_mutex_lock(&eng->lock);
+                snprintf(eng->last_error, sizeof(eng->last_error),
+                         "CGEventTapCreate failed (check Accessibility permission)");
+                eng->running = false;
+                pthread_mutex_unlock(&eng->lock);
+                return NULL;
+            }
+
+            CFRunLoopRef rl = CFRunLoopGetCurrent();
+            CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+            CFRunLoopTimerContext tctx = {0, eng, NULL, NULL, NULL};
+            CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent() + 3600.0,
+                3600.0,
+                0, 0,
+                deadline_timer_cb,
+                &tctx
+            );
+            if (!src || !timer) {
+                if (timer) {
+                    CFRunLoopTimerInvalidate(timer);
+                    CFRelease(timer);
+                }
+                if (src) {
+                    CFRelease(src);
+                }
+                CFMachPortInvalidate(tap);
+                CFRelease(tap);
+                pthread_mutex_lock(&eng->lock);
+                snprintf(eng->last_error, sizeof(eng->last_error),
+                         "failed to create CGEventTap runloop source or timer");
+                eng->running = false;
+                pthread_mutex_unlock(&eng->lock);
+                return NULL;
+            }
+
             pthread_mutex_lock(&eng->lock);
-            snprintf(eng->last_error, sizeof(eng->last_error),
-                     "CGEventTapCreate failed (check Accessibility permission)");
+            eng->runloop = (CFRunLoopRef)CFRetain(rl);
+            eng->tap = tap;
+            eng->tap_source = src;
+            eng->deadline_timer = timer;
+            eng->last_error[0] = '\0';
+            bool already_stopped = eng->stop_requested;
+            pthread_mutex_unlock(&eng->lock);
+
+            CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+            CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
+            if (!already_stopped) {
+                CGEventTapEnable(tap, true);
+                for (;;) {
+                    pthread_mutex_lock(&eng->lock);
+                    bool should_stop = eng->stop_requested;
+                    pthread_mutex_unlock(&eng->lock);
+                    if (should_stop) {
+                        break;
+                    }
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+                }
+            }
+
+            pthread_mutex_lock(&eng->lock);
+            sc_fsm_reset(&eng->fsm, monotonic_ms());
+            eng->pending_notify_count = 0;
+            CGEventTapEnable(tap, false);
+            CFRunLoopRemoveTimer(rl, timer, kCFRunLoopCommonModes);
+            CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
+            CFRunLoopTimerInvalidate(timer);
+            CFMachPortInvalidate(tap);
+            CFRelease(timer);
+            CFRelease(src);
+            CFRelease(tap);
+            if (eng->runloop) {
+                CFRelease(eng->runloop);
+                eng->runloop = NULL;
+            }
+            eng->deadline_timer = NULL;
+            eng->tap_source = NULL;
+            eng->tap = NULL;
             eng->running = false;
             pthread_mutex_unlock(&eng->lock);
-            return NULL;
+        } @catch (NSException *ex) {
+            (void)ex;
+            pthread_mutex_lock(&eng->lock);
+            eng->running = false;
+            pthread_mutex_unlock(&eng->lock);
         }
-
-        CFRunLoopRef rl = CFRunLoopGetCurrent();
-        CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
-        CFRunLoopTimerContext tctx = {0, eng, NULL, NULL, NULL};
-        CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
-            kCFAllocatorDefault,
-            CFAbsoluteTimeGetCurrent() + 3600.0,
-            3600.0,
-            0, 0,
-            deadline_timer_cb,
-            &tctx
-        );
-
-        pthread_mutex_lock(&eng->lock);
-        eng->runloop = rl;
-        eng->tap = tap;
-        eng->tap_source = src;
-        eng->deadline_timer = timer;
-        eng->last_error[0] = '\0';
-        bool already_stopped = eng->stop_requested;
-        pthread_mutex_unlock(&eng->lock);
-
-        CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-        CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
-        if (!already_stopped) {
-            CGEventTapEnable(tap, true);
-            CFRunLoopRun();
-        }
-
-        pthread_mutex_lock(&eng->lock);
-        sc_fsm_reset(&eng->fsm, monotonic_ms());
-        CGEventTapEnable(tap, false);
-        CFRunLoopRemoveTimer(rl, timer, kCFRunLoopCommonModes);
-        CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
-        CFRelease(timer);
-        CFRelease(src);
-        CFRelease(tap);
-        eng->deadline_timer = NULL;
-        eng->tap_source = NULL;
-        eng->tap = NULL;
-        eng->runloop = NULL;
-        eng->running = false;
-        pthread_mutex_unlock(&eng->lock);
     }
     return NULL;
 }
@@ -362,16 +471,21 @@ sc_tap_engine_t *sc_tap_engine_create(sc_action_notify_fn notify_fn, void *notif
 void sc_tap_engine_stop(sc_tap_engine_t *eng) {
     if (!eng) return;
     pthread_mutex_lock(&eng->lock);
-    bool was_running = eng->running;
+    bool should_join = eng->thread_started;
+    eng->thread_started = false;
     eng->stop_requested = true;
     CFRunLoopRef rl = eng->runloop;
+    if (rl) {
+        CFRetain(rl);
+    }
     pthread_t th = eng->thread;
     pthread_mutex_unlock(&eng->lock);
 
-    if (was_running) {
-        if (rl) {
-            CFRunLoopStop(rl);
-        }
+    if (rl) {
+        CFRunLoopStop(rl);
+        CFRelease(rl);
+    }
+    if (should_join) {
         pthread_join(th, NULL);
     }
 }
@@ -394,12 +508,14 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
     eng->cfg = *cfg;
     sc_config_normalize(&eng->cfg);
     sc_fsm_update_config(&eng->fsm, &eng->cfg, monotonic_ms());
+    eng->pending_notify_count = 0;
     eng->live_requested = enable_live;
+    bool has_thread = eng->thread_started;
     bool is_running = eng->running;
     pthread_mutex_unlock(&eng->lock);
 
     if (!enable_live) {
-        if (is_running) {
+        if (has_thread) {
             sc_tap_engine_stop(eng);
         }
         pthread_mutex_lock(&eng->lock);
@@ -409,7 +525,7 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
     }
 
     if (!AXIsProcessTrusted()) {
-        if (is_running) {
+        if (has_thread) {
             sc_tap_engine_stop(eng);
         }
         pthread_mutex_lock(&eng->lock);
@@ -419,49 +535,60 @@ bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bo
         return false;
     }
 
-    if (!is_running) {
-        pthread_mutex_lock(&eng->lock);
-        if (!eng->running) {
-            eng->running = true;
-            eng->stop_requested = false;
-            if (pthread_create(&eng->thread, NULL, tap_thread_main, eng) != 0) {
-                eng->running = false;
-                snprintf(eng->last_error, sizeof(eng->last_error), "failed to start event tap thread");
-                pthread_mutex_unlock(&eng->lock);
-                return false;
-            }
-        }
-        pthread_mutex_unlock(&eng->lock);
+    if (has_thread && !is_running) {
+        /* Reap a previous tap thread that exited early (e.g. CGEventTapCreate failed). */
+        sc_tap_engine_stop(eng);
     }
+
+    pthread_mutex_lock(&eng->lock);
+    if (!eng->thread_started) {
+        eng->running = true;
+        eng->stop_requested = false;
+        if (pthread_create(&eng->thread, NULL, tap_thread_main, eng) != 0) {
+            eng->running = false;
+            snprintf(eng->last_error, sizeof(eng->last_error), "failed to start event tap thread");
+            pthread_mutex_unlock(&eng->lock);
+            return false;
+        }
+        eng->thread_started = true;
+    }
+    pthread_mutex_unlock(&eng->lock);
     return true;
 }
 
 NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active) {
-    if (!eng) {
-        return @{@"active": [NSNumber numberWithBool:plugin_active ? YES : NO]};
-    }
-    pthread_mutex_lock(&eng->lock);
-    BOOL liveRequested = eng->live_requested ? YES : NO;
-    BOOL liveActive = (eng->running && (eng->tap != NULL)) ? YES : NO;
-    NSString *lastAction = [NSString stringWithUTF8String:eng->last_action];
-    NSString *lastError = [NSString stringWithUTF8String:eng->last_error];
-    int upBtn = eng->cfg.up_button;
-    int downBtn = eng->cfg.down_button;
-    pthread_mutex_unlock(&eng->lock);
+    @try {
+        if (!eng) {
+            return @{@"active": [NSNumber numberWithBool:plugin_active ? YES : NO]};
+        }
+        pthread_mutex_lock(&eng->lock);
+        BOOL liveRequested = eng->live_requested ? YES : NO;
+        BOOL liveActive = (eng->running && (eng->tap != NULL)) ? YES : NO;
+        NSString *lastAction = [NSString stringWithUTF8String:eng->last_action] ?: @"";
+        NSString *lastError = [NSString stringWithUTF8String:eng->last_error] ?: @"";
+        int upBtn = eng->cfg.up_button;
+        int downBtn = eng->cfg.down_button;
+        pthread_mutex_unlock(&eng->lock);
 
-    BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
-    return @{
-        @"active": [NSNumber numberWithBool:plugin_active ? YES : NO],
-        @"live_capture_requested": [NSNumber numberWithBool:liveRequested],
-        @"live_tap_active": [NSNumber numberWithBool:liveActive],
-        @"accessibility_trusted": [NSNumber numberWithBool:axTrusted],
-        @"middle_button_passthrough": [NSNumber numberWithBool:YES],
-        @"middle_passthrough_count": @((unsigned long long)atomic_load(&eng->middle_passthrough_count)),
-        @"intercepted_count": @((unsigned long long)atomic_load(&eng->intercepted_count)),
-        @"action_count": @((unsigned long long)atomic_load(&eng->action_count)),
-        @"up_button": @(upBtn),
-        @"down_button": @(downBtn),
-        @"last_action": lastAction ?: @"",
-        @"last_error": lastError ?: @""
-    };
+        BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
+        return @{
+            @"active": [NSNumber numberWithBool:plugin_active ? YES : NO],
+            @"live_capture_requested": [NSNumber numberWithBool:liveRequested],
+            @"live_tap_active": [NSNumber numberWithBool:liveActive],
+            @"accessibility_trusted": [NSNumber numberWithBool:axTrusted],
+            @"middle_button_passthrough": [NSNumber numberWithBool:YES],
+            @"middle_passthrough_count": @((unsigned long long)atomic_load(&eng->middle_passthrough_count)),
+            @"intercepted_count": @((unsigned long long)atomic_load(&eng->intercepted_count)),
+            @"action_count": @((unsigned long long)atomic_load(&eng->action_count)),
+            @"up_button": @(upBtn),
+            @"down_button": @(downBtn),
+            @"last_action": lastAction,
+            @"last_error": lastError
+        };
+    } @catch (NSException *ex) {
+        return @{
+            @"active": [NSNumber numberWithBool:plugin_active ? YES : NO],
+            @"last_error": ex.reason ?: @"status exception"
+        };
+    }
 }

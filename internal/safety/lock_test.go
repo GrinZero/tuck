@@ -3,10 +3,14 @@ package safety
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pocketlake/tuck/internal/brand"
 )
@@ -196,4 +200,81 @@ func TestInstanceIPCCrossTMPDIRWakeAndPermissions(t *testing.T) {
 	default:
 		t.Fatalf("expected OPEN_MAIN callback to fire across different TMPDIR")
 	}
+}
+
+func TestInstanceLockConcurrentReleaseIdempotent(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "concurrent-release.lock")
+	lock, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = lock.Path()
+			_ = lock.Release()
+		}()
+	}
+	wg.Wait()
+
+	// Lock must be cleanly released and re-acquirable.
+	lock2, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("re-acquire after concurrent Release failed: %v", err)
+	}
+	_ = lock2.Release()
+}
+
+func TestInstanceIPCOversizePayloadAndPanickingCallback(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "tuck-ipc-hardening.lock")
+	lock, err := AcquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock: %v", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	var calls atomic.Int32
+	ipc, err := StartInstanceIPC(lockPath, func() {
+		n := calls.Add(1)
+		if n == 1 {
+			panic("simulated onOpen panic")
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartInstanceIPC: %v", err)
+	}
+	defer func() { _ = ipc.Close() }()
+
+	// 1. Send an oversized 64 KiB junk payload without newline -> must not crash or hang server.
+	conn, err := net.DialTimeout("unix", ipc.SocketPath(), time.Second)
+	if err != nil {
+		t.Fatalf("dial unix socket: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write([]byte(strings.Repeat("A", 64*1024)))
+	_ = conn.Close()
+
+	// 2. First OPEN_MAIN panics inside callback -> server must recover and remain healthy.
+	_ = NotifyRunningInstance(lockPath, time.Second)
+	// 3. Second OPEN_MAIN succeeds normally!
+	if err := NotifyRunningInstance(lockPath, time.Second); err != nil {
+		t.Fatalf("second NotifyRunningInstance after panicking callback failed: %v", err)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected >= 2 callback invocations across panic recovery, got %d", calls.Load())
+	}
+
+	// Idempotent concurrent Close must never panic.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = ipc.Close()
+		}()
+	}
+	wg.Wait()
 }

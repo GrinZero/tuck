@@ -96,12 +96,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[%s] warning: instance IPC listener unavailable: %v\n", brand.Slug, ipcErr)
 	}
 
+	var cleanupOnce sync.Once
 	cleanupRuntime := func() {
-		keepawake.ReleaseAllAssertions()
-		if ipcSrv != nil {
-			_ = ipcSrv.Close()
-		}
-		_ = lock.Release()
+		cleanupOnce.Do(func() {
+			keepawake.ReleaseAllAssertions()
+			if ipcSrv != nil {
+				_ = ipcSrv.Close()
+			}
+			_ = lock.Release()
+		})
 	}
 	defer cleanupRuntime()
 
@@ -109,6 +112,11 @@ func main() {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "[tuck] signal cleanup recovered panic: %v\n", r)
+			}
+		}()
 		<-sigCh
 		cleanupRuntime()
 		os.Exit(0)
