@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1113,6 +1114,7 @@ func TestEventPumpConflictReadOnlyNoSelfDeadlock(t *testing.T) {
 
 func TestSlowProbeCloseNeverResurrectsEventPumpAndNoSliceRace(t *testing.T) {
 	// 1. Slow ProbeGeometry in StartNativeController racing with Close() MUST NOT resurrect a zombie event pump.
+	//    Complete Activate() FIRST so the ProbeGeometry barrier deterministically traps StartNativeController().
 	snap := menubar.LiveSnapshot{
 		DisplayID:            1,
 		ScreenCaptureAccess:  true,
@@ -1131,23 +1133,27 @@ func TestSlowProbeCloseNeverResurrectsEventPumpAndNoSliceRace(t *testing.T) {
 		},
 	}
 	fb := newFakeBackend(snap)
-	probeEntered := make(chan struct{})
-	releaseProbe := make(chan struct{})
-	var probeOnce sync.Once
-	fb.onProbe = func() {
-		probeOnce.Do(func() {
-			close(probeEntered)
-			<-releaseProbe
-		})
-	}
-
 	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
 	p.SetDeferNativeStart(true)
 	p.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var probeBlocked atomic.Bool
+	fb.mu.Lock()
+	fb.onProbe = func() {
+		if probeBlocked.CompareAndSwap(false, true) {
+			close(probeEntered)
+			<-releaseProbe
+		}
+	}
+	fb.mu.Unlock()
 
 	startDone := make(chan struct{})
 	go func() {
-		_ = p.Activate()
 		p.StartNativeController()
 		close(startDone)
 	}()
@@ -1155,10 +1161,10 @@ func TestSlowProbeCloseNeverResurrectsEventPumpAndNoSliceRace(t *testing.T) {
 	select {
 	case <-probeEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for slow ProbeGeometry")
+		t.Fatal("timed out waiting for StartNativeController slow ProbeGeometry")
 	}
 
-	// Close while slow ProbeGeometry is in-flight, then unblock the probe.
+	// Close while StartNativeController's ProbeGeometry is in-flight, then unblock the probe.
 	_ = p.Close()
 	close(releaseProbe)
 
@@ -1168,10 +1174,83 @@ func TestSlowProbeCloseNeverResurrectsEventPumpAndNoSliceRace(t *testing.T) {
 		t.Fatal("timed out waiting for StartNativeController to return")
 	}
 	if pumps := p.ActiveEventPumpCount(); pumps != 0 {
-		t.Fatalf("RESURRECTION BUG: event pump resurrected after Close() during slow ProbeGeometry (pumps=%d)", pumps)
+		t.Fatalf("RESURRECTION BUG: event pump resurrected after Close() during slow StartNativeController probe (pumps=%d)", pumps)
+	}
+	if p.Status().NativeSpacerOn {
+		t.Fatalf("RESURRECTION BUG: NativeSpacerOn became true after Close() during slow StartNativeController probe")
 	}
 
-	// 2. Concurrent ExecuteMoveIntent + AX resolution + icon capture + Status() under -race (no aliased slice race).
+	// 2. Concurrent manual RefreshLiveItems / NotifyAccessibilityGranted during deferred StartNativeController's
+	//    slow ProbeGeometry MUST NOT abort mounting the native controller or starting the event pump!
+	fbRefresh := newFakeBackend(snap)
+	pRefresh := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fbRefresh)
+	pRefresh.SetDeferNativeStart(true)
+	pRefresh.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = pRefresh.Close() }()
+	if err := pRefresh.Activate(); err != nil {
+		t.Fatalf("pRefresh Activate: %v", err)
+	}
+
+	refreshProbeEntered := make(chan struct{})
+	refreshReleaseProbe := make(chan struct{})
+	var refreshProbeBlocked atomic.Bool
+	fbRefresh.mu.Lock()
+	fbRefresh.onProbe = func() {
+		if refreshProbeBlocked.CompareAndSwap(false, true) {
+			close(refreshProbeEntered)
+			<-refreshReleaseProbe
+		}
+	}
+	fbRefresh.mu.Unlock()
+
+	refreshStartDone := make(chan struct{})
+	go func() {
+		pRefresh.StartNativeController()
+		close(refreshStartDone)
+	}()
+
+	select {
+	case <-refreshProbeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for deferred StartNativeController ProbeGeometry")
+	}
+
+	// Advance snapshot generation concurrently via manual refresh & TCC grant while StartNativeController is probing.
+	beforeGen := pRefresh.Status().Generation
+	_ = pRefresh.RefreshLiveItems()
+	pRefresh.NotifyAccessibilityGranted()
+	afterGen := pRefresh.Status().Generation
+	if afterGen <= beforeGen {
+		t.Fatalf("expected RefreshLiveItems/NotifyAccessibilityGranted to advance snapshot generation: before=%d after=%d", beforeGen, afterGen)
+	}
+
+	close(refreshReleaseProbe)
+	select {
+	case <-refreshStartDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StartNativeController after concurrent refresh")
+	}
+
+	if pumps := pRefresh.ActiveEventPumpCount(); pumps != 1 {
+		t.Fatalf("REGRESSION: concurrent refresh aborted StartNativeController event pump (pumps=%d)", pumps)
+	}
+	if !pRefresh.Status().NativeSpacerOn {
+		t.Fatalf("REGRESSION: concurrent refresh aborted StartNativeController native controller mount")
+	}
+	fbRefresh.mu.Lock()
+	mounted := false
+	for _, c := range fbRefresh.ctrlCalls {
+		if c.Enabled {
+			mounted = true
+			break
+		}
+	}
+	fbRefresh.mu.Unlock()
+	if !mounted {
+		t.Fatalf("REGRESSION: SetController(Enabled=true) was never called after concurrent refresh during StartNativeController")
+	}
+
+	// 3. Concurrent ExecuteMoveIntent + AX resolution + icon capture + Status() under -race (no aliased slice race).
 	fb2 := newFakeBackend(snap)
 	fb2.axIdentities[921] = menubar.AXIdentity{PID: 123, AppName: "Docker Desktop", BundleID: "com.docker.docker", Title: "2"}
 	fb2.icons[921] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47}, HasRealPixels: true, Source: "live"}

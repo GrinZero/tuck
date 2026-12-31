@@ -70,7 +70,9 @@ type Plugin struct {
 
 	mu                  sync.Mutex
 	closed              bool
-	opGen               uint64
+	assertionGen        uint64 // lifecycle generation for IOKit assertion acquire/reacquire/stop/close
+	timerGen            uint64 // countdown & AddMinutes renewal version (isolated from assertionGen)
+	timerFrozen         bool   // true while StartDuration is replacing an active session's assertion
 	state               plugin.PluginState
 	cfg                 config.KeepAwakeConfig
 	active              bool
@@ -241,7 +243,9 @@ func (p *Plugin) notifyListener(fn func(Status)) {
 func (p *Plugin) Close() error {
 	p.mu.Lock()
 	p.closed = true
-	p.opGen++
+	p.assertionGen++
+	p.timerGen++
+	p.timerFrozen = false
 	p.mu.Unlock()
 
 	p.Stop("插件关闭，已释放电源断言")
@@ -294,8 +298,15 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 		return nil
 	}
 
-	p.opGen++
-	gen := p.opGen
+	p.assertionGen++
+	aGen := p.assertionGen
+	p.timerGen++
+	// Freeze & clear any prior session countdown BEFORE unlocking so a 1s-remaining old
+	// countdown can never tick and cancel this in-flight session restart.
+	p.timerFrozen = true
+	p.remainingSeconds = 0
+	p.totalSeconds = 0
+	p.endsAt = time.Time{}
 	oldID := p.assertionID
 	p.assertionID = 0
 	p.mu.Unlock()
@@ -308,8 +319,9 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	id, err := p.backend.Acquire(assertType, "Tuck KeepAwake Active")
 	if err != nil {
 		p.mu.Lock()
-		if !p.closed && p.opGen == gen {
+		if !p.closed && p.assertionGen == aGen {
 			p.active = false
+			p.timerFrozen = false
 			p.state = plugin.StateDeactivated
 			p.assertionKind = "none"
 			p.lastMessage = "创建 IOKit 电源断言失败：" + err.Error()
@@ -322,13 +334,14 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 
 	now := p.nowFn()
 	p.mu.Lock()
-	if p.closed || p.opGen != gen {
+	if p.closed || p.assertionGen != aGen {
 		p.mu.Unlock()
 		if id != 0 {
 			_ = p.backend.Release(id)
 		}
 		return nil
 	}
+	p.timerFrozen = false
 	p.assertionID = id
 	p.assertionKind = kind
 	p.active = true
@@ -368,8 +381,11 @@ func (p *Plugin) AddMinutes(minutes int) {
 	}
 	active := p.active
 	indef := p.indefinite
-	if active && !indef {
-		p.opGen++
+	frozen := p.timerFrozen
+	if active && !indef && !frozen {
+		// Only advance timerGen so an in-flight reacquireAssertion() still commits its
+		// newly acquired IOKit assertion instead of releasing it as an orphan.
+		p.timerGen++
 		addSec := minutes * 60
 		p.remainingSeconds += addSec
 		p.totalSeconds += addSec
@@ -381,7 +397,7 @@ func (p *Plugin) AddMinutes(minutes int) {
 		return
 	}
 	p.mu.Unlock()
-	if !active {
+	if !active && !frozen {
 		_ = p.StartDuration(minutes)
 	}
 }
@@ -389,7 +405,9 @@ func (p *Plugin) AddMinutes(minutes int) {
 // Stop releases the IOKit assertion immediately and returns to standby.
 func (p *Plugin) Stop(reason string) {
 	p.mu.Lock()
-	p.opGen++
+	p.assertionGen++
+	p.timerGen++
+	p.timerFrozen = false
 	oldID := p.assertionID
 	p.assertionID = 0
 	wasActive := p.active
@@ -415,16 +433,10 @@ func (p *Plugin) Stop(reason string) {
 	}
 }
 
-// stopIfGen stops the active assertion ONLY if opGen still matches expectedGen,
-// preventing stale reacquire errors, countdown expirations, or low-battery guards
-// from clobbering a newer assertion or extended session.
-func (p *Plugin) stopIfGen(expectedGen uint64, reason string, markLowBattery bool) {
-	p.mu.Lock()
-	if p.closed || !p.active || p.opGen != expectedGen {
-		p.mu.Unlock()
-		return
-	}
-	p.opGen++
+func (p *Plugin) stopLockedReset(reason string, markLowBattery bool) (uint32, func(Status)) {
+	p.assertionGen++
+	p.timerGen++
+	p.timerFrozen = false
 	oldID := p.assertionID
 	p.assertionID = 0
 	p.active = false
@@ -441,7 +453,36 @@ func (p *Plugin) stopIfGen(expectedGen uint64, reason string, markLowBattery boo
 	if reason != "" {
 		p.lastMessage = reason
 	}
-	listener := p.onStatusChange
+	return oldID, p.onStatusChange
+}
+
+// stopIfAssertionGen stops the active assertion ONLY if assertionGen still matches expectedAssertionGen,
+// preventing stale reacquire failures or low-battery evaluations from clobbering a newer assertion.
+func (p *Plugin) stopIfAssertionGen(expectedAssertionGen uint64, reason string, markLowBattery bool) {
+	p.mu.Lock()
+	if p.closed || !p.active || p.assertionGen != expectedAssertionGen {
+		p.mu.Unlock()
+		return
+	}
+	oldID, listener := p.stopLockedReset(reason, markLowBattery)
+	p.mu.Unlock()
+
+	if oldID != 0 {
+		_ = p.backend.Release(oldID)
+	}
+	p.notifyListener(listener)
+}
+
+// stopIfTimerGen stops the active session ONLY if timerGen still matches expectedTimerGen and
+// no session restart is currently in-flight (timerFrozen == false), preventing an expiring old
+// countdown from cancelling an extended session or an in-flight StartDuration restart.
+func (p *Plugin) stopIfTimerGen(expectedTimerGen uint64, reason string) {
+	p.mu.Lock()
+	if p.closed || !p.active || p.timerFrozen || p.timerGen != expectedTimerGen {
+		p.mu.Unlock()
+		return
+	}
+	oldID, listener := p.stopLockedReset(reason, false)
 	p.mu.Unlock()
 
 	if oldID != 0 {
@@ -456,8 +497,8 @@ func (p *Plugin) reacquireAssertion() error {
 		p.mu.Unlock()
 		return nil
 	}
-	p.opGen++
-	gen := p.opGen
+	p.assertionGen++
+	aGen := p.assertionGen
 	oldID := p.assertionID
 	p.assertionID = 0
 	cfg := p.cfg
@@ -470,11 +511,11 @@ func (p *Plugin) reacquireAssertion() error {
 	assertType, kind := p.desiredAssertionType(cfg, pwr)
 	id, err := p.backend.Acquire(assertType, "Tuck KeepAwake Active")
 	if err != nil {
-		p.stopIfGen(gen, "切换电源断言失败："+err.Error(), false)
+		p.stopIfAssertionGen(aGen, "切换电源断言失败："+err.Error(), false)
 		return err
 	}
 	p.mu.Lock()
-	if p.closed || !p.active || p.opGen != gen {
+	if p.closed || !p.active || p.assertionGen != aGen {
 		p.mu.Unlock()
 		if id != 0 {
 			_ = p.backend.Release(id)
@@ -492,7 +533,7 @@ func (p *Plugin) reacquireAssertion() error {
 // StepSecond advances countdown by 1 second (called by background ticker or unit tests).
 func (p *Plugin) StepSecond() {
 	p.mu.Lock()
-	if p.closed || !p.active || p.indefinite {
+	if p.closed || !p.active || p.indefinite || p.timerFrozen {
 		p.mu.Unlock()
 		return
 	}
@@ -503,9 +544,9 @@ func (p *Plugin) StepSecond() {
 		p.notifyListener(listener)
 		return
 	}
-	gen := p.opGen
+	tGen := p.timerGen
 	p.mu.Unlock()
-	p.stopIfGen(gen, "倒计时归零，已恢复系统休眠策略", false)
+	p.stopIfTimerGen(tGen, "倒计时归零，已恢复系统休眠策略")
 }
 
 // EvaluatePowerGuards refreshes battery/AC info and enforces low-battery stop and AC auto-enable.
@@ -527,11 +568,11 @@ func (p *Plugin) EvaluatePowerGuards() {
 	p.power = pwr
 	cfg := p.cfg
 	active := p.active
-	gen := p.opGen
+	aGen := p.assertionGen
 	p.mu.Unlock()
 
 	if active && cfg.LowBatteryDisable && pwr.HasBattery && !pwr.OnACPower && pwr.BatteryPercent > 0 && pwr.BatteryPercent < cfg.LowBatteryThreshold {
-		p.stopIfGen(gen, fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold), true)
+		p.stopIfAssertionGen(aGen, fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold), true)
 		return
 	}
 	if !active && cfg.AutoEnableOnAC && pwr.OnACPower && !prevAC {

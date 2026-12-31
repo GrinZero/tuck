@@ -316,3 +316,146 @@ func TestKeepAwakeStaleReacquireFailureNeverStopsNewAssertion(t *testing.T) {
 			st.Active, b.HeldCount(), st.LastMessage)
 	}
 }
+
+type blockingOnceAcquireBackend struct {
+	*mockPowerBackend
+	mu      sync.Mutex
+	block   bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingOnceAcquireBackend) Acquire(assertionType, reason string) (uint32, error) {
+	b.mu.Lock()
+	shouldBlock := b.block
+	if shouldBlock {
+		b.block = false
+	}
+	entered := b.entered
+	release := b.release
+	b.mu.Unlock()
+	if shouldBlock {
+		close(entered)
+		<-release
+	}
+	return b.mockPowerBackend.Acquire(assertionType, reason)
+}
+
+// TestKeepAwakeSeparatedAssertionAndTimerGenerations verifies:
+// 1. AddMinutes during an in-flight reacquireAssertion advances only timerGen (not assertionGen),
+//    so the newly acquired IOKit assertion is committed instead of being dropped as an orphan.
+// 2. Restarting a session when the old countdown has 1 second remaining freezes/clears the old
+//    countdown immediately, so StepSecond() can never read the new gen and cancel the restart.
+func TestKeepAwakeSeparatedAssertionAndTimerGenerations(t *testing.T) {
+	t.Run("AddMinutesDuringReacquireKeepsNewAssertion", func(t *testing.T) {
+		b := &blockingOnceAcquireBackend{
+			mockPowerBackend: newMockPowerBackend(90, true),
+			entered:          make(chan struct{}),
+			release:          make(chan struct{}),
+		}
+		p := keepawake.New(plugin.HostCallbacks{}, b)
+		defer func() { _ = p.Close() }()
+
+		if err := p.StartDuration(15); err != nil {
+			t.Fatalf("StartDuration(15): %v", err)
+		}
+
+		// Pause the reacquire Acquire() after oldID has been released.
+		b.mu.Lock()
+		b.block = true
+		b.mu.Unlock()
+
+		reacqDone := make(chan error, 1)
+		go func() {
+			cfg := config.DefaultKeepAwakeConfig()
+			cfg.Enabled = true
+			cfg.AllowDisplaySleep = true
+			raw, _ := json.Marshal(cfg)
+			reacqDone <- p.ApplyConfig(raw)
+		}()
+
+		select {
+		case <-b.entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for reacquire Acquire to block")
+		}
+
+		// Extend timer while reacquire is in-flight; MUST NOT invalidate assertionGen!
+		p.AddMinutes(10)
+		close(b.release)
+
+		select {
+		case err := <-reacqDone:
+			if err != nil {
+				t.Fatalf("ApplyConfig reacquire error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for ApplyConfig reacquire")
+		}
+
+		st := p.Status()
+		if !st.Active || st.AssertionID == 0 || b.HeldCount() != 1 {
+			t.Fatalf("REGRESSION: AddMinutes during reacquire caused orphan release (active=%v id=%d held=%d)",
+				st.Active, st.AssertionID, b.HeldCount())
+		}
+		if st.RemainingSeconds < 24*60 {
+			t.Fatalf("expected +10m extension preserved (~1500s), got %ds", st.RemainingSeconds)
+		}
+	})
+
+	t.Run("OldOneSecondCountdownNeverCancelsRestartingSession", func(t *testing.T) {
+		b := &blockingOnceAcquireBackend{
+			mockPowerBackend: newMockPowerBackend(90, true),
+			entered:          make(chan struct{}),
+			release:          make(chan struct{}),
+		}
+		p := keepawake.New(plugin.HostCallbacks{}, b)
+		defer func() { _ = p.Close() }()
+
+		if err := p.StartDuration(1); err != nil {
+			t.Fatalf("StartDuration(1): %v", err)
+		}
+		for i := 0; i < 59; i++ {
+			p.StepSecond()
+		}
+		if got := p.Status().RemainingSeconds; got != 1 {
+			t.Fatalf("expected 1s remaining before restart, got %ds", got)
+		}
+
+		// Pause the restarting StartDuration(30) inside Acquire().
+		b.mu.Lock()
+		b.block = true
+		b.mu.Unlock()
+
+		restartDone := make(chan error, 1)
+		go func() {
+			restartDone <- p.StartDuration(30)
+		}()
+
+		select {
+		case <-b.entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for restarting StartDuration Acquire to block")
+		}
+
+		// Tick countdown repeatedly while restart Acquire is in-flight; MUST NOT cancel restart!
+		p.StepSecond()
+		p.StepSecond()
+		close(b.release)
+
+		select {
+		case err := <-restartDone:
+			if err != nil {
+				t.Fatalf("restarting StartDuration(30) failed: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for restarting StartDuration(30)")
+		}
+
+		st := p.Status()
+		if !st.Active || st.AssertionID == 0 || b.HeldCount() != 1 || st.RemainingSeconds != 30*60 {
+			t.Fatalf("REGRESSION: old 1s countdown interfered with restarting session: active=%v id=%d held=%d rem=%ds msg=%q",
+				st.Active, st.AssertionID, b.HeldCount(), st.RemainingSeconds, st.LastMessage)
+		}
+	})
+}

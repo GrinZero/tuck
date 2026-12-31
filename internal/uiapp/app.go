@@ -586,7 +586,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			shouldWrite := pendingSeq > c.lastWrittenSeq
 			c.mu.Unlock()
 			if shouldWrite {
-				if err := config.SaveAtomic(c.opts.ConfigPath, *pendingCfg); err == nil {
+				if err := c.persistConfigAtomic(*pendingCfg); err == nil {
 					if c.watcher != nil {
 						c.watcher.MarkSaved(*pendingCfg)
 					}
@@ -2582,6 +2582,13 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appendLog("检测到配置文件变更，已自动热更新")
 }
 
+func (c *Controller) persistConfigAtomic(cfg config.AppConfig) error {
+	if c.opts.SaveConfigFunc != nil {
+		return c.opts.SaveConfigFunc(c.opts.ConfigPath, cfg)
+	}
+	return config.SaveAtomic(c.opts.ConfigPath, cfg)
+}
+
 // saveConfigSync cancels any pending debounced snapshot, invalidates older in-flight timer
 // writes via saveSeq, and atomically persists cfg under saveMu.
 func (c *Controller) saveConfigSync(cfg config.AppConfig) {
@@ -2605,7 +2612,7 @@ func (c *Controller) saveConfigSync(cfg config.AppConfig) {
 	if stale {
 		return
 	}
-	if err := config.SaveAtomic(c.opts.ConfigPath, cfgSnap); err == nil {
+	if err := c.persistConfigAtomic(cfgSnap); err == nil {
 		if c.watcher != nil {
 			c.watcher.MarkSaved(cfgSnap)
 		}
@@ -2670,7 +2677,7 @@ func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
 		if stale {
 			return
 		}
-		if err := config.SaveAtomic(c.opts.ConfigPath, *toSave); err == nil {
+		if err := c.persistConfigAtomic(*toSave); err == nil {
 			if c.watcher != nil {
 				c.watcher.MarkSaved(*toSave)
 			}

@@ -113,14 +113,73 @@ static CGEventFlags mods_to_cgflags(uint32_t mods) {
     return f;
 }
 
-static void synth_key_tap(sc_tap_engine_t *eng, const sc_slot_binding_t *binding, bool is_autorepeat) {
+static const CGEventFlags kSCModifierFlagsMask =
+    kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+    kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand |
+    kCGEventFlagMaskSecondaryFn;
+
+/*
+ * Computes the EXACT CGKeyCode and final CGEventFlags to pass to CGEventSetFlags,
+ * and enforces the bare-ESC safety invariant against the actual dispatched flags:
+ * never broadcast keyCode 53 (Escape) when effective modifier flags are 0 or no
+ * modifier was configured on the binding (e.g. escape / hold:escape / hold:cmd+escape).
+ */
+static bool compute_effective_dispatch_flags(
+    const sc_slot_binding_t *binding,
+    bool is_hold,
+    bool is_down,
+    CGEventFlags user_mods,
+    CGKeyCode *out_code,
+    CGEventFlags *out_flags
+) {
+    if (!binding || !out_code || !out_flags) {
+        return false;
+    }
     CGKeyCode code = 0;
     bool is_fn = false;
     if (!lookup_keycode(binding->key_name, &code, &is_fn)) {
+        return false;
+    }
+    CGEventFlags flags = 0;
+    if (is_hold) {
+        /* Merge configured combo modifiers (e.g. hold:cmd+escape) with physical modifiers. */
+        flags = user_mods | mods_to_cgflags(binding->modifiers);
+        if (is_fn) {
+            flags |= kCGEventFlagMaskSecondaryFn;
+        }
+        CGEventFlags modFlag = 0;
+        if (strcmp(binding->key_name, "fn") == 0) modFlag = kCGEventFlagMaskSecondaryFn;
+        else if (strcmp(binding->key_name, "shift") == 0) modFlag = kCGEventFlagMaskShift;
+        else if (strcmp(binding->key_name, "ctrl") == 0 || strcmp(binding->key_name, "control") == 0) modFlag = kCGEventFlagMaskControl;
+        else if (strcmp(binding->key_name, "alt") == 0 || strcmp(binding->key_name, "opt") == 0 || strcmp(binding->key_name, "option") == 0) modFlag = kCGEventFlagMaskAlternate;
+        else if (strcmp(binding->key_name, "cmd") == 0 || strcmp(binding->key_name, "command") == 0) modFlag = kCGEventFlagMaskCommand;
+        if (is_down) {
+            flags |= modFlag;
+        } else {
+            flags &= ~modFlag;
+        }
+    } else {
+        flags = (binding->modifiers != 0) ? mods_to_cgflags(binding->modifiers) : user_mods;
+        if (is_fn) {
+            flags |= kCGEventFlagMaskSecondaryFn;
+        }
+    }
+    /* Hard safety invariant on the FINAL dispatched flags: never broadcast bare ESC. */
+    if (code == 53 && ((flags & kSCModifierFlagsMask) == 0 || binding->modifiers == 0)) {
+        return false;
+    }
+    *out_code = code;
+    *out_flags = flags;
+    return true;
+}
+
+static void synth_key_tap(sc_tap_engine_t *eng, const sc_slot_binding_t *binding, bool is_autorepeat) {
+    if (!eng || !binding) {
         return;
     }
-    /* Safety invariant: never broadcast a bare ESC (keyCode 53 with no modifiers) to the system. */
-    if (code == 53 && binding->modifiers == 0) {
+    CGKeyCode code = 0;
+    CGEventFlags flags = 0;
+    if (!compute_effective_dispatch_flags(binding, false, true, current_user_modifiers(), &code, &flags)) {
         return;
     }
     CGEventRef down = CGEventCreateKeyboardEvent(eng->event_source, code, true);
@@ -129,10 +188,6 @@ static void synth_key_tap(sc_tap_engine_t *eng, const sc_slot_binding_t *binding
         if (down) CFRelease(down);
         if (up) CFRelease(up);
         return;
-    }
-    CGEventFlags flags = binding->modifiers != 0 ? mods_to_cgflags(binding->modifiers) : current_user_modifiers();
-    if (is_fn) {
-        flags |= kCGEventFlagMaskSecondaryFn;
     }
     CGEventSetFlags(down, flags);
     CGEventSetFlags(up, flags);
@@ -150,31 +205,13 @@ static void synth_hold_state(sc_tap_engine_t *eng, const sc_slot_binding_t *bind
         return;
     }
     CGKeyCode code = 0;
-    bool is_fn = false;
-    if (!lookup_keycode(binding->key_name, &code, &is_fn)) {
-        return;
-    }
-    /* Safety invariant: never broadcast a bare ESC (keyCode 53 with no modifiers) to the system,
-       including via hold:escape or sc_fsm_reset release_active_holds. */
-    if (code == 53 && binding->modifiers == 0) {
+    CGEventFlags flags = 0;
+    if (!compute_effective_dispatch_flags(binding, true, is_down, current_user_modifiers(), &code, &flags)) {
         return;
     }
     CGEventRef ev = CGEventCreateKeyboardEvent(eng->event_source, code, is_down);
     if (!ev) {
         return;
-    }
-    CGEventFlags flags = current_user_modifiers();
-    CGEventFlags modFlag = 0;
-    if (strcmp(binding->key_name, "fn") == 0) modFlag = kCGEventFlagMaskSecondaryFn;
-    else if (strcmp(binding->key_name, "shift") == 0) modFlag = kCGEventFlagMaskShift;
-    else if (strcmp(binding->key_name, "ctrl") == 0 || strcmp(binding->key_name, "control") == 0) modFlag = kCGEventFlagMaskControl;
-    else if (strcmp(binding->key_name, "alt") == 0 || strcmp(binding->key_name, "opt") == 0 || strcmp(binding->key_name, "option") == 0) modFlag = kCGEventFlagMaskAlternate;
-    else if (strcmp(binding->key_name, "cmd") == 0 || strcmp(binding->key_name, "command") == 0) modFlag = kCGEventFlagMaskCommand;
-
-    if (is_down) {
-        flags |= modFlag;
-    } else {
-        flags &= ~modFlag;
     }
     CGEventSetFlags(ev, flags);
     CGEventPost(kCGHIDEventTap, ev);
@@ -602,6 +639,26 @@ bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *no
         pthread_join(th, NULL);
     }
     return true;
+}
+
+/*
+ * Pure dry-run verifier for the actual dispatched flags & bare-ESC safety gate (zero CGEventPost).
+ */
+NSDictionary *sc_tap_engine_eval_esc_guard(const char *expr, bool is_down, uint64_t user_mods) {
+    sc_slot_binding_t binding;
+    sc_parse_slot(expr ?: "", &binding);
+    bool is_hold = (binding.kind == SC_SLOT_HOLD);
+    CGKeyCode code = 0;
+    CGEventFlags flags = 0;
+    bool allowed = compute_effective_dispatch_flags(&binding, is_hold, is_down, (CGEventFlags)user_mods, &code, &flags);
+    return @{
+        @"allowed": [NSNumber numberWithBool:allowed ? YES : NO],
+        @"is_hold": [NSNumber numberWithBool:is_hold ? YES : NO],
+        @"keycode": @((int)code),
+        @"effective_flags": @((unsigned long long)flags),
+        @"effective_mod_flags": @((unsigned long long)(flags & kSCModifierFlagsMask)),
+        @"configured_mods": @((unsigned long long)binding.modifiers),
+    };
 }
 
 NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active) {

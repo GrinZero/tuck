@@ -401,6 +401,69 @@ func TestUnifiedNativePluginHostAnd3x2StateMachine(t *testing.T) {
 		}
 	})
 
+	// 12b. SideChord effective dispatched flags bare-ESC guard (ensures hold:cmd+escape merges Cmd
+	//      and neither tap nor hold can ever broadcast bare ESC with effective_mod_flags == 0).
+	t.Run("SideChordEffectiveFlagsBareESCGuard", func(t *testing.T) {
+		type escEval struct {
+			Allowed           bool   `json:"allowed"`
+			IsHold            bool   `json:"is_hold"`
+			Keycode           int    `json:"keycode"`
+			EffectiveFlags    uint64 `json:"effective_flags"`
+			EffectiveModFlags uint64 `json:"effective_mod_flags"`
+			ConfiguredMods    uint64 `json:"configured_mods"`
+		}
+		eval := func(expr string, isDown bool, userMods uint64) escEval {
+			reqBytes, _ := json.Marshal(map[string]any{
+				"expr":      expr,
+				"is_down":   isDown,
+				"user_mods": userMods,
+			})
+			var raw []byte
+			var err error
+			app.PostTest(func() {
+				raw, err = mgr.Invoke(brand.SideChordPluginID, "test_esc_guard", reqBytes)
+			})
+			app.Settle()
+			if err != nil {
+				t.Fatalf("test_esc_guard(%q) failed: %v", expr, err)
+			}
+			var out escEval
+			if uerr := json.Unmarshal(raw, &out); uerr != nil {
+				t.Fatalf("test_esc_guard(%q) invalid JSON: %v raw=%s", expr, uerr, string(raw))
+			}
+			return out
+		}
+
+		// Bare escape tap & hold:escape MUST be blocked regardless of physical modifiers.
+		if r := eval("escape", true, 0); r.Allowed {
+			t.Fatalf("bare escape tap must be blocked: %+v", r)
+		}
+		if r := eval("hold:escape", true, 0); r.Allowed {
+			t.Fatalf("bare hold:escape down must be blocked: %+v", r)
+		}
+		if r := eval("hold:escape", false, 0x20000); r.Allowed {
+			t.Fatalf("bare hold:escape up must be blocked even with physical Shift: %+v", r)
+		}
+		// Configured hold:cmd+escape with NO physical modifiers MUST merge kCGEventFlagMaskCommand (0x100000)
+		// into the actual dispatched flags so it NEVER broadcasts bare ESC!
+		const cgFlagCommand = 0x100000
+		for _, down := range []bool{true, false} {
+			r := eval("hold:cmd+escape", down, 0)
+			if !r.Allowed || !r.IsHold || r.Keycode != 53 {
+				t.Fatalf("expected hold:cmd+escape (down=%v) allowed with keycode 53: %+v", down, r)
+			}
+			if r.EffectiveModFlags&cgFlagCommand == 0 {
+				t.Fatalf("REGRESSION: hold:cmd+escape (down=%v) dispatched without Cmd flag (bare ESC leak): %+v", down, r)
+			}
+		}
+		if r := eval("cmd+escape", true, 0); !r.Allowed || r.EffectiveModFlags&cgFlagCommand == 0 {
+			t.Fatalf("expected cmd+escape tap allowed with Cmd flag: %+v", r)
+		}
+		if r := eval("hold:fn", true, 0); !r.Allowed || !r.IsHold {
+			t.Fatalf("expected hold:fn allowed: %+v", r)
+		}
+	})
+
 	// 13. Deactivate -> Reactivate -> Close resident lifecycle
 	t.Run("PluginLifecycle", func(t *testing.T) {
 		var err error

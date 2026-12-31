@@ -42,7 +42,8 @@ type Plugin struct {
 	mu                    sync.Mutex
 	state                 plugin.PluginState
 	cfg                   config.MenuBarConfig
-	generation            uint64
+	lifecycleGen          uint64 // incremented ONLY on Activate/StartNativeController/Deactivate/Close/Conflict/Disable transitions
+	generation            uint64 // snapshot, refresh, and controller sync ordering generation
 	hasGeometry           bool
 	lastSnap              LiveSnapshot
 	liveItems             []LiveMenuItem
@@ -267,6 +268,8 @@ func (p *Plugin) Activate() error {
 	}
 	p.state = plugin.StateActive
 	p.cfg.Enabled = true
+	p.lifecycleGen++
+	lifeGen := p.lifecycleGen
 	p.generation++
 	gen := p.generation
 	enableNative := p.enableNativeItems && !p.deferNativeStart
@@ -279,8 +282,8 @@ func (p *Plugin) Activate() error {
 		if snap.ConflictLevel == "confirmed" {
 			p.enterReadOnlyConflictLocked(snap)
 		} else {
-			p.startEventPump(gen)
-			p.syncNativeController(gen, false)
+			p.startEventPump(lifeGen)
+			p.syncNativeControllerForLifecycle(lifeGen, false)
 		}
 	}
 	p.resolveAXAsync(gen)
@@ -359,10 +362,16 @@ func (p *Plugin) spawnSafe(label string, fn func()) {
 // strictly refusing to mount spacers if a confirmed external manager conflict is present.
 func (p *Plugin) StartNativeController() {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	p.deferNativeStart = false
-	active := p.state == plugin.StateActive && p.cfg.Enabled
+	active := p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
 	enableNative := p.enableNativeItems
 	settleInterval := p.settleInterval
+	p.lifecycleGen++
+	lifeGen := p.lifecycleGen
 	p.generation++
 	gen := p.generation
 	p.mu.Unlock()
@@ -375,21 +384,30 @@ func (p *Plugin) StartNativeController() {
 		p.enterReadOnlyConflictLocked(snap)
 		return
 	}
+	// Check lifecycleGen (NOT snapshot generation) so concurrent RefreshLiveItems or TCC
+	// notifications during the slow probe NEVER abort one-shot native controller startup.
 	p.mu.Lock()
-	stillValid := !p.closed && p.state == plugin.StateActive && p.cfg.Enabled && p.generation == gen && !p.readOnlyConflict
+	stillValid := !p.closed && p.state == plugin.StateActive && p.cfg.Enabled && p.lifecycleGen == lifeGen && !p.readOnlyConflict
 	p.mu.Unlock()
 	if !stillValid {
 		return
 	}
-	p.startEventPump(gen)
-	p.syncNativeController(gen, false)
+	p.startEventPump(lifeGen)
+	p.syncNativeControllerForLifecycle(lifeGen, false)
 
 	p.spawnSafe("startup-refresh", func() {
 		if settleInterval > 0 {
 			time.Sleep(settleInterval * 3)
 		}
-		p.RefreshGeometry(gen)
-		p.resolveAXAsync(gen)
+		p.mu.Lock()
+		if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+			p.mu.Unlock()
+			return
+		}
+		refreshGen := p.generation
+		p.mu.Unlock()
+		p.RefreshGeometry(refreshGen)
+		p.resolveAXAsync(refreshGen)
 		p.maybeScheduleReconcile("startup")
 	})
 }
@@ -398,6 +416,7 @@ func (p *Plugin) Deactivate() error {
 	p.mu.Lock()
 	p.state = plugin.StateDeactivated
 	p.cfg.Enabled = false
+	p.lifecycleGen++
 	p.generation++
 	gen := p.generation
 	p.cancelAutoCollapseLocked()
@@ -454,6 +473,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 		p.tuckBar.Open = false
 	}
 	if !next.Enabled {
+		p.lifecycleGen++
 		p.cancelAutoCollapseLocked()
 		p.cancelReconcileTimerLocked()
 		if p.moveCancel != nil {
@@ -462,6 +482,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 		}
 		p.tuckBar.Open = false
 	}
+	lifeGen := p.lifecycleGen
 	p.generation++
 	gen := p.generation
 	listener := p.onStatusChange
@@ -469,8 +490,8 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 
 	if enableNative {
 		if active && !readOnly {
-			p.startEventPump(gen)
-			p.syncNativeController(gen, false)
+			p.startEventPump(lifeGen)
+			p.syncNativeControllerForLifecycle(lifeGen, false)
 			if prev.Collapsed != next.Collapsed || prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
 				p.spawnSafe("apply-config-refresh", func() {
 					if settleInterval > 0 {
@@ -522,13 +543,14 @@ func (p *Plugin) Invoke(method string, _ []byte) ([]byte, error) {
 func (p *Plugin) Close() error {
 	p.mu.Lock()
 	p.closed = true
+	p.lifecycleGen++
 	p.mu.Unlock()
 	return p.Deactivate()
 }
 
-func (p *Plugin) startEventPump(gen uint64) {
+func (p *Plugin) startEventPump(lifeGen uint64) {
 	p.mu.Lock()
-	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict || (gen != 0 && gen != p.generation) {
+	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict || (lifeGen != 0 && lifeGen != p.lifecycleGen) {
 		p.mu.Unlock()
 		return
 	}
@@ -615,6 +637,7 @@ func (p *Plugin) enterReadOnlyConflictLocked(snap LiveSnapshot) {
 	p.mu.Lock()
 	wasNative := p.nativeActive
 	p.readOnlyConflict = true
+	p.lifecycleGen++
 	p.nativeActive = false
 	p.tuckBar.Open = false
 	p.cancelAutoCollapseLocked()
@@ -632,19 +655,15 @@ func (p *Plugin) enterReadOnlyConflictLocked(snap LiveSnapshot) {
 	p.notifyStatus(listener)
 }
 
-func (p *Plugin) syncNativeController(gen uint64, showDragMarkers bool) {
-	p.mu.Lock()
-	if gen != p.generation || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
-		p.mu.Unlock()
-		return
-	}
+func (p *Plugin) buildControllerStateLocked(gen uint64, showDragMarkers bool) ControllerState {
 	// In Tuck Bar mode, original menu bar stays cleanly collapsed while Tuck Bar renders hidden items;
 	// during system Cmd+Drag (showDragMarkers=true), always expand both boundaries so user can drop freely.
 	hiddenCollapsed := p.cfg.Collapsed && !showDragMarkers
 	if p.cfg.ExpandMode == "tuck_bar" && !showDragMarkers && p.tuckBar.BusyItemKey == "" {
 		hiddenCollapsed = true
 	}
-	st := ControllerState{
+	p.nativeActive = true
+	return ControllerState{
 		Enabled:               true,
 		HiddenCollapsed:       hiddenCollapsed,
 		AlwaysHiddenEnabled:   p.cfg.AlwaysHiddenEnabled,
@@ -655,7 +674,27 @@ func (p *Plugin) syncNativeController(gen uint64, showDragMarkers bool) {
 		HoverDelayMs:          p.cfg.HoverDelayMs,
 		Generation:            gen,
 	}
-	p.nativeActive = true
+}
+
+func (p *Plugin) syncNativeControllerForLifecycle(lifeGen uint64, showDragMarkers bool) {
+	p.mu.Lock()
+	if p.closed || (lifeGen != 0 && lifeGen != p.lifecycleGen) || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+		p.mu.Unlock()
+		return
+	}
+	st := p.buildControllerStateLocked(p.generation, showDragMarkers)
+	p.mu.Unlock()
+
+	_ = p.backend.SetController(st)
+}
+
+func (p *Plugin) syncNativeController(gen uint64, showDragMarkers bool) {
+	p.mu.Lock()
+	if p.closed || gen != p.generation || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+		p.mu.Unlock()
+		return
+	}
+	st := p.buildControllerStateLocked(gen, showDragMarkers)
 	p.mu.Unlock()
 
 	_ = p.backend.SetController(st)

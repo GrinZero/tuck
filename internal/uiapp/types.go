@@ -6,6 +6,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
 
+	"github.com/pocketlake/tuck/internal/config"
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/safety"
 	"github.com/pocketlake/tuck/internal/whale3d"
@@ -57,8 +58,9 @@ type LaunchOptions struct {
 	ShowTrayPanel     bool
 	EnableLiveHook    bool
 	SkipTray          bool
-	EnableSaveDebounce bool          // Run real debounced async config save even when SkipTray=true (for tests)
-	SaveDebounce       time.Duration // Optional debounce duration override (defaults to 220ms)
+	EnableSaveDebounce bool                                            // Run real debounced async config save even when SkipTray=true (for tests)
+	SaveDebounce       time.Duration                                   // Optional debounce duration override (defaults to 220ms)
+	SaveConfigFunc     func(path string, cfg config.AppConfig) error   // Optional test hook wrapping config.SaveAtomic to deterministically pause in-flight disk saves
 	InitialAppearance core.Appearance // core.AppearanceSystem / Dark / Light
 	InitialPage       PageID          // Optional initial rail destination
 	InitialExpand     GroupID         // Optional initial expanded side-chord drawer group

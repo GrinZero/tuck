@@ -21,6 +21,7 @@ extern void sc_tap_engine_destroy(sc_tap_engine_t *eng);
 extern bool sc_tap_engine_apply_config(sc_tap_engine_t *eng, const sc_config_t *cfg, bool enable_live);
 extern NSDictionary *sc_tap_engine_status_dict(sc_tap_engine_t *eng, bool plugin_active);
 extern bool sc_tap_engine_test_stop_with_notify(sc_action_notify_fn notify_fn, void *notify_ctx);
+extern NSDictionary *sc_tap_engine_eval_esc_guard(const char *expr, bool is_down, uint64_t user_mods);
 
 static nsgo_nativeext_bytes_v1 str_bytes(const char *s) {
     nsgo_nativeext_bytes_v1 b;
@@ -499,6 +500,26 @@ static nsgo_nativeext_status_t side_chord_invoke(
                 NSDictionary *res = @{@"ok": [NSNumber numberWithBool:ok ? YES : NO]};
                 NSData *resp = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil]
                                    ?: [@"{\"ok\":false}" dataUsingEncoding:NSUTF8StringEncoding];
+                return write_nsdata_out(resp, output);
+            }
+
+            if ([m isEqualToString:@"test_esc_guard"]) {
+                NSString *expr = @"";
+                BOOL isDown = YES;
+                uint64_t userMods = 0;
+                if (input && input->ptr && input->len > 0) {
+                    NSData *data = [NSData dataWithBytes:input->ptr length:(NSUInteger)input->len];
+                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if ([obj isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *dict = (NSDictionary *)obj;
+                        if ([dict[@"expr"] isKindOfClass:[NSString class]]) expr = dict[@"expr"];
+                        if ([dict[@"is_down"] respondsToSelector:@selector(boolValue)]) isDown = [dict[@"is_down"] boolValue];
+                        if ([dict[@"user_mods"] respondsToSelector:@selector(unsignedLongLongValue)]) userMods = [dict[@"user_mods"] unsignedLongLongValue];
+                    }
+                }
+                NSDictionary *res = sc_tap_engine_eval_esc_guard(expr.UTF8String, isDown ? true : false, userMods);
+                NSData *resp = [NSJSONSerialization dataWithJSONObject:res ?: @{} options:0 error:nil]
+                                   ?: [@"{\"allowed\":false}" dataUsingEncoding:NSUTF8StringEncoding];
                 return write_nsdata_out(resp, output);
             }
 

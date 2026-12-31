@@ -190,6 +190,182 @@ func TestControllerPostCleanupCallbackSafety(t *testing.T) {
 	if _, err := disposedCtrl.Manager().Invoke(brand.SideChordPluginID, "get_status", nil); err == nil {
 		t.Fatalf("expected error invoking plugin after controller cleanup")
 	}
+
+	// 3. Deterministic in-flight disk write overlap:
+	//    (a) Pause an ALREADY-EXECUTING debounced disk write mid-SaveAtomic, then issue a sync save;
+	//        the sync save MUST serialize after the in-flight write and win on disk.
+	//    (b) Pause an ALREADY-EXECUTING debounced disk write, queue a newer debounced change, and
+	//        tear down the scope; cx.Cleanup MUST wait on saveWG before flushing the latest snapshot!
+	t.Run("InFlightDiskWriteOverlapsSyncSaveAndTeardownDrain", func(t *testing.T) {
+		overlapCfgPath := filepath.Join(t.TempDir(), "inflight-overlap.json")
+		var armBlock atomic.Bool
+		var blockMu sync.Mutex
+		saveEntered := make(chan struct{})
+		releaseSave := make(chan struct{})
+
+		saveHook := func(path string, cfg config.AppConfig) error {
+			if armBlock.CompareAndSwap(true, false) {
+				blockMu.Lock()
+				entered := saveEntered
+				release := releaseSave
+				blockMu.Unlock()
+				close(entered)
+				<-release
+			}
+			return config.SaveAtomic(path, cfg)
+		}
+
+		// Case (a): in-flight debounced save overlaps with synchronous UpdateKeepAwakeConfig.
+		var ctrlA *uiapp.Controller
+		appA := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ctrlA = uiapp.NewController(cx, uiapp.LaunchOptions{
+				ConfigPath:         overlapCfgPath,
+				PluginDirs:         []string{pluginsDir},
+				SkipTray:           true,
+				EnableSaveDebounce: true,
+				SaveDebounce:       25 * time.Millisecond,
+				SaveConfigFunc:     saveHook,
+				InitialAppearance:  core.AppearanceDark,
+				ConflictStatus:     safety.ConflictDaemonStatus{Detected: true},
+			})
+			return uiapp.SettingsRootView(cx, ctrlA)
+		}, nsgotest.Size(1040, 660))
+
+		armBlock.Store(true)
+		appA.PostTest(func() {
+			ctrlA.SetMenuBarSeparatorStyle("dots")
+		})
+		appA.Settle()
+
+		// Wait until the debounced timer callback has ACTUALLY entered SaveAtomic (in-flight!).
+		select {
+		case <-saveEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for debounced disk write to enter in-flight hook")
+		}
+
+		// While the debounced write is actively paused in-flight, launch a synchronous save on a worker goroutine
+		// (we invoke UpdateKeepAwakeConfig on the UI loop after releasing or concurrently via PostTest:
+		// PostTest executes UpdateKeepAwakeConfig synchronously on the UI loop which will block on saveMu
+		// until releaseSave unblocks the in-flight debounced write!).
+		syncDone := make(chan struct{})
+		go func() {
+			appA.PostTest(func() {
+				ctrlA.UpdateKeepAwakeConfig(func(k *config.KeepAwakeConfig) {
+					k.LowBatteryThreshold = 35
+				}, "sync-while-inflight")
+			})
+			appA.Settle()
+			close(syncDone)
+		}()
+
+		// Give the sync save goroutine a moment to contend on saveMu while the debounced write is still blocked.
+		time.Sleep(40 * time.Millisecond)
+		select {
+		case <-syncDone:
+			t.Fatal("sync save returned BEFORE in-flight debounced disk write was released (saveMu not serialized)")
+		default:
+		}
+
+		// Release the in-flight debounced write; sync save must now acquire saveMu and persist threshold=35 last.
+		close(releaseSave)
+		select {
+		case <-syncDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sync save to finish after in-flight write unblocked")
+		}
+
+		gotA, err := config.EnsureAndLoad(overlapCfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad after in-flight sync overlap: %v", err)
+		}
+		if gotA.KeepAwake().LowBatteryThreshold != 35 || gotA.MenuBar().SeparatorStyle != "dots" {
+			t.Fatalf("in-flight debounced write clobbered concurrent sync save: threshold=%d style=%q",
+				gotA.KeepAwake().LowBatteryThreshold, gotA.MenuBar().SeparatorStyle)
+		}
+
+		// Case (b): in-flight debounced write + queued newer debounced change racing with scope teardown!
+		drainCfgPath := filepath.Join(t.TempDir(), "inflight-drain.json")
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		var release2Closed atomic.Bool
+		var writesMu sync.Mutex
+		var stylesWritten []string
+
+		drainSaveHook := func(path string, cfg config.AppConfig) error {
+			if armBlock.CompareAndSwap(true, false) {
+				close(entered2)
+				<-release2
+			}
+			err := config.SaveAtomic(path, cfg)
+			writesMu.Lock()
+			stylesWritten = append(stylesWritten, cfg.MenuBar().SeparatorStyle)
+			writesMu.Unlock()
+			return err
+		}
+
+		t.Run("SubScopeDrain", func(subT *testing.T) {
+			var ctrlB *uiapp.Controller
+			appB := nsgotest.Start(subT, func(cx *core.Scope) core.Node {
+				ctrlB = uiapp.NewController(cx, uiapp.LaunchOptions{
+					ConfigPath:         drainCfgPath,
+					PluginDirs:         []string{pluginsDir},
+					SkipTray:           true,
+					EnableSaveDebounce: true,
+					SaveDebounce:       25 * time.Millisecond,
+					SaveConfigFunc:     drainSaveHook,
+					InitialAppearance:  core.AppearanceDark,
+					ConflictStatus:     safety.ConflictDaemonStatus{Detected: true},
+				})
+				return uiapp.SettingsRootView(cx, ctrlB)
+			}, nsgotest.Size(1040, 660))
+
+			armBlock.Store(true)
+			appB.PostTest(func() {
+				ctrlB.SetMenuBarSeparatorStyle("dots")
+			})
+			appB.Settle()
+
+			select {
+			case <-entered2:
+			case <-time.After(2 * time.Second):
+				subT.Fatal("timed out waiting for second in-flight debounced write")
+			}
+
+			// Queue a newer debounced change ("whale") while the first ("dots") write is actively in-flight.
+			appB.PostTest(func() {
+				ctrlB.SetMenuBarSeparatorStyle("whale")
+			})
+			appB.Settle()
+
+			// Release the in-flight write 70ms AFTER subT returns into cx.Cleanup; cx.Cleanup MUST stay
+			// blocked in saveWG.Wait() until release2 closes and only THEN flush "whale".
+			go func() {
+				time.Sleep(70 * time.Millisecond)
+				release2Closed.Store(true)
+				close(release2)
+			}()
+		})
+
+		if !release2Closed.Load() {
+			t.Fatal("REGRESSION: cx.Cleanup returned BEFORE in-flight debounced disk write completed (saveWG not awaited)")
+		}
+
+		writesMu.Lock()
+		order := append([]string(nil), stylesWritten...)
+		writesMu.Unlock()
+		if len(order) < 2 || order[len(order)-2] != "dots" || order[len(order)-1] != "whale" {
+			t.Fatalf("expected in-flight 'dots' to complete strictly before teardown flushed 'whale', got write order %v", order)
+		}
+
+		gotB, err := config.EnsureAndLoad(drainCfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad after in-flight teardown drain: %v", err)
+		}
+		if gotB.MenuBar().SeparatorStyle != "whale" {
+			t.Fatalf("REGRESSION: teardown drain lost newer queued snapshot 'whale', got %q", gotB.MenuBar().SeparatorStyle)
+		}
+	})
 }
 
 // TestDPIRestoreCancelledBeforeHardwareWrite verifies P1 #5: when an in-flight auto-restore pass
