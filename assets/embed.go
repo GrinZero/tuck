@@ -18,6 +18,15 @@ var AppIconUI []byte
 //go:embed icons/TuckTemplate@2x.png
 var TrayTemplatePNG []byte
 
+// The paired tray icons are both 18 pt templates at 2x, so turning the
+// whale never changes the position of adjacent status items.
+//
+//go:embed icons/WhalePeek@2x.png
+var WhalePeekPNG []byte
+
+//go:embed icons/WhaleSwim@2x.png
+var WhaleSwimPNG []byte
+
 // WhaleGLB is the original multi-part 3D Tuck whale & dual side-keycap glTF 2.0 binary.
 //
 //go:embed models/Tuck-Whale.glb

@@ -58,6 +58,7 @@ type Plugin struct {
 	emptyOnScreenWIDs     map[uint32]bool
 	bridgeError           string
 	nativeActive          bool
+	temporaryReveal       bool // physical expansion until the controller restores the requested layout
 	readOnlyConflict      bool
 	alwaysHiddenCollapsed bool
 	systemDragActive      bool
@@ -521,7 +522,8 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	active := p.state == plugin.StateActive && next.Enabled
 	enableNative := p.enableNativeItems && !p.deferNativeStart
 	readOnly := p.readOnlyConflict
-	if next.Collapsed {
+	wasOpen := p.tuckBar.Open
+	if next.Collapsed || prev.ExpandMode != next.ExpandMode {
 		p.cancelAutoCollapseLocked()
 		p.tuckBar.Open = false
 	}
@@ -535,12 +537,16 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 		}
 		p.tuckBar.Open = false
 	}
+	closedPanel := wasOpen && !p.tuckBar.Open
 	lifeGen := p.lifecycleGen
 	p.generation++
 	gen := p.generation
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
+	if closedPanel {
+		p.syncSeparatorExpandedVisual(false)
+	}
 	if enableNative {
 		if active && !readOnly {
 			p.startEventPump(lifeGen)
@@ -726,6 +732,7 @@ func (p *Plugin) buildControllerStateLocked(gen uint64, showDragMarkers bool) Co
 		hiddenCollapsed = true
 	}
 	p.nativeActive = true
+	p.temporaryReveal = false
 	return ControllerState{
 		Enabled:               true,
 		HiddenCollapsed:       hiddenCollapsed,
@@ -1284,6 +1291,7 @@ func (p *Plugin) SetCollapsed(collapsed bool) bool {
 	expandMode := p.cfg.ExpandMode
 	nativeOn := p.nativeActive
 	settleInterval := p.settleInterval
+	closedPanel := collapsed && p.tuckBar.Open
 	if collapsed {
 		p.cancelAutoCollapseLocked()
 		p.tuckBar.Open = false
@@ -1291,6 +1299,9 @@ func (p *Plugin) SetCollapsed(collapsed bool) bool {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
+	if closedPanel {
+		p.syncSeparatorExpandedVisual(false)
+	}
 	if nativeOn {
 		p.syncNativeController(gen, false)
 		p.spawnSafe("set-collapsed-refresh", func() {
@@ -1686,6 +1697,7 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	p.moveCancel = cancel
 	p.tuckBar.Open = false
 	p.tuckBar.BusyItemKey = target.StableKey()
+	p.temporaryReveal = true
 	needAHExpand := Section(target.Zone) == SectionAlwaysHidden
 	p.generation++
 	gen := p.generation
@@ -1884,7 +1896,9 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	p.moveCancel = cancel
 	p.cancelAutoCollapseLocked()
 	p.cancelReconcileTimerLocked()
+	closedPanel := p.tuckBar.Open
 	p.tuckBar.Open = false
+	panelListener := p.onStatusChange
 	p.generation++
 	moveGen := p.generation
 	reconcileIdleMin := p.reconcileIdleMin
@@ -1892,6 +1906,11 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	moveIdleMax := p.moveIdleMaxWait
 	cooldownDur := p.userMoveCooldown
 	p.mu.Unlock()
+
+	if closedPanel {
+		p.syncSeparatorExpandedVisual(false)
+		p.notifyStatus(panelListener)
+	}
 
 	// Wait for user input to pause BEFORE expanding spacers or touching the cursor (Ice pattern).
 	if intent.Source == "reconcile" {
@@ -1971,6 +1990,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	cfgSnap := p.cfg.Clone()
 	var expandCtrlGen uint64
 	if needExpand {
+		p.temporaryReveal = true
 		expandCtrlGen = p.nextControllerGenLocked(false)
 	}
 	p.mu.Unlock()
@@ -2313,6 +2333,7 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 	}
 	p.cfg.Collapsed = true
 	p.alwaysHiddenCollapsed = true
+	closedPanel := p.tuckBar.Open
 	p.tuckBar.Open = false
 	p.autoCollapseStop = nil
 	p.generation++
@@ -2320,6 +2341,9 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
+	if closedPanel {
+		p.syncSeparatorExpandedVisual(false)
+	}
 	if nativeOn {
 		p.syncNativeController(nextGen, false)
 	}
@@ -2383,6 +2407,7 @@ func (p *Plugin) Status() Status {
 	return Status{
 		Enabled:               p.state == plugin.StateActive && p.cfg.Enabled,
 		Collapsed:             p.cfg.Collapsed,
+		TemporaryReveal:       p.nativeActive && p.temporaryReveal,
 		ExpandMode:            p.cfg.ExpandMode,
 		ExpandTrigger:         p.cfg.ExpandTrigger,
 		HoverDelayMs:          p.cfg.HoverDelayMs,

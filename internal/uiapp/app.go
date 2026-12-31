@@ -39,6 +39,7 @@ type Controller struct {
 	manager        *plugin.Manager
 	watcher        *config.Watcher
 	tray           *desktop.Tray
+	trayCompact    *core.Signal[bool]
 	trayPanel      *core.Window
 	tuckBarPanel   *core.Window
 	boundMainWin   *core.Window
@@ -324,7 +325,11 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		SimResultText:    core.NewSignal(cx, "只显示结果，不会发送按键。"),
 		Plugins:          core.NewSignalFunc(cx, []plugin.Snapshot(nil), snapshotsEqual),
 		MenuBarConfig:    core.NewSignalFunc(cx, mc, menuBarConfigEqual),
-		MenuBarStatus:    core.NewSignalFunc(cx, menubar.Status{Enabled: mc.Enabled, Collapsed: mc.Collapsed, AlwaysVisible: mc.AlwaysVisible, HiddenItems: mc.HiddenItems}, menuBarStatusEqual),
+		MenuBarStatus: core.NewSignalFunc(cx, menubar.Status{
+			Enabled: mc.Enabled, Collapsed: mc.Collapsed,
+			SeparatorStyle: mc.SeparatorStyle, ExpandMode: mc.ExpandMode,
+			AlwaysVisible: mc.AlwaysVisible, HiddenItems: mc.HiddenItems,
+		}, menuBarStatusEqual),
 		CaptureConfig:    core.NewSignal(cx, cc),
 		CaptureStatus:    core.NewSignalFunc(cx, capture.Status{Enabled: cc.Enabled}, captureStatusEqual),
 		KeepAwakeConfig:  core.NewSignal(cx, kc),
@@ -437,19 +442,8 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 			done := make(chan struct{})
 			c.safePost(func() {
 				defer close(done)
-				if c.tray == nil {
-					return
-				}
-				if compact {
-					if c.ShowTrayTitle.Get() {
-						c.tray.SetTitle("")
-					}
-					return
-				}
-				if c.ShowTrayTitle.Get() {
-					c.tray.SetTitle(brand.AppName)
-				} else {
-					c.tray.SetTitle("")
+				if c.trayCompact != nil {
+					c.trayCompact.Set(compact)
 				}
 			})
 			select {
@@ -1057,6 +1051,49 @@ func (c *Controller) syncTuckBarPanel(st menubar.Status) {
 	}
 }
 
+// A floating Tuck Bar leaves the physical spacer collapsed. Follow the
+// panel instead of the saved inline preference when choosing the pose.
+func trayAppearance(st menubar.Status, showTitle, compact bool) (icon []byte, title string) {
+	if st.Enabled && !st.ReadOnlyConflict && st.SeparatorStyle == "whale" {
+		if st.TuckBar.Open || st.TemporaryReveal || (st.ExpandMode == "inline" && !st.Collapsed) {
+			return assets.WhaleSwimPNG, ""
+		}
+		return assets.WhalePeekPNG, ""
+	}
+	if showTitle && !compact {
+		title = brand.AppName
+	}
+	return assets.TrayTemplatePNG, title
+}
+
+func (c *Controller) mountTray(app *core.Scope, panel *core.Window) {
+	c.trayCompact = core.NewSignal(app, false)
+	icon, trayTitle := trayAppearance(c.MenuBarStatus.Get(), c.ShowTrayTitle.Get(), false)
+	c.tray = desktop.NewTray(app, desktop.TrayOptions{
+		Icon:     icon,
+		Template: true,
+		Title:    trayTitle,
+		Tooltip:  brand.AppName,
+		Panel:    panel,
+		Menu: func() []desktop.MenuItem {
+			return c.buildTrayMenu(app)
+		},
+	})
+	// Geometry, health and telemetry also update MenuBarStatus. Only send a
+	// tray change to AppKit when the actual image or title changes.
+	app.Effect(func() {
+		nextIcon, nextTitle := trayAppearance(c.MenuBarStatus.Get(), c.ShowTrayTitle.Get(), c.trayCompact.Get())
+		if !slices.Equal(icon, nextIcon) {
+			icon = nextIcon
+			c.tray.SetIcon(icon, true)
+		}
+		if trayTitle != nextTitle {
+			trayTitle = nextTitle
+			c.tray.SetTitle(trayTitle)
+		}
+	})
+}
+
 func (c *Controller) setupTray(app *core.Scope) {
 	panel := desktop.OpenPanel(app, desktop.PanelOptions{
 		Width:      344,
@@ -1070,20 +1107,7 @@ func (c *Controller) setupTray(app *core.Scope) {
 		})
 	})
 	c.trayPanel = panel
-	trayTitle := ""
-	if c.ShowTrayTitle.Get() {
-		trayTitle = brand.AppName
-	}
-	c.tray = desktop.NewTray(app, desktop.TrayOptions{
-		Icon:     assets.TrayTemplatePNG,
-		Template: true,
-		Title:    trayTitle,
-		Tooltip:  brand.AppName,
-		Panel:    panel,
-		Menu: func() []desktop.MenuItem {
-			return c.buildTrayMenu(app)
-		},
-	})
+	c.mountTray(app, panel)
 	// Subscribe to real macOS tray visibility (behind notch / pushed off / fullscreen / auto-hide).
 	// nsgo initializes Tray.Visible() to false until macOS delivers the first tray layout report,
 	// so wait past a brief startup grace window (or until tray was previously visible) before alerting,
@@ -1600,13 +1624,6 @@ func (c *Controller) SetShowTrayTitle(show bool) {
 	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 	c.ShowTrayTitle.Set(show)
-	if c.tray != nil {
-		if show {
-			c.tray.SetTitle(brand.AppName)
-		} else {
-			c.tray.SetTitle("")
-		}
-	}
 	c.scheduleSaveConfig(cfgCopy)
 	c.appendLog("顶栏显示 Tuck 名称已" + boolText(show, "开启", "关闭"))
 }

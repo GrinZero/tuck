@@ -322,7 +322,7 @@ static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
     [gTuckScreenMetricsLock unlock];
 }
 
-// Forward declarations for native Swept Breach whale-tail separator renderer & animation control.
+// Forward declarations for native whale-tail separator renderer & animation control.
 static void tuckStopWhaleAnimTimer(void);
 static void tuckStartWhaleHoverPulse(void);
 
@@ -376,23 +376,6 @@ static inline double tuckClampD(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static inline double tuckLerpD(double a, double b, double t) {
-    return a + (b - a) * t;
-}
-
-static inline double tuckEaseOutCubicD(double t) {
-    t = tuckClampD(t, 0.0, 1.0);
-    double inv = 1.0 - t;
-    return 1.0 - inv * inv * inv;
-}
-
-static inline double tuckSpringOutD(double t, double damping, double freq) {
-    t = tuckClampD(t, 0.0, 1.0);
-    if (t <= 0.0) return 0.0;
-    if (t >= 1.0) return 1.0;
-    return 1.0 - exp(-damping * t) * cos(freq * t);
-}
-
 static BOOL tuckReduceMotionEnabled(void) {
     NSWorkspace *ws = [NSWorkspace sharedWorkspace];
     if (ws && [ws respondsToSelector:@selector(accessibilityDisplayShouldReduceMotion)]) {
@@ -401,28 +384,18 @@ static BOOL tuckReduceMotionEnabled(void) {
     return NO;
 }
 
-// Draws Tuck's Swept Breach humpback whale fluke (V2 Option 2) centered around (0, 0).
-static void tuckAddSweptBreachFlukePath(CGContextRef ctx, CGFloat spread, CGFloat flex) {
-    const CGFloat s = spread;
-    const CGFloat fx = flex * 2.5;
-    CGContextBeginPath(ctx);
-    CGContextMoveToPoint(ctx, -3.8 + fx * 0.5, 7.6);
-    CGContextAddCurveToPoint(ctx, -2.6 + fx * 0.3, 4.4, -1.8 + fx * 0.15, 2.0, -2.2, 0.2);
-    CGContextAddCurveToPoint(ctx, -4.8 * s, -0.3, -8.6 * s, 0.1, -11.8 * s, -1.7);
-    CGContextAddCurveToPoint(ctx, -12.5 * s, -2.1, -12.3 * s, -2.9, -11.4 * s, -3.7);
-    CGContextAddCurveToPoint(ctx, -8.2 * s, -6.5, -3.7 * s, -6.9, -0.9 * s, -3.8);
-    CGContextAddLineToPoint(ctx, 0.0, -2.1);
-    CGContextAddLineToPoint(ctx, 0.9 * s, -3.8);
-    CGContextAddCurveToPoint(ctx, 3.7 * s, -6.9, 8.2 * s, -6.5, 11.4 * s, -3.7);
-    CGContextAddCurveToPoint(ctx, 12.3 * s, -2.9, 12.5 * s, -2.1, 11.8 * s, -1.7);
-    CGContextAddCurveToPoint(ctx, 8.6 * s, 0.1, 4.8 * s, -0.3, 2.2, 0.2);
-    CGContextAddCurveToPoint(ctx, 1.8 + fx * 0.15, 2.0, 2.6 + fx * 0.3, 4.4, 3.8 + fx * 0.5, 7.6);
-    CGContextClosePath(ctx);
+// The 16 pt silhouette leaves 1 pt inside the template and 4 pt outside
+// on each side. Text and drag markers still use AppKit sizing.
+static const CGFloat kTuckWhaleImageSize = 18.0;
+static const CGFloat kTuckWhaleSlotWidth = 26.0;
+
+static CGFloat tuckSeparatorLength(NSString *style, BOOL showDragMarkers) {
+    if (gTuckMoveOverrideCompactSep) return 16.0;
+    if (!showDragMarkers && [style isEqualToString:@"whale"]) return kTuckWhaleSlotWidth;
+    return NSVariableStatusItemLength;
 }
 
-// Exported production CoreGraphics renderer for the Swept Breach whale-tail separator.
-// Expects a top-left-origin (flipped) CGContext of size (width x height).
-// Used by both live NSStatusBarButton template rendering and isolated native verification.
+// The AppKit template and offscreen renderer both use a top-left origin.
 void tuck_menubar_draw_whale_tail_cg(
     CGContextRef ctx,
     CGFloat width,
@@ -433,116 +406,50 @@ void tuck_menubar_draw_whale_tail_cg(
     double hover_pulse,
     int32_t dark_mode
 ) {
-    if (!ctx || width <= 0.0 || height <= 0.0) {
-        return;
-    }
+    if (!ctx || width <= 0.0 || height <= 0.0) return;
 
-    const double p = tuckClampD(progress, 0.0, 1.0);
-    const double hp = tuckClampD(hover_pulse, 0.0, 1.0);
-    const double fromDir = (from_collapsed > 0.5) ? -1.0 : 1.0; // -1 = Left (collapsed), +1 = Right (expanded)
-    const double toDir = (to_collapsed > 0.5) ? -1.0 : 1.0;
-    const BOOL isTransition = (fabs(fromDir - toDir) > 0.5) && (p < 1.0);
-
-    const double leftAng = -0.56;  // -32 deg clear leftward sweep
-    const double rightAng = 0.56;  // +32 deg clear rightward sweep (64 deg total contrast)
-    const CGFloat seaY = 6.9;
-
-    double dir = toDir;
-    double ty = 0.4;
-    double spread = 1.02;
-    double waveAmp = 0.32;
-    double wavePhase = 0.0;
-    double dropP = -1.0;
-    double dropDir = toDir;
-    double extraAng = 0.0;
-
-    if (isTransition) {
-        double sp = tuckSpringOutD(p, 6.0, 11.5);
-        dir = tuckLerpD(fromDir, toDir, sp);
-        double mid = sin(tuckClampD(p / 0.78, 0.0, 1.0) * M_PI);
-        ty = 0.4 - 2.3 * mid;
-        spread = 1.02 + 0.12 * mid;
-        waveAmp = tuckLerpD(2.0, 0.32, tuckEaseOutCubicD(p));
-        wavePhase = p * 10.5;
-        if (p >= 0.18 && p <= 0.96) {
-            dropP = (p - 0.18) / 0.78;
-        }
-    } else if (hp > 0.001 && hp < 0.999) {
-        double env = sin(hp * M_PI);
-        ty = 0.4 - 1.05 * env;
-        extraAng = sin(hp * M_PI * 2.0) * 0.065 * env;
-        spread = 1.02 + 0.04 * env;
-        waveAmp = 0.32 + 0.55 * env;
-        wavePhase = hp * 7.5;
-    }
-
-    double normDir = (dir + 1.0) * 0.5;
-    double ang = tuckLerpD(leftAng, rightAng, normDir) + extraAng;
-    double tx = tuckLerpD(-1.8, 1.8, normDir);
-    double flex = tuckClampD(dir, -1.25, 1.25) * 1.05;
-
+    double p = tuckClampD(progress, 0.0, 1.0);
+    double from = from_collapsed > 0.5 ? -1.0 : 1.0; // Left = collapsed.
+    double to = to_collapsed > 0.5 ? -1.0 : 1.0;
+    double dir = from + (to - from) * (0.5 - 0.5 * cos(M_PI * p));
+    double lift = (from == to ? 0.0 : 1.2 * sin(M_PI * p))
+                + 0.45 * sin(M_PI * tuckClampD(hover_pulse, 0.0, 1.0));
+    CGFloat scale = fmin(width, height) / kTuckWhaleImageSize;
+    CGFloat ink = dark_mode ? 1.0 : 0.0;
     CGContextSaveGState(ctx);
-    CGContextSetAllowsAntialiasing(ctx, true);
-    CGContextSetShouldAntialias(ctx, true);
-
-    CGFloat scale = fmin(width / 28.0, height / 22.0);
     CGContextTranslateCTM(ctx, width * 0.5, height * 0.5);
     CGContextScaleCTM(ctx, scale, scale);
+    CGContextTranslateCTM(ctx, -9.0, -9.0);
+    CGContextSetRGBFillColor(ctx, ink, ink, ink, 1);
+    CGContextSetRGBStrokeColor(ctx, ink, ink, ink, 1);
 
-    CGFloat inkR = dark_mode ? 0.957 : 0.0;
-    CGFloat inkG = dark_mode ? 0.973 : 0.0;
-    CGFloat inkB = dark_mode ? 1.000 : 0.0;
-
-    // 1. Fluke silhouette clipped cleanly above the tidal waterline.
-    CGContextSaveGState(ctx);
-    CGContextClipToRect(ctx, CGRectMake(-16.0, -14.0, 32.0, seaY + 14.2));
-    CGContextTranslateCTM(ctx, (CGFloat)tx, (CGFloat)(ty + 3.2));
-    CGContextRotateCTM(ctx, (CGFloat)ang);
-    CGContextTranslateCTM(ctx, 0.0, -3.2);
-    CGContextScaleCTM(ctx, 0.86, 0.86);
-    CGContextSetRGBFillColor(ctx, inkR, inkG, inkB, 1.0);
-    tuckAddSweptBreachFlukePath(ctx, (CGFloat)spread, (CGFloat)flex);
-    CGContextFillPath(ctx);
-    CGContextRestoreGState(ctx);
-
-    // 2. Two minimal geometric water droplets arcing cleanly during transition peak.
-    if (dropP > 0.0 && dropP < 1.0) {
-        double da = sin(dropP * M_PI) * 0.86;
-        double eOut = tuckEaseOutCubicD(dropP);
-        CGFloat d1x = (CGFloat)(dropDir * tuckLerpD(3.5, 11.5, eOut));
-        CGFloat d1y = (CGFloat)(tuckLerpD(1.0, -6.2, dropP) + 4.8 * dropP * dropP);
-        CGFloat d1r = (CGFloat)tuckLerpD(1.15, 0.50, dropP);
-        CGFloat d2x = (CGFloat)(dropDir * tuckLerpD(1.5, 8.2, eOut));
-        CGFloat d2y = (CGFloat)(tuckLerpD(2.5, -4.4, dropP) + 4.0 * dropP * dropP);
-        CGFloat d2r = (CGFloat)tuckLerpD(0.95, 0.40, dropP);
-
-        CGContextSaveGState(ctx);
-        CGContextSetRGBFillColor(ctx, inkR, inkG, inkB, (CGFloat)da);
-        CGContextFillEllipseInRect(ctx, CGRectMake(d1x - d1r, d1y - d1r, d1r * 2.0, d1r * 2.0));
-        CGContextFillEllipseInRect(ctx, CGRectMake(d2x - d2r, d2y - d2r, d2r * 2.0, d2r * 2.0));
-        CGContextRestoreGState(ctx);
-    }
-
-    // 3. Calm / rippling horizontal tidal waterline.
-    CGContextSaveGState(ctx);
-    CGContextSetRGBStrokeColor(ctx, inkR, inkG, inkB, 1.0);
-    CGContextSetLineWidth(ctx, 1.55);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    // Trace the flukes in their local coordinates, then finish the same
+    // path in image coordinates so the base always rests above the wave.
+    CGFloat base = 9.0 - 2.7 * dir;
+    CGAffineTransform pivot = CGAffineTransformMakeTranslation(9.0 + 0.72 * dir, 7.25 - lift);
+    pivot = CGAffineTransformScale(CGAffineTransformRotate(pivot, 0.38 * dir), 0.86, 0.95);
+    CGPoint neck = CGPointApplyAffineTransform(CGPointMake(-1.85, 0.9), pivot);
     CGContextBeginPath(ctx);
-    for (int i = 0; i <= 23; i++) {
-        double x = -11.5 + (double)i;
-        double env = cos((x / 11.5) * (M_PI * 0.5));
-        double y = (double)seaY + sin(x * 0.55 + wavePhase) * waveAmp * env;
-        if (i == 0) {
-            CGContextMoveToPoint(ctx, (CGFloat)x, (CGFloat)y);
-        } else {
-            CGContextAddLineToPoint(ctx, (CGFloat)x, (CGFloat)y);
-        }
-    }
-    CGContextStrokePath(ctx);
+    CGContextMoveToPoint(ctx, base - 2.8, 12.8);
+    CGContextAddCurveToPoint(ctx, base - 1.5, 11.75, 7.2 + 0.4 * dir, 9.2 - lift, neck.x, neck.y);
+    CGContextSaveGState(ctx);
+    CGContextConcatCTM(ctx, pivot);
+    CGContextAddCurveToPoint(ctx, -3.0, 0.2, -6.8, 0.6, -7.5, -2.85);
+    CGContextAddCurveToPoint(ctx, -7.7, -3.65, -7.5, -4.0, -6.7, -3.95);
+    CGContextAddCurveToPoint(ctx, -3.6, -3.85, -1.6, -3.35, 0.0, -1.1);
+    CGContextAddCurveToPoint(ctx, 1.6, -3.35, 3.6, -3.85, 6.7, -3.95);
+    CGContextAddCurveToPoint(ctx, 7.5, -4.0, 7.7, -3.65, 7.5, -2.85);
+    CGContextAddCurveToPoint(ctx, 6.8, 0.6, 3.0, 0.2, 1.85, 0.9);
     CGContextRestoreGState(ctx);
+    CGContextAddCurveToPoint(ctx, 10.8 + 0.4 * dir, 9.2 - lift, base + 1.5, 11.75, base + 2.8, 12.8);
+    CGContextClosePath(ctx);
+    CGContextFillPath(ctx);
 
+    CGContextSetLineWidth(ctx, 1.6);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextMoveToPoint(ctx, 1.8, 15.25);
+    CGContextAddCurveToPoint(ctx, 6.6, 13.7, 11.4, 16.8, 16.2, 15.25);
+    CGContextStrokePath(ctx);
     CGContextRestoreGState(ctx);
 }
 
@@ -552,7 +459,7 @@ static NSImage *tuckCreateWhaleTailTemplateImage(
     double progress,
     double hoverPulse
 ) {
-    NSSize sz = NSMakeSize(26.0, 18.0);
+    NSSize sz = NSMakeSize(kTuckWhaleImageSize, kTuckWhaleImageSize);
     NSImage *img = [NSImage imageWithSize:sz flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
         CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
         if (!ctx) return NO;
@@ -1283,7 +1190,7 @@ void tuck_menubar_set_move_override(
                 gTuckMoveOverrideAnchorAHSpacer = (active != 0 && anchor_ah_spacer != 0);
 
                 if (gTuckSeparatorItem) {
-                    CGFloat sepLen = gTuckMoveOverrideCompactSep ? 16.0 : NSVariableStatusItemLength;
+                    CGFloat sepLen = tuckSeparatorLength(gTuckAppliedStyle, gTuckLastShowDragMarkers);
                     if (fabs(gTuckSeparatorItem.length - sepLen) > 0.5) {
                         gTuckSeparatorItem.length = sepLen;
                     }
@@ -1394,6 +1301,9 @@ void tuck_menubar_set_controller_v2(
                     }
                     tuckCreateStatusItems(bar, always_hidden_enabled != 0);
 
+                    // A physical reveal (e.g. clicking a floating item or Cmd-drag)
+                    // dismisses the Tuck Bar, so its visual override must not survive.
+                    if (!hidden_collapsed) gTuckTuckBarExpanded = NO;
                     BOOL visualCollapsed = (hidden_collapsed != 0) && !gTuckTuckBarExpanded;
                     if (gTuckSeparatorItem.button) {
                         tuckApplySeparatorVisual(
@@ -1405,7 +1315,7 @@ void tuck_menubar_set_controller_v2(
                         );
                     }
 
-                    CGFloat wantSepLen = (gTuckMoveOverrideActive && gTuckMoveOverrideCompactSep) ? 16.0 : NSVariableStatusItemLength;
+                    CGFloat wantSepLen = tuckSeparatorLength(styleStr, show_drag_markers != 0);
                     if (gTuckSeparatorItem && fabs(gTuckSeparatorItem.length - wantSepLen) > 0.5) {
                         gTuckSeparatorItem.length = wantSepLen;
                     }

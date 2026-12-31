@@ -245,6 +245,7 @@ type TelemetryMetrics struct {
 type Status struct {
 	Enabled               bool             `json:"enabled"`
 	Collapsed             bool             `json:"collapsed"`
+	TemporaryReveal       bool             `json:"temporary_reveal,omitempty"`
 	ExpandMode            string           `json:"expand_mode"` // "tuck_bar" or "inline"
 	ExpandTrigger         string           `json:"expand_trigger"`
 	HoverDelayMs          int              `json:"hover_delay_ms"`

@@ -93,6 +93,7 @@ func liveMenuItemsEqual(a, b []menubar.LiveMenuItem) bool {
 
 func menuBarStatusEqual(a, b menubar.Status) bool {
 	if a.Enabled != b.Enabled ||
+		a.TemporaryReveal != b.TemporaryReveal ||
 		a.Collapsed != b.Collapsed ||
 		a.ExpandMode != b.ExpandMode ||
 		a.ExpandTrigger != b.ExpandTrigger ||

@@ -596,6 +596,10 @@ func TestTuckBarTemporaryRevealClickAndSystemDragMarkers(t *testing.T) {
 		t.Fatalf("expected Tuck Bar closed after triggering item")
 	}
 
+	if !p.Status().TemporaryReveal {
+		t.Fatal("the whale should stay expanded until the temporary reveal is restored")
+	}
+
 	// System Cmd+Drag start expands with drag markers, end clears markers.
 	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start"})
 	if !p.Status().SystemDragActive {
@@ -609,8 +613,8 @@ func TestTuckBarTemporaryRevealClickAndSystemDragMarkers(t *testing.T) {
 	}
 
 	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end"})
-	if p.Status().SystemDragActive {
-		t.Fatalf("expected SystemDragActive=false after sys_drag_end")
+	if p.Status().SystemDragActive || p.Status().TemporaryReveal {
+		t.Fatal("drag markers and the temporary reveal should clear after sys_drag_end")
 	}
 }
 

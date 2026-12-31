@@ -2182,7 +2182,7 @@ func renderAdvancedSettingsSheet(_ *core.Scope, ctrl *Controller) core.Node {
 						),
 						hstack(
 							core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifySpaceBetween},
-							core.Text{Content: "顶栏托盘显示 Tuck 名称", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Mid} }},
+							core.Text{Content: "显示 Tuck 名称（鲸尾配对时隐藏）", StyleFunc: func() core.Style { return core.Style{FontSize: 12, Color: paletteFor(ctrl.IsDark.Get()).Mid} }},
 							ui.Switch{
 								TestID:   "settings-show-tray-title",
 								Checked:  ctrl.ShowTrayTitle.Get,
