@@ -69,9 +69,19 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawGeom), &snap); err != nil {
 		t.Fatalf("json.Unmarshal into LiveSnapshot failed: %v\nraw=%s", err, rawGeom)
 	}
+	for _, it := range snap.Items {
+		if menubar.IsHelperProcessIdentity(it.BundleID) ||
+			menubar.IsHelperProcessIdentity(it.Title) ||
+			menubar.IsHelperProcessIdentity(it.Owner) {
+			t.Errorf("live geometry probe leaked background helper process: %+v", it)
+		}
+		if menubar.IsTuckOwnItem(it) {
+			t.Errorf("live geometry probe leaked Tuck own status item: %+v", it)
+		}
+	}
 
 	// 2. Live read-only AX identity resolver JSON contract.
-	rawAX, err := sysbridge.MenuBarResolveAXJSON(200)
+	rawAX, err := sysbridge.MenuBarResolveAXJSON(600)
 	if err != nil {
 		t.Fatalf("MenuBarResolveAXJSON failed: %v", err)
 	}
@@ -103,11 +113,19 @@ func TestLiveDylibMenuBarJSONContractUnmarshal(t *testing.T) {
 		Icons               map[string]struct {
 			PNGB64        string `json:"png_b64"`
 			HasRealPixels bool   `json:"has_real_pixels"`
+			EmptyOnScreen bool   `json:"empty_on_screen"`
 			Source        string `json:"source"`
 		} `json:"icons"`
 	}
 	if err := json.Unmarshal([]byte(rawCap), &capResp); err != nil {
 		t.Fatalf("json.Unmarshal capture_icons failed: %v\nraw=%s", err, rawCap)
+	}
+	if iconsMap, ok := genericCap["icons"].(map[string]any); ok {
+		for wid, v := range iconsMap {
+			if m, ok := v.(map[string]any); ok {
+				assertJSONKeysAreBooleans(t, "capture_icons.icons["+wid+"]", m, []string{"has_real_pixels", "empty_on_screen"})
+			}
+		}
 	}
 
 	// 4. Read-only user idle timer contract (must never touch cursor or return negative duration).

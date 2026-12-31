@@ -174,7 +174,8 @@ type AXIdentity struct {
 type CapturedIcon struct {
 	PNGData       []byte
 	HasRealPixels bool
-	Source        string // "live", "cache", "fallback"
+	EmptyOnScreen bool   // true when window claimed on-screen under Screen Recording yet drew zero visible pixels
+	Source        string // "live", "cache", "fallback", "empty_on_screen"
 }
 
 // IconCaptureResult is the batch response from on-demand icon capture.

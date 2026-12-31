@@ -54,6 +54,7 @@ type Plugin struct {
 	liveItems             []LiveMenuItem
 	axCache               map[uint32]AXIdentity
 	iconCache             map[uint32]CapturedIcon
+	emptyOnScreenWIDs     map[uint32]bool
 	bridgeError           string
 	nativeActive          bool
 	readOnlyConflict      bool
@@ -136,7 +137,7 @@ func NewWithBackend(callbacks plugin.HostCallbacks, enableNativeItems bool, back
 		settleMaxWait:         280 * time.Millisecond,
 		verifyDelay:           120 * time.Millisecond,
 		collapseDelay:         100 * time.Millisecond,
-		axTimeoutMs:           500,
+		axTimeoutMs:           800,
 		reconcileIdleMin:      1200 * time.Millisecond,
 		reconcileDebounce:     600 * time.Millisecond,
 		reconcileDefer:        1500 * time.Millisecond,
@@ -147,6 +148,7 @@ func NewWithBackend(callbacks plugin.HostCallbacks, enableNativeItems bool, back
 		cfg:                   config.DefaultMenuBarConfig(),
 		axCache:               make(map[uint32]AXIdentity),
 		iconCache:             make(map[uint32]CapturedIcon),
+		emptyOnScreenWIDs:     make(map[uint32]bool),
 		alwaysHiddenCollapsed: true,
 		trayVisible:           true,
 		tuckBarBlurGuard:      180 * time.Millisecond,
@@ -926,11 +928,14 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 		}
 	}
 
-	// If Screen Recording was revoked, drop cached real pixels immediately.
+	// If Screen Recording was revoked, drop cached real pixels and empty-on-screen flags immediately.
 	if !snap.ScreenCaptureAccess {
 		if len(p.iconCache) > 0 {
 			p.iconCache = make(map[uint32]CapturedIcon)
 			go p.backend.ClearIconCache()
+		}
+		if len(p.emptyOnScreenWIDs) > 0 {
+			p.emptyOnScreenWIDs = make(map[uint32]bool)
 		}
 	}
 
@@ -960,6 +965,8 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 		}
 	}
 
+	snap.Items = FilterPhantomMenuItems(snap.Items, snap, p.emptyOnScreenWIDs)
+	p.lastSnap = cloneLiveSnapshot(snap)
 	p.liveItems = cloneLiveItems(snap.Items)
 	if snap.ConflictLevel == "confirmed" {
 		p.readOnlyConflict = true
@@ -1064,8 +1071,12 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		for wid, id := range identities {
 			p.axCache[wid] = id
 		}
+		needIconRefresh := false
 		for i := range p.liveItems {
-			if ax, ok := identities[p.liveItems[i].WindowID]; ok {
+			wid := p.liveItems[i].WindowID
+			if ax, ok := identities[wid]; ok {
+				prevBundle := p.liveItems[i].BundleID
+				prevApp := p.liveItems[i].AppName
 				if ax.BundleID != "" {
 					p.liveItems[i].BundleID = ax.BundleID
 				}
@@ -1078,8 +1089,19 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 				if strings.TrimSpace(ax.Title) != "" {
 					p.liveItems[i].Badge = strings.TrimSpace(ax.Title)
 				}
+				identityImproved := (prevBundle == "" || strings.EqualFold(prevBundle, "com.apple.controlcenter")) &&
+					ax.BundleID != "" && !strings.EqualFold(ax.BundleID, "com.apple.controlcenter") ||
+					(prevApp == "" || strings.EqualFold(prevApp, "Control Center")) &&
+						ax.AppName != "" && !strings.EqualFold(ax.AppName, "Control Center")
+				if identityImproved && !p.liveItems[i].HasRealPixels {
+					delete(p.iconCache, wid)
+					p.liveItems[i].PNGData = nil
+					needIconRefresh = true
+				}
 			}
 		}
+		p.liveItems = FilterPhantomMenuItems(p.liveItems, p.lastSnap, p.emptyOnScreenWIDs)
+		p.lastSnap.Items = cloneLiveItems(p.liveItems)
 		if p.tuckBar.Open {
 			p.tuckBar.Items = p.collectTuckBarItemsLocked()
 		}
@@ -1087,6 +1109,9 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		shouldReconcile := p.hasPendingUnattemptedReconcileLocked()
 		listener := p.onStatusChange
 		p.mu.Unlock()
+		if needIconRefresh {
+			p.maybeCaptureIconsAsync(gen)
+		}
 		if shouldReconcile {
 			p.maybeScheduleReconcile("ax_resolved")
 		}
@@ -1146,8 +1171,16 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 		}
 		if !res.ScreenCaptureAccess {
 			p.iconCache = make(map[uint32]CapturedIcon)
+			p.emptyOnScreenWIDs = make(map[uint32]bool)
 		}
+		prunedEmpty := false
 		for wid, ic := range res.Icons {
+			if ic.HasRealPixels {
+				delete(p.emptyOnScreenWIDs, wid)
+			} else if res.ScreenCaptureAccess && ic.EmptyOnScreen {
+				p.emptyOnScreenWIDs[wid] = true
+				prunedEmpty = true
+			}
 			if len(ic.PNGData) > 0 {
 				icCopy := ic
 				icCopy.PNGData = slices.Clone(ic.PNGData)
@@ -1160,6 +1193,11 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 				p.liveItems[i].HasRealPixels = ic.HasRealPixels
 				p.liveItems[i].PixelSource = ic.Source
 			}
+		}
+		if prunedEmpty {
+			p.lastSnap.ScreenCaptureAccess = res.ScreenCaptureAccess
+			p.liveItems = FilterPhantomMenuItems(p.liveItems, p.lastSnap, p.emptyOnScreenWIDs)
+			p.lastSnap.Items = cloneLiveItems(p.liveItems)
 		}
 		if p.tuckBar.Open {
 			p.tuckBar.Items = p.collectTuckBarItemsLocked()

@@ -67,6 +67,7 @@ static const NSTimeInterval kTuckIconCacheTTL = 60.0;
 static NSLock *gTuckAXCacheLock = nil;
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gTuckAXByWID = nil;
 static NSMutableDictionary<NSNumber *, NSNumber *> *gTuckAXNoExtrasExpiry = nil;
+static NSMutableSet<NSNumber *> *gTuckAXKnownExtrasPIDs = nil;
 static uint64_t gTuckAXLastWinSig = 0;
 static CFAbsoluteTime gTuckAXCacheUpdatedAt = 0;
 static const NSTimeInterval kTuckAXCacheTTL = 30.0;
@@ -171,6 +172,7 @@ static void tuckEnsureMenuBarState(void) {
         gTuckAXCacheLock = [[NSLock alloc] init];
         gTuckAXByWID = [NSMutableDictionary dictionary];
         gTuckAXNoExtrasExpiry = [NSMutableDictionary dictionary];
+        gTuckAXKnownExtrasPIDs = [NSMutableSet set];
         gTuckProbeCacheLock = [[NSLock alloc] init];
         gTuckScreenMetricsLock = [[NSLock alloc] init];
     });
@@ -566,6 +568,7 @@ static void tuckInstallAuxMonitorsOnce(void) {
                     gTuckAXCacheUpdatedAt = 0;
                     gTuckAXLastWinSig = 0;
                     [gTuckAXNoExtrasExpiry removeAllObjects];
+                    [gTuckAXKnownExtrasPIDs removeAllObjects];
                 } @finally {
                     [gTuckAXCacheLock unlock];
                 }
@@ -1387,6 +1390,85 @@ static BOOL tuckCachedPreflightScreenCapture(void) {
     return hasScreenCap;
 }
 
+static BOOL tuckIsBackgroundHelperIdentifier(NSString *raw) {
+    if (!raw || raw.length == 0) return NO;
+    NSString *low = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (low.length == 0) return NO;
+    if ([low hasPrefix:@"com.electron."] && ([low hasSuffix:@".helper"] || [low containsString:@".helper."])) {
+        return YES;
+    }
+    if ([low containsString:@".helper.renderer"] ||
+        [low containsString:@".helper.gpu"] ||
+        [low containsString:@".helper.plugin"] ||
+        [low containsString:@".helper.alerts"] ||
+        [low containsString:@".helper.eh"] ||
+        [low containsString:@".helper.np"] ||
+        [low containsString:@"helper (renderer)"] ||
+        [low containsString:@"helper (gpu)"] ||
+        [low containsString:@"helper (plugin)"] ||
+        [low containsString:@"helper (alerts)"] ||
+        [low hasSuffix:@".xpc"] ||
+        [low hasSuffix:@".xpcservice"] ||
+        [low containsString:@"crashpad_handler"] ||
+        [low isEqualToString:@"com.apple.safariplatformsupport.helper"] ||
+        [low hasPrefix:@"com.apple.webkit."]) {
+        return YES;
+    }
+    // Raw reverse-DNS bundle ID ending in ".helper" (e.g. "com.electron.lark.helper",
+    // "com.bytedance.feishu.helper", "com.google.chrome.helper").
+    if ([low hasSuffix:@".helper"] && [low rangeOfString:@" "].location == NSNotFound) {
+        NSArray<NSString *> *parts = [low componentsSeparatedByString:@"."];
+        if (parts.count >= 3) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL tuckIsKnownSystemStatusTitle(NSString *winTitle) {
+    if (!winTitle || winTitle.length == 0) return NO;
+    static NSSet<NSString *> *sKnown = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sKnown = [NSSet setWithArray:@[
+            @"Clock", @"Battery", @"BentoBox-0", @"WiFi", @"Siri", @"Spotlight",
+            @"Sound", @"Display", @"Bluetooth", @"FocusModes", @"NowPlaying",
+            @"ScreenMirroring", @"AirDrop", @"TimeMachine", @"VPN", @"Weather",
+            @"Timer", @"FastUserSwitching", @"AccessibilityShortcuts", @"Hearing",
+            @"KeyboardBrightness", @"StageManager", @"AudioVideoModule",
+            @"ScreenCapture", @"ScreenSharing",
+        ]];
+    });
+    return [sKnown containsObject:winTitle];
+}
+
+static BOOL tuckIsSystemHostOwnerName(NSString *ownerName) {
+    if (!ownerName || ownerName.length == 0) return NO;
+    return [ownerName isEqualToString:@"Control Center"] ||
+           [ownerName isEqualToString:@"SystemUIServer"] ||
+           [ownerName isEqualToString:@"Spotlight"] ||
+           [ownerName isEqualToString:@"TextInputMenuAgent"] ||
+           [ownerName isEqualToString:@"Window Server"];
+}
+
+static BOOL tuckIsProhibitedBackgroundPID(pid_t pid, NSString *ownerName) {
+    if (pid <= 0) return NO;
+    if (tuckIsSystemHostOwnerName(ownerName)) return NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app) {
+        // Pure UNIX daemon / XPC service without an AppKit NSRunningApplication cannot own a real NSStatusItem.
+        return YES;
+    }
+    if (app.activationPolicy == NSApplicationActivationPolicyProhibited) {
+        return YES;
+    }
+    if (tuckIsBackgroundHelperIdentifier(app.bundleIdentifier) ||
+        tuckIsBackgroundHelperIdentifier(app.localizedName)) {
+        return YES;
+    }
+    return NO;
+}
+
 static NSString *tuckFriendlyDisplayName(NSString *owner, NSString *winTitle, NSString *axApp, NSString *axDesc) {
     if ([winTitle isEqualToString:@"Clock"]) return @"时钟";
     if ([winTitle isEqualToString:@"Battery"]) return @"电池";
@@ -1488,11 +1570,13 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         id titleObj = win[(id)kCGWindowName];
         id ownerObj = win[(id)kCGWindowOwnerName];
         id onScrObj = win[(id)kCGWindowIsOnscreen];
+        id alphaObj = win[(id)kCGWindowAlpha];
         CGWindowID wid = [widObj isKindOfClass:[NSNumber class]] ? (CGWindowID)[(NSNumber *)widObj unsignedIntValue] : 0;
         pid_t ownerPID = [pidObj isKindOfClass:[NSNumber class]] ? (pid_t)[(NSNumber *)pidObj intValue] : 0;
         NSString *title = [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"";
         NSString *ownerName = [ownerObj isKindOfClass:[NSString class]] ? (NSString *)ownerObj : @"";
         BOOL winOnScreen = [onScrObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)onScrObj boolValue] : NO;
+        double winAlpha = [alphaObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)alphaObj doubleValue] : 1.0;
 
         NSDictionary *rec = @{
             @"wid": @(wid),
@@ -1500,6 +1584,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             @"owner": ownerName,
             @"title": title,
             @"on_screen": tuckJSONBool(winOnScreen),
+            @"alpha": @(winAlpha),
             @"x": @((int)llround(rect.origin.x)),
             @"y": @((int)llround(rect.origin.y)),
             @"w": @((int)llround(rect.size.width)),
@@ -1558,16 +1643,24 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     int ahSepX = 0, ahSepW = 0;
     BOOL ahSpacerFound = NO;
     int ahSpacerX = 0, ahSpacerW = 0;
+    BOOL anyOnScreenStatusWin = NO;
+    int externalSpacerCount = [conflictInfo[@"external_spacer_count"] intValue];
 
+    // Pass 1: discover Tuck's own zone boundaries and whether the menu bar is currently on-screen
+    // on this display BEFORE filtering candidate items (eliminates CGWindowList order dependence).
     for (NSDictionary *w in winsByDisp[(NSUInteger)scanDispIdx]) {
         CGWindowID wid = [w[@"wid"] unsignedIntValue];
-        pid_t ownerPID = (pid_t)[w[@"pid"] intValue];
         NSString *title = w[@"title"];
         BOOL winOnScreen = [w[@"on_screen"] boolValue];
+        double winAlpha = [w[@"alpha"] doubleValue];
         int x = [w[@"x"] intValue];
         int y = [w[@"y"] intValue];
         int width = [w[@"w"] intValue];
         int height = [w[@"h"] intValue];
+
+        if (winOnScreen && winAlpha > 0.01 && x >= screenOriginX && width >= 12) {
+            anyOnScreenStatusWin = YES;
+        }
 
         BOOL isAHSpacer = (ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
                           [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_spacer"];
@@ -1604,7 +1697,27 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             sepOnScreen = winOnScreen && x >= screenOriginX;
             continue;
         }
+    }
 
+    // Pass 2: collect genuine managed menu bar items while rejecting invisible (alpha<=0.01),
+    // ordered-out/hidden visible-band ghosts, and prohibited background helper processes.
+    for (NSDictionary *w in winsByDisp[(NSUInteger)scanDispIdx]) {
+        CGWindowID wid = [w[@"wid"] unsignedIntValue];
+        pid_t ownerPID = (pid_t)[w[@"pid"] intValue];
+        NSString *title = w[@"title"];
+        NSString *ownerName = w[@"owner"];
+        BOOL winOnScreen = [w[@"on_screen"] boolValue];
+        double winAlpha = [w[@"alpha"] doubleValue];
+        int x = [w[@"x"] intValue];
+        int width = [w[@"w"] intValue];
+
+        if ((ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
+            (ahSepWinNum != 0 && wid == ahSepWinNum) ||
+            (spacerWinNum != 0 && wid == spacerWinNum) ||
+            (sepWinNum != 0 && wid == sepWinNum)) {
+            continue;
+        }
+        if (winAlpha <= 0.01) continue;
         if (width < 12 || width > 460) continue;
         if ([title hasPrefix:@"Ice.ControlItem."] ||
             [title containsString:@"dev.pocketlake.tuck"] ||
@@ -1612,6 +1725,28 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             continue;
         }
         if (ownerPID == myPID) continue;
+        if (tuckIsBackgroundHelperIdentifier(title) || tuckIsBackgroundHelperIdentifier(ownerName)) {
+            continue;
+        }
+        if (tuckIsProhibitedBackgroundPID(ownerPID, ownerName)) {
+            continue;
+        }
+        // When the menu bar is visibly on screen (not auto-hidden / not fullscreen), a layer-25
+        // window reporting isOnscreen==NO while sitting inside the visible menu bar band (to the
+        // right of the on-screen separator, or inside the display outside any hardware notch) is
+        // an ordered-out / hidden phantom window rather than a real visible status icon.
+        if (!menuAutoHide && anyOnScreenStatusWin && !winOnScreen) {
+            if (sepFound && sepOnScreen && x >= sepX - 2) {
+                continue;
+            }
+            if (x >= screenOriginX && !(notchRightX > 0 && x < notchRightX)) {
+                continue;
+            }
+        }
+        // Without any active spacer, parked offscreen helper windows far left of the display are ghosts.
+        if (!spacerFound && !ahSpacerFound && externalSpacerCount == 0 && !winOnScreen && x < screenOriginX - 4000) {
+            continue;
+        }
         [rawWins addObject:w];
     }
 
@@ -1672,14 +1807,43 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     }
 
     [rawWins sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [a[@"x"] compare:b[@"x"]];
+        NSComparisonResult cmpX = [a[@"x"] compare:b[@"x"]];
+        if (cmpX != NSOrderedSame) return cmpX;
+        return [a[@"wid"] compare:b[@"wid"]];
     }];
+
+    // Deduplicate overlapping shadow windows occupying the exact same (x, width) slot,
+    // preferring on-screen windows, then AX-resolved third-party apps, then known system items.
+    NSMutableArray<NSDictionary *> *dedupWins = [NSMutableArray arrayWithCapacity:rawWins.count];
+    for (NSDictionary *w in rawWins) {
+        if (dedupWins.count > 0) {
+            NSDictionary *prev = dedupWins.lastObject;
+            int px = [prev[@"x"] intValue], pw = [prev[@"w"] intValue];
+            int cx = [w[@"x"] intValue], cw = [w[@"w"] intValue];
+            if (abs(cx - px) <= 2 && abs(cw - pw) <= 2) {
+                int (^scoreWin)(NSDictionary *) = ^int(NSDictionary *d) {
+                    int sc = 0;
+                    if ([d[@"on_screen"] boolValue]) sc += 100;
+                    NSDictionary *axHit = axCacheSnap[d[@"wid"]];
+                    NSString *axBid = axHit ? (axHit[@"bundle_id"] ?: @"") : @"";
+                    if (axBid.length > 0 && ![axBid isEqualToString:@"com.apple.controlcenter"]) sc += 50;
+                    if (tuckIsKnownSystemStatusTitle(d[@"title"])) sc += 25;
+                    return sc;
+                };
+                if (scoreWin(w) > scoreWin(prev)) {
+                    dedupWins[dedupWins.count - 1] = w;
+                }
+                continue;
+            }
+        }
+        [dedupWins addObject:w];
+    }
 
     // Count occurrences of (bundleID + title) to build deterministic disambiguators.
     NSMutableDictionary<NSString *, NSNumber *> *keyCounts = [NSMutableDictionary dictionary];
     NSMutableArray<NSDictionary *> *outItems = [NSMutableArray array];
 
-    for (NSDictionary *w in rawWins) {
+    for (NSDictionary *w in dedupWins) {
         CGWindowID wid = [w[@"wid"] unsignedIntValue];
         int x = [w[@"x"] intValue];
         int y = [w[@"y"] intValue];
@@ -1697,7 +1861,13 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
         pid_t axPID = ax ? (pid_t)[ax[@"pid"] intValue] : (pid_t)[w[@"pid"] intValue];
 
-        if (axPID == myPID || [axBundle isEqualToString:@"dev.pocketlake.tuck"] || [axApp isEqualToString:@"Tuck"]) {
+        if (axPID == myPID ||
+            [axBundle isEqualToString:@"dev.pocketlake.tuck"] ||
+            [axBundle isEqualToString:@"dev.grinzero.tuck"] ||
+            [axApp isEqualToString:@"Tuck"]) {
+            continue;
+        }
+        if (tuckIsBackgroundHelperIdentifier(axBundle) || tuckIsBackgroundHelperIdentifier(axApp)) {
             continue;
         }
         if (sepFound && abs(x - sepX) <= 2 && abs(width - sepW) <= 4) {
@@ -1705,6 +1875,9 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         }
 
         NSString *displayName = tuckFriendlyDisplayName(owner, winTitle, axApp, axDesc);
+        if (tuckIsBackgroundHelperIdentifier(displayName)) {
+            continue;
+        }
         NSString *baseKey = axBundle.length > 0
             ? [NSString stringWithFormat:@"%@::%@", axBundle, winTitle.length > 0 ? winTitle : @"item"]
             : [NSString stringWithFormat:@"%@::%@", owner, winTitle.length > 0 ? winTitle : @"item"];
@@ -1861,6 +2034,7 @@ static void tuckProbeAppsAXParallel(
     NSArray<NSRunningApplication *> *candidates,
     CFAbsoluteTime start,
     double budgetSec,
+    float perAppTimeoutSec,
     NSMutableArray<NSDictionary *> *outItems,
     NSMutableSet<NSNumber *> *outNoExtrasPIDs
 ) {
@@ -1868,7 +2042,10 @@ static void tuckProbeAppsAXParallel(
     if (count == 0) return;
     NSLock *collectLock = [[NSLock alloc] init];
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    // Cap concurrent Mach AX IPC workers so 60+ background apps never starve real menu bar apps.
+    dispatch_semaphore_t sem = dispatch_semaphore_create(12);
     dispatch_apply(count, q, ^(size_t idx) {
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         @autoreleasepool {
             @try {
                 if (CFAbsoluteTimeGetCurrent() - start >= budgetSec) {
@@ -1879,14 +2056,14 @@ static void tuckProbeAppsAXParallel(
                 AXUIElementRef appEl = AXUIElementCreateApplication(pid);
                 if (!appEl) return;
                 @try {
-                    AXUIElementSetMessagingTimeout(appEl, 0.03f);
+                    AXUIElementSetMessagingTimeout(appEl, perAppTimeoutSec);
 
                     CFTypeRef extras = NULL;
                     AXError axErr = AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras);
                     if (axErr == kAXErrorSuccess && extras) {
                         @try {
                             if (CFGetTypeID(extras) == AXUIElementGetTypeID()) {
-                                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.03f);
+                                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, perAppTimeoutSec);
                                 CFTypeRef children = NULL;
                                 if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
                                     @try {
@@ -1910,7 +2087,7 @@ static void tuckProbeAppsAXParallel(
                                                 CFTypeRef childCF = (__bridge CFTypeRef)child;
                                                 if (!childCF || CFGetTypeID(childCF) != AXUIElementGetTypeID()) continue;
                                                 AXUIElementRef cEl = (AXUIElementRef)childCF;
-                                                AXUIElementSetMessagingTimeout(cEl, 0.03f);
+                                                AXUIElementSetMessagingTimeout(cEl, perAppTimeoutSec);
                                                 CGPoint pt = CGPointZero;
                                                 CGSize sz = CGSizeZero;
                                                 NSString *t = @"";
@@ -1949,7 +2126,8 @@ static void tuckProbeAppsAXParallel(
                                                     }
                                                 }
                                                 if (!isfinite(pt.x) || !isfinite(pt.y) || !isfinite(sz.width) || !isfinite(sz.height)) continue;
-                                                if (sz.width < 4 || sz.width > 500) continue;
+                                                // Ignore zero-sized / disabled macOS 26 parked AX slots (e.g. (0,1117) 0x0 or (-1,1116)).
+                                                if (sz.width < 4 || sz.width > 500 || sz.height < 4 || sz.height > 64) continue;
                                                 [local addObject:@{
                                                     @"app_name": appName,
                                                     @"bundle_id": bundleID,
@@ -1992,6 +2170,8 @@ static void tuckProbeAppsAXParallel(
                 }
             } @catch (NSException *ex) {
                 (void)ex;
+            } @finally {
+                dispatch_semaphore_signal(sem);
             }
         }
     });
@@ -2003,6 +2183,7 @@ void tuck_menubar_clear_ax_cache(void) {
     @try {
         [gTuckAXByWID removeAllObjects];
         [gTuckAXNoExtrasExpiry removeAllObjects];
+        [gTuckAXKnownExtrasPIDs removeAllObjects];
         gTuckAXLastWinSig = 0;
         gTuckAXCacheUpdatedAt = 0;
     } @finally {
@@ -2045,11 +2226,19 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                         if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
                             !isfinite(rect.size.width) || !isfinite(rect.size.height)) continue;
                         if (rect.size.height < 18.0 || rect.size.height > 44.0 || rect.size.width < 12.0 || rect.size.width > 460.0) continue;
+                        id alphaObj = win[(id)kCGWindowAlpha];
+                        if ([alphaObj isKindOfClass:[NSNumber class]] && [(NSNumber *)alphaObj doubleValue] <= 0.01) continue;
+                        id titleObj = win[(id)kCGWindowName];
+                        NSString *wTitle = [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"";
+                        if (tuckIsBackgroundHelperIdentifier(wTitle)) continue;
                         id widObj = win[(id)kCGWindowNumber];
                         if (![widObj isKindOfClass:[NSNumber class]]) continue;
                         id pidObj = win[(id)kCGWindowOwnerPID];
+                        id ownerObj = win[(id)kCGWindowOwnerName];
+                        NSString *wOwner = [ownerObj isKindOfClass:[NSString class]] ? (NSString *)ownerObj : @"";
+                        pid_t ownerPID = [pidObj isKindOfClass:[NSNumber class]] ? (pid_t)[(NSNumber *)pidObj intValue] : 0;
+                        if (tuckIsBackgroundHelperIdentifier(wOwner) || tuckIsProhibitedBackgroundPID(ownerPID, wOwner)) continue;
                         if (statusCount < 256) {
-                            pid_t ownerPID = [pidObj isKindOfClass:[NSNumber class]] ? (pid_t)[(NSNumber *)pidObj intValue] : 0;
                             CGWindowID wid = (CGWindowID)[(NSNumber *)widObj unsignedIntValue];
                             int cx = (int)llround(rect.origin.x + rect.size.width / 2.0);
                             int wy = (int)llround(rect.origin.y);
@@ -2077,6 +2266,7 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
             // Whenever the status-bar layout signature changes (e.g. an existing app or Control Center module enables
             // a new menu bar icon), immediately clear the bounded negative PID cache so newly enabled items are never missed!
             NSMutableSet<NSNumber *> *noExtrasSnap = nil;
+            NSSet<NSNumber *> *knownExtrasSnap = nil;
             NSMutableDictionary<NSString *, NSDictionary *> *cachedOut = nil;
             [gTuckAXCacheLock lock];
             @try {
@@ -2094,6 +2284,7 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                         }
                     }
                 } else {
+                    knownExtrasSnap = [gTuckAXKnownExtrasPIDs copy];
                     noExtrasSnap = [NSMutableSet set];
                     NSMutableArray<NSNumber *> *expiredKeys = nil;
                     for (NSNumber *pidKey in gTuckAXNoExtrasExpiry) {
@@ -2130,17 +2321,21 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
             NSArray<NSRunningApplication *> *allApps = [[NSWorkspace sharedWorkspace] runningApplications];
             for (NSRunningApplication *app in allApps) {
                 if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
+                if (tuckIsBackgroundHelperIdentifier(app.bundleIdentifier) ||
+                    tuckIsBackgroundHelperIdentifier(app.localizedName)) {
+                    continue;
+                }
                 NSNumber *pidNum = @(app.processIdentifier);
-                if ([statusPIDs containsObject:pidNum]) {
+                if ([statusPIDs containsObject:pidNum] || [knownExtrasSnap containsObject:pidNum]) {
                     [priorityApps addObject:app];
                 } else if (![noExtrasSnap containsObject:pidNum]) {
                     [fallbackApps addObject:app];
                 }
             }
 
-            // 2. Pass 1: probe ONLY apps owning status-layer windows in parallel (~3-10ms).
+            // 2. Pass 1: probe apps owning status-layer windows or known menu bar apps first (~5-25ms).
             NSMutableArray<NSDictionary *> *axItems = [NSMutableArray array];
-            tuckProbeAppsAXParallel(priorityApps, start, budgetSec, axItems, nil);
+            tuckProbeAppsAXParallel(priorityApps, start, budgetSec, 0.20f, axItems, nil);
 
             NSMutableDictionary<NSString *, NSDictionary *> *outMap = [NSMutableDictionary dictionary];
             NSMutableDictionary<NSNumber *, NSDictionary *> *freshCache = [NSMutableDictionary dictionary];
@@ -2186,7 +2381,7 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
             // probe remaining candidates in parallel and record non-menubar PIDs into negative cache.
             if (unmatched > 0 && fallbackApps.count > 0 && (CFAbsoluteTimeGetCurrent() - start < budgetSec)) {
                 NSMutableSet<NSNumber *> *newNoExtras = [NSMutableSet set];
-                tuckProbeAppsAXParallel(fallbackApps, start, budgetSec, axItems, newNoExtras);
+                tuckProbeAppsAXParallel(fallbackApps, start, budgetSec, 0.15f, axItems, newNoExtras);
                 if (newNoExtras.count > 0) {
                     NSNumber *expiry = @(CFAbsoluteTimeGetCurrent() + kTuckAXNoExtrasTTL);
                     [gTuckAXCacheLock lock];
@@ -2198,7 +2393,7 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                         [gTuckAXCacheLock unlock];
                     }
                 }
-                (void)matchUnmatched();
+                unmatched = matchUnmatched();
             }
 
             if (statusCount > 0) {
@@ -2208,7 +2403,15 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                         [gTuckAXByWID removeAllObjects];
                     }
                     [gTuckAXByWID addEntriesFromDictionary:freshCache];
-                    gTuckAXLastWinSig = winSig;
+                    for (NSDictionary *axEntry in axItems) {
+                        NSNumber *axPidNum = axEntry[@"pid"];
+                        if (axPidNum && [axPidNum intValue] > 0) {
+                            [gTuckAXKnownExtrasPIDs addObject:axPidNum];
+                        }
+                    }
+                    // Only stamp fast-path winSig when every status window resolved; if transient CPU
+                    // load caused any miss, allow the next refresh to re-probe unmatched items immediately.
+                    gTuckAXLastWinSig = (unmatched == 0) ? winSig : 0;
                     gTuckAXCacheUpdatedAt = CFAbsoluteTimeGetCurrent();
                 } @finally {
                     [gTuckAXCacheLock unlock];
@@ -2276,7 +2479,18 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                 [gTuckAXCacheLock unlock];
             }
 
-            // Look up metadata for wanted window IDs.
+            // Look up metadata (including on-screen status) for wanted window IDs.
+            CGDirectDisplayID capDisps[16];
+            uint32_t capDispCount = 0;
+            if (CGGetActiveDisplayList(16, capDisps, &capDispCount) != kCGErrorSuccess || capDispCount == 0) {
+                capDisps[0] = CGMainDisplayID();
+                capDispCount = 1;
+            }
+            CGRect capDispBounds[16];
+            for (uint32_t i = 0; i < capDispCount; i++) {
+                capDispBounds[i] = CGDisplayBounds(capDisps[i]);
+            }
+
             NSMutableDictionary<NSNumber *, NSDictionary *> *winMeta = [NSMutableDictionary dictionary];
             CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
             if (list) {
@@ -2298,10 +2512,23 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                         id titleObj = win[(id)kCGWindowName];
                         id ownerObj = win[(id)kCGWindowOwnerName];
                         id pidObj = win[(id)kCGWindowOwnerPID];
+                        id onScrObj = win[(id)kCGWindowIsOnscreen];
+                        BOOL rawOnScr = [onScrObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)onScrObj boolValue] : NO;
+                        BOOL inAnyDispX = NO;
+                        for (uint32_t i = 0; i < capDispCount; i++) {
+                            CGRect db = capDispBounds[i];
+                            if (fabs(rect.origin.y - db.origin.y) <= 2.5 &&
+                                rect.origin.x >= db.origin.x - 2.0 &&
+                                rect.origin.x < db.origin.x + db.size.width + 2.0) {
+                                inAnyDispX = YES;
+                                break;
+                            }
+                        }
                         winMeta[@(wid)] = @{
                             @"title": [titleObj isKindOfClass:[NSString class]] ? (NSString *)titleObj : @"",
                             @"owner": [ownerObj isKindOfClass:[NSString class]] ? (NSString *)ownerObj : @"",
                             @"pid": [pidObj isKindOfClass:[NSNumber class]] ? (NSNumber *)pidObj : @(0),
+                            @"on_screen": tuckJSONBool(rawOnScr && inAnyDispX),
                             @"w": @((int)llround(rw)),
                             @"h": @((int)llround(rh)),
                         };
@@ -2317,6 +2544,7 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                 NSDictionary *meta = winMeta[widNum];
                 NSDictionary *ax = axCacheSnap[widNum];
                 NSString *winTitle = meta ? (meta[@"title"] ?: @"") : @"";
+                BOOL metaOnScreen = meta ? [meta[@"on_screen"] boolValue] : NO;
                 NSString *axApp = ax ? (ax[@"app_name"] ?: @"") : @"";
                 NSString *axBundle = ax ? (ax[@"bundle_id"] ?: @"") : @"";
                 NSString *axDesc = ax ? (ax[@"desc"] ?: @"") : @"";
@@ -2331,6 +2559,7 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
 
                 NSString *pngB64 = @"";
                 BOOL hasReal = NO;
+                BOOL emptyOnScreen = NO;
                 NSString *src = @"fallback";
 
                 if (captureFn != NULL) {
@@ -2348,9 +2577,14 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                             }
                         }
                     }
+                    // If the window claims to be on-screen while Screen Recording is active yet
+                    // renders zero visible pixels, flag it as an empty on-screen phantom window.
+                    if (!hasReal && metaOnScreen) {
+                        emptyOnScreen = YES;
+                    }
                 }
 
-                if (pngB64.length == 0 && hasScreenCap) {
+                if (pngB64.length == 0 && hasScreenCap && !emptyOnScreen) {
                     NSDictionary *cached = tuckLoadMemCachedIcon(cacheKey);
                     if (cached) {
                         pngB64 = cached[@"png_b64"] ?: @"";
@@ -2359,7 +2593,7 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                     }
                 }
 
-                if (pngB64.length == 0) {
+                if (pngB64.length == 0 && !emptyOnScreen) {
                     __block NSString *fallbackB64 = @"";
                     tuckRunOnMainSyncIfAppRunning(^{
                         @autoreleasepool {
@@ -2370,11 +2604,26 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                                     fallbackB64 = tuckRenderSFSymbolPNG(@"battery.100", width, height, @"");
                                 } else if ([winTitle isEqualToString:@"BentoBox-0"]) {
                                     fallbackB64 = tuckRenderSFSymbolPNG(@"switch.2", width, height, @"");
-                                } else if ([axApp isEqualToString:@"Spotlight"]) {
+                                } else if ([axApp isEqualToString:@"Spotlight"] || [winTitle isEqualToString:@"Spotlight"]) {
                                     fallbackB64 = tuckRenderSFSymbolPNG(@"magnifyingglass", width, height, @"");
+                                } else if ([winTitle isEqualToString:@"Sound"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"speaker.wave.2.fill", width, height, @"");
+                                } else if ([winTitle isEqualToString:@"Display"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"sun.max.fill", width, height, @"");
+                                } else if ([winTitle isEqualToString:@"FocusModes"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"moon.fill", width, height, @"");
+                                } else if ([winTitle isEqualToString:@"Clock"]) {
+                                    fallbackB64 = tuckRenderSFSymbolPNG(@"clock", width, height, @"");
                                 } else if (axPID > 0) {
                                     NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:axPID];
-                                    if (runApp && runApp.icon) {
+                                    NSString *runBid = runApp ? (runApp.bundleIdentifier ?: @"") : @"";
+                                    // NEVER stamp Control Center's own app icon onto unresolved third-party or phantom windows!
+                                    BOOL isSystemHost = [runBid isEqualToString:@"com.apple.controlcenter"] ||
+                                                        [runBid isEqualToString:@"com.apple.systemuiserver"] ||
+                                                        [runBid isEqualToString:@"com.apple.WindowManager"];
+                                    if (runApp && runApp.icon && !isSystemHost &&
+                                        runApp.activationPolicy != NSApplicationActivationPolicyProhibited &&
+                                        !tuckIsBackgroundHelperIdentifier(runBid)) {
                                         NSString *badge = [axTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                                         fallbackB64 = tuckRenderAppIconPNG(runApp.icon, width, height, badge);
                                     }
@@ -2391,7 +2640,8 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                 iconsOut[[NSString stringWithFormat:@"%u", wid]] = @{
                     @"png_b64": pngB64 ?: @"",
                     @"has_real_pixels": tuckJSONBool(hasReal),
-                    @"source": src,
+                    @"empty_on_screen": tuckJSONBool(emptyOnScreen),
+                    @"source": emptyOnScreen ? @"empty_on_screen" : src,
                 };
             }
 

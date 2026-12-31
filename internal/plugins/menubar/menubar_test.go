@@ -1547,3 +1547,286 @@ func TestMenuBarUnlockWindowCloseVsStaleEnableNeverRebuildsGhostController(t *te
 		t.Fatalf("new Plugin instance controller generation (%d) must exceed prior closed Plugin max generation (%d)", p2EnableGen, maxGen)
 	}
 }
+
+func TestFilterPhantomMenuItemsDropsHelpersGhostsVisibleOffscreenAndDuplicates(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		MenuBarAutoHide:      false,
+		SeparatorFound:       true,
+		SeparatorX:           1200,
+		SeparatorWidth:       26,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              -3800,
+		SpacerWidth:          5000,
+		SpacerOrderValid:     true,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+	}
+
+	items := []menubar.LiveMenuItem{
+		// Legitimate hidden-zone items pushed off-left by spacer (OnScreen=false is expected here!)
+		{ID: "ts", IdentityKey: "io.tailscale.ipn.macsys::Item-0::#0", WindowID: 174, Owner: "Tailscale", AppName: "Tailscale", BundleID: "io.tailscale.ipn.macsys", Title: "Item-0", Zone: "hidden", X: -3989, Width: 38, Height: 33, OnScreen: false},
+		{ID: "clash", IdentityKey: "com.vpn.helper::Item-0::#0", WindowID: 302, Owner: "Clash Verge", AppName: "Clash Verge", BundleID: "com.vpn.helper", Title: "Item-0", Zone: "hidden", X: -3940, Width: 34, Height: 33, OnScreen: false, HasRealPixels: true},
+
+		// Phantom Electron/background helper processes (must ALWAYS be dropped)
+		{ID: "lark1", IdentityKey: "Control Center::com.electron.lark.helper::#0", WindowID: 501, Owner: "com.electron.lark.helper", Title: "com.electron.lark.helper", Zone: "visible", X: 1230, Width: 40, Height: 33, OnScreen: true},
+		{ID: "lark2", IdentityKey: "com.electron.lark.helper.renderer::Item-0::#0", WindowID: 502, Owner: "Lark Helper (Renderer)", AppName: "Lark Helper (Renderer)", BundleID: "com.electron.lark.helper.renderer", Title: "Item-0", Zone: "visible", X: 1272, Width: 36, Height: 33, OnScreen: true},
+		{ID: "feishuH", IdentityKey: "Control Center::com.bytedance.feishu.helper::#0", WindowID: 503, Owner: "com.bytedance.feishu.helper", Title: "com.bytedance.feishu.helper", Zone: "visible", X: 1310, Width: 36, Height: 33, OnScreen: true},
+		{ID: "xpc1", IdentityKey: "com.apple.SafariPlatformSupport.Helper::Item-0::#0", WindowID: 504, Owner: "AutoFill", BundleID: "com.apple.SafariPlatformSupport.Helper", Title: "Item-0", Zone: "visible", X: 1348, Width: 32, Height: 33, OnScreen: true},
+
+		// Tuck's own status item (must be dropped)
+		{ID: "tuckSelf", IdentityKey: "dev.pocketlake.tuck::Item-0::#0", WindowID: 505, Owner: "Tuck", AppName: "Tuck", BundleID: "dev.pocketlake.tuck", Title: "Item-0", Zone: "visible", X: 1382, Width: 68, Height: 33, OnScreen: true},
+
+		// Ordered-out / hidden window sitting on the visible side of an on-screen separator
+		{ID: "visOff", IdentityKey: "Control Center::Item-0::#9", WindowID: 506, Owner: "Control Center", Title: "Item-0", Zone: "visible", X: 1450, Width: 36, Height: 33, OnScreen: false},
+
+		// On-screen blank / zero-pixel Control Center phantom window (marked in emptyOnScreenWIDs)
+		{ID: "blankGhost", IdentityKey: "Control Center::Item-0::#10", WindowID: 507, Owner: "Control Center", Title: "Item-0", Zone: "visible", X: 1490, Width: 36, Height: 33, OnScreen: true, HasRealPixels: false},
+
+		// Duplicate overlapping shadow window at the exact same X/Width as Wi-Fi (must keep real Wi-Fi)
+		{ID: "wifiShadow", IdentityKey: "Control Center::Item-0::#11", WindowID: 508, Owner: "Control Center", Title: "Item-0", Zone: "visible", X: 1530, Width: 38, Height: 33, OnScreen: true, HasRealPixels: false},
+		{ID: "wifiReal", IdentityKey: "com.apple.controlcenter::WiFi::#0", WindowID: 25, Owner: "Wi-Fi", AppName: "Control Center", BundleID: "com.apple.controlcenter", Title: "WiFi", Zone: "visible", X: 1530, Width: 38, Height: 33, OnScreen: true, HasRealPixels: true},
+
+		// Legitimate system widget (must survive even if emptyOnScreenWIDs transiently flagged it)
+		{ID: "bento", IdentityKey: "com.apple.controlcenter::BentoBox-0::#0", WindowID: 26, Owner: "控制中心", AppName: "Control Center", BundleID: "com.apple.controlcenter", Title: "BentoBox-0", Zone: "visible", X: 1570, Width: 42, Height: 33, OnScreen: true, HasRealPixels: false},
+		{ID: "clock", IdentityKey: "com.apple.controlcenter::Clock::#0", WindowID: 24, Owner: "时钟", AppName: "Control Center", BundleID: "com.apple.controlcenter", Title: "Clock", Zone: "visible", X: 1612, Width: 116, Height: 33, OnScreen: true, HasRealPixels: true},
+	}
+
+	emptyWIDs := map[uint32]bool{
+		507: true,
+		26:  true, // known system widget must still be preserved
+	}
+
+	got := menubar.FilterPhantomMenuItems(items, snap, emptyWIDs)
+	gotWIDs := make([]uint32, 0, len(got))
+	for _, it := range got {
+		gotWIDs = append(gotWIDs, it.WindowID)
+	}
+	wantWIDs := []uint32{174, 302, 25, 26, 24}
+	if !slices.Equal(gotWIDs, wantWIDs) {
+		t.Fatalf("FilterPhantomMenuItems kept WIDs %v, want %v (items=%+v)", gotWIDs, wantWIDs, got)
+	}
+
+	// Verify auto-hide mode does NOT falsely drop OnScreen=false items in visible zone.
+	autoHideSnap := snap
+	autoHideSnap.MenuBarAutoHide = true
+	autoHideItems := []menubar.LiveMenuItem{
+		{ID: "wifiAuto", IdentityKey: "com.apple.controlcenter::WiFi::#0", WindowID: 25, Owner: "Wi-Fi", Title: "WiFi", Zone: "visible", X: 1530, Width: 38, Height: 33, OnScreen: false},
+	}
+	if kept := menubar.FilterPhantomMenuItems(autoHideItems, autoHideSnap, nil); len(kept) != 1 {
+		t.Fatalf("MenuBarAutoHide=true must preserve OnScreen=false visible items, got %+v", kept)
+	}
+}
+
+func TestPluginPrunesEightOnScreenEmptyPhantomsAndRefreshesIconAfterAXResolve(t *testing.T) {
+	items := []menubar.LiveMenuItem{
+		// Hidden third-party app initially anonymous ("Control Center::Item-0") before AX resolves
+		{ID: "cc::w174", IdentityKey: "Control Center::Item-0::#0", WindowID: 174, Owner: "Control Center", Title: "Item-0", X: -3989, Width: 38, Height: 33, OnScreen: false},
+		// Tuck's own tray icon initially anonymous before AX resolves (must be pruned once AX identifies Tuck!)
+		{ID: "cc::w9494", IdentityKey: "Control Center::Item-0::#1", WindowID: 9494, Owner: "Control Center", Title: "Item-0", X: 1279, Width: 69, Height: 33, OnScreen: true},
+	}
+	// 8 on-screen blank phantom windows simulating the screenshot's 8 bogus Control Center slots.
+	for i := 0; i < 8; i++ {
+		wid := uint32(700 + i)
+		items = append(items, menubar.LiveMenuItem{
+			ID:          "cc::ghost",
+			IdentityKey: "Control Center::Item-0::#ghost",
+			WindowID:    wid,
+			Owner:       "Control Center",
+			Title:       "Item-0",
+			X:           1360 + i*34,
+			Width:       32,
+			Height:      33,
+			OnScreen:    true,
+		})
+	}
+	// Real on-screen Wi-Fi item with real pixels.
+	items = append(items, menubar.LiveMenuItem{
+		ID:          "cc::w25",
+		IdentityKey: "com.apple.controlcenter::WiFi::#0",
+		WindowID:    25,
+		Owner:       "Wi-Fi",
+		BundleID:    "com.apple.controlcenter",
+		Title:       "WiFi",
+		X:           1650,
+		Width:       38,
+		Height:      33,
+		OnScreen:    true,
+	})
+
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1253,
+		SeparatorWidth:       26,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              -3763,
+		SpacerWidth:          5016,
+		SpacerOrderValid:     true,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+		Items:                items,
+	}
+
+	fb := newFakeBackend(snap)
+	fb.axIdentities[174] = menubar.AXIdentity{PID: 87862, AppName: "Tailscale", BundleID: "io.tailscale.ipn.macsys"}
+	fb.axIdentities[9494] = menubar.AXIdentity{PID: 81689, AppName: "Tuck", BundleID: "dev.pocketlake.tuck"}
+	fb.icons[174] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47, 0x01}, HasRealPixels: false, Source: "fallback"}
+	fb.icons[25] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47, 0x02}, HasRealPixels: true, Source: "live"}
+	for i := 0; i < 8; i++ {
+		fb.icons[uint32(700+i)] = menubar.CapturedIcon{
+			PNGData:       nil,
+			HasRealPixels: false,
+			EmptyOnScreen: true,
+			Source:        "empty_on_screen",
+		}
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fb)
+	defer func() { _ = p.Close() }()
+
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	// Preview is hidden -> wait briefly for async AX, and verify 0 pixel captures occurred in background.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		tuckGone := true
+		tsResolved := false
+		for _, it := range st.LiveItems {
+			if it.WindowID == 9494 {
+				tuckGone = false
+			}
+			if it.WindowID == 174 && it.AppName == "Tailscale" {
+				tsResolved = true
+			}
+		}
+		if tuckGone && tsResolved {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	fb.mu.Lock()
+	bgCaps := len(fb.captureCalls)
+	fb.mu.Unlock()
+	if bgCaps != 0 {
+		t.Fatalf("expected 0 background pixel captures before preview opens, got %d", bgCaps)
+	}
+
+	// Now open preview -> triggers on-demand icon capture which verifies and prunes all 8 empty on-screen ghosts!
+	p.SetPreviewVisible(true)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if len(st.LiveItems) == 2 && len(st.LiveItems[0].PNGData) > 0 && len(st.LiveItems[1].PNGData) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	st := p.Status()
+	if len(st.LiveItems) != 2 {
+		t.Fatalf("expected exactly 2 real items (Tailscale + Wi-Fi) after pruning Tuck self + 8 empty ghosts, got %d: %+v", len(st.LiveItems), st.LiveItems)
+	}
+	if st.LiveItems[0].WindowID != 174 || st.LiveItems[0].Owner != "Tailscale" || st.LiveItems[0].Zone != "hidden" {
+		t.Fatalf("unexpected hidden item: %+v", st.LiveItems[0])
+	}
+	if st.LiveItems[1].WindowID != 25 || st.LiveItems[1].Owner != "Wi-Fi" || st.LiveItems[1].Zone != "visible" {
+		t.Fatalf("unexpected visible item: %+v", st.LiveItems[1])
+	}
+}
+
+type gatedAXBackend struct {
+	*fakeBackend
+	axStarted chan struct{}
+	releaseAX chan struct{}
+	axOnce    sync.Once
+}
+
+func (g *gatedAXBackend) ResolveAXIdentities(timeoutMs int) (map[uint32]menubar.AXIdentity, error) {
+	g.axOnce.Do(func() {
+		close(g.axStarted)
+		<-g.releaseAX
+	})
+	return g.fakeBackend.ResolveAXIdentities(timeoutMs)
+}
+
+func TestAXResolveLatePrunesHelperAndRefreshesStaleFallbackIcon(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1253,
+		SeparatorWidth:       26,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              -3763,
+		SpacerWidth:          5016,
+		SpacerOrderValid:     true,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "cc::w174", IdentityKey: "Control Center::Item-0::#0", WindowID: 174, Owner: "Control Center", Title: "Item-0", X: -3989, Width: 38, Height: 33, OnScreen: false},
+			{ID: "cc::w601", IdentityKey: "Control Center::Item-0::#1", WindowID: 601, Owner: "Control Center", Title: "Item-0", X: 1320, Width: 38, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	// Initially (before AX resolves), 174 only gets a placeholder fallback and 601 resolves later as Lark Helper.
+	fb.icons[174] = menubar.CapturedIcon{PNGData: []byte{0x01, 0x02}, HasRealPixels: false, Source: "fallback"}
+	fb.icons[601] = menubar.CapturedIcon{PNGData: []byte{0x03, 0x04}, HasRealPixels: false, Source: "fallback"}
+	fb.axIdentities[174] = menubar.AXIdentity{PID: 87862, AppName: "Tailscale", BundleID: "io.tailscale.ipn.macsys"}
+	fb.axIdentities[601] = menubar.AXIdentity{PID: 99100, AppName: "Lark Helper (Renderer)", BundleID: "com.electron.lark.helper"}
+
+	gb := &gatedAXBackend{
+		fakeBackend: fb,
+		axStarted:   make(chan struct{}),
+		releaseAX:   make(chan struct{}),
+	}
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, false, gb)
+	defer func() { _ = p.Close() }()
+
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	<-gb.axStarted
+
+	// Preview opens BEFORE AX completes -> captures initial fallback icon for 174.
+	p.SetPreviewVisible(true)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.captureCalls)
+		fb.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Now swap backend icon for 174 to the resolved Tailscale icon and unblock AX.
+	fb.mu.Lock()
+	fb.icons[174] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47, 0xAA}, HasRealPixels: false, Source: "fallback"}
+	fb.mu.Unlock()
+	close(gb.releaseAX)
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if len(st.LiveItems) == 1 &&
+			st.LiveItems[0].WindowID == 174 &&
+			st.LiveItems[0].Owner == "Tailscale" &&
+			slices.Equal(st.LiveItems[0].PNGData, []byte{0x89, 0x50, 0x4E, 0x47, 0xAA}) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected Lark Helper (601) pruned and Tailscale (174) icon refreshed after late AX resolve, got %+v", p.Status().LiveItems)
+}
