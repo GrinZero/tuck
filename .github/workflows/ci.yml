@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build, Test & Package (macOS ARM64)
+    runs-on: [self-hosted, macOS, ARM64, source-mini]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+
+      - name: Prepare runner PATH and isolated environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in \
+            /opt/homebrew/bin \
+            /opt/homebrew/sbin \
+            /usr/local/bin \
+            "$HOME/.local/bin" \
+            "$HOME/go/bin" \
+            /usr/local/go/bin
+          do
+            if [[ -d "$dir" ]]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+
+          TUCK_CI_CONFIG_DIR="$RUNNER_TEMP/tuck-config"
+          TUCK_CI_TMP_DIR="$RUNNER_TEMP/tuck-tmp"
+          rm -rf "$TUCK_CI_CONFIG_DIR" "$TUCK_CI_TMP_DIR"
+          mkdir -p "$TUCK_CI_CONFIG_DIR" "$TUCK_CI_TMP_DIR"
+
+          {
+            echo "TUCK_CONFIG_DIR=$TUCK_CI_CONFIG_DIR"
+            echo "TMPDIR=$TUCK_CI_TMP_DIR"
+            echo "TUCK_CODESIGN_IDENTITY=-"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify runner toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner : ${RUNNER_NAME:-unknown} ($(hostname))"
+          sw_vers
+          uname -m
+          echo "PATH   : $PATH"
+
+          MISSING=()
+          for tool in clang go nsgo codesign hdiutil ditto plutil; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              MISSING+=("$tool")
+            fi
+          done
+
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "ERROR: Missing required toolchain binaries on runner: ${MISSING[*]}" >&2
+            exit 1
+          fi
+
+          clang --version | head -n 2
+          go version
+          nsgo version
+
+      - name: Check shell script syntax (Bash 3.2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          /bin/bash -n scripts/*.sh
+
+      - name: Build native plugins and system bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-plugins.sh
+
+      - name: Run Go vet and full test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet -unsafeptr=false ./...
+          go test -v -count=1 ./...
+
+      - name: Build and verify Tuck.app bundle (ad-hoc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build-app.sh
+          APP_BUNDLE="$(find dist -maxdepth 3 -name 'Tuck.app' -print -quit)"
+          if [[ -z "$APP_BUNDLE" ]]; then
+            echo "ERROR: Tuck.app not found under dist/" >&2
+            exit 1
+          fi
+          ./scripts/install-app.sh --source "$APP_BUNDLE" --dry-run
+
+      - name: Package and verify DMG/ZIP artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/package-release.sh --out-dir dist/release
+
+      - name: Upload CI artifacts
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tuck-ci-macos-arm64-${{ github.run_number }}
+          path: |
+            dist/release/Tuck-*.dmg
+            dist/release/Tuck-*.zip
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Cleanup isolated build and temp files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist plugins/*/lib "$RUNNER_TEMP/tuck-config" "$RUNNER_TEMP/tuck-tmp"
