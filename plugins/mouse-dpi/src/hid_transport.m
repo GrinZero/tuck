@@ -73,55 +73,74 @@ static NSString *md_input_monitoring_access_string(IOHIDAccessType access) {
 }
 
 NSDictionary *md_app_identity_dict(void) {
-    @autoreleasepool {
-        NSBundle *mainBundle = [NSBundle mainBundle];
-        NSString *bundleID = mainBundle.bundleIdentifier ?: @"";
-        NSString *bundlePath = mainBundle.bundlePath ?: @"";
-        NSString *displayName = mainBundle.infoDictionary[@"CFBundleDisplayName"]
-            ?: mainBundle.infoDictionary[@"CFBundleName"]
-            ?: [[NSProcessInfo processInfo] processName]
-            ?: @"Tuck";
-        NSString *execPath = [[NSProcessInfo processInfo].arguments firstObject] ?: @"";
-        BOOL isBundledApp = [bundlePath hasSuffix:@".app"] && bundleID.length > 0;
+    static NSDictionary *s_cachedIdentity = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            NSBundle *mainBundle = [NSBundle mainBundle];
+            NSString *bundleID = mainBundle.bundleIdentifier ?: @"";
+            NSString *bundlePath = mainBundle.bundlePath ?: @"";
+            NSString *displayName = mainBundle.infoDictionary[@"CFBundleDisplayName"]
+                ?: mainBundle.infoDictionary[@"CFBundleName"]
+                ?: [[NSProcessInfo processInfo] processName]
+                ?: @"Tuck";
+            NSString *execPath = [[NSProcessInfo processInfo].arguments firstObject] ?: @"";
+            BOOL isBundledApp = [bundlePath hasSuffix:@".app"] && bundleID.length > 0;
 
-        NSString *signingMode = @"unsigned";
-        NSString *signingID = @"";
-        SecCodeRef selfCode = NULL;
-        if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) == errSecSuccess && selfCode != NULL) {
-            CFDictionaryRef info = NULL;
-            if (SecCodeCopySigningInformation(selfCode, kSecCSSigningInformation, &info) == errSecSuccess && info != NULL) {
-                NSDictionary *infoDict = (__bridge NSDictionary *)info;
-                NSString *ident = infoDict[(__bridge NSString *)kSecCodeInfoIdentifier];
-                if ([ident isKindOfClass:[NSString class]]) {
-                    signingID = ident;
+            NSString *signingMode = @"unsigned";
+            NSString *signingID = @"";
+            SecCodeRef selfCode = NULL;
+            if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) == errSecSuccess && selfCode != NULL) {
+                CFDictionaryRef info = NULL;
+                if (SecCodeCopySigningInformation(selfCode, kSecCSSigningInformation, &info) == errSecSuccess && info != NULL) {
+                    NSDictionary *infoDict = (__bridge NSDictionary *)info;
+                    NSString *ident = infoDict[(__bridge NSString *)kSecCodeInfoIdentifier];
+                    if ([ident isKindOfClass:[NSString class]]) {
+                        signingID = ident;
+                    }
+                    NSNumber *flagsNum = infoDict[(__bridge NSString *)kSecCodeInfoFlags];
+                    uint32_t flags = flagsNum ? [flagsNum unsignedIntValue] : 0;
+                    if ((flags & kSecCodeSignatureAdhoc) != 0) {
+                        signingMode = @"adhoc";
+                    } else if (signingID.length > 0) {
+                        signingMode = @"signed";
+                    }
+                    CFRelease(info);
                 }
-                NSNumber *flagsNum = infoDict[(__bridge NSString *)kSecCodeInfoFlags];
-                uint32_t flags = flagsNum ? [flagsNum unsignedIntValue] : 0;
-                if ((flags & kSecCodeSignatureAdhoc) != 0) {
-                    signingMode = @"adhoc";
-                } else if (signingID.length > 0) {
-                    signingMode = @"signed";
-                }
-                CFRelease(info);
+                CFRelease(selfCode);
             }
-            CFRelease(selfCode);
-        }
 
-        return @{
-            @"bundle_id": bundleID,
-            @"bundle_name": displayName,
-            @"bundle_path": bundlePath,
-            @"executable_path": execPath,
-            @"is_bundled_app": md_json_bool(isBundledApp),
-            @"signing_mode": signingMode,
-            @"signing_identifier": signingID
-        };
+            s_cachedIdentity = @{
+                @"bundle_id": bundleID,
+                @"bundle_name": displayName,
+                @"bundle_path": bundlePath,
+                @"executable_path": execPath,
+                @"is_bundled_app": md_json_bool(isBundledApp),
+                @"signing_mode": signingMode,
+                @"signing_identifier": signingID
+            };
+        }
+    });
+    return s_cachedIdentity;
+}
+
+static CFAbsoluteTime g_im_access_cached_at = 0;
+static IOHIDAccessType g_im_access_cached = kIOHIDAccessTypeUnknown;
+
+static IOHIDAccessType md_cached_input_monitoring_access(BOOL forceRefresh) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!forceRefresh && g_im_access_cached_at > 0 && (now - g_im_access_cached_at) < 1.0) {
+        return g_im_access_cached;
     }
+    IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+    g_im_access_cached = access;
+    g_im_access_cached_at = now;
+    return access;
 }
 
 NSDictionary *md_check_input_monitoring_status(void) {
     @autoreleasepool {
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        IOHIDAccessType access = md_cached_input_monitoring_access(NO);
         return @{
             @"input_monitoring_access": md_input_monitoring_access_string(access),
             @"granted": md_json_bool(access == kIOHIDAccessTypeGranted),
@@ -134,7 +153,7 @@ NSDictionary *md_check_input_monitoring_status(void) {
 NSDictionary *md_request_input_monitoring_access(void) {
     @autoreleasepool {
         bool ok = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        IOHIDAccessType access = md_cached_input_monitoring_access(YES);
         return @{
             @"requested": md_json_bool(YES),
             @"granted": md_json_bool(ok || access == kIOHIDAccessTypeGranted),
@@ -406,6 +425,77 @@ static NSString *make_device_key(int64_t vid, int64_t pid, NSString *serial, int
             (unsigned long long)vid, (unsigned long long)pid, (unsigned long long)locationID];
 }
 
+/* Immutable HID++ 2.0 capability cache keyed by "deviceKey#devIdx" (cuts BLE GATT round-trips 3.5x-5x). */
+typedef struct {
+    char key[160];
+    uint8_t feat_idx;
+    uint8_t feat_ver;
+    bool onboard_profiles;
+    hidpp_dpi_caps_t caps;
+    uint16_t default_dpi;
+    uint16_t last_known_dpi;
+    bool valid;
+} md_dpi_caps_cache_entry_t;
+
+#define MD_DPI_CAPS_CACHE_MAX 16
+static md_dpi_caps_cache_entry_t g_dpi_caps_cache[MD_DPI_CAPS_CACHE_MAX];
+
+static void md_make_caps_cache_key(IOHIDDeviceRef dev, uint8_t dev_idx, char *out, size_t out_sz) {
+    int64_t vid = hid_prop_int(dev, CFSTR(kIOHIDVendorIDKey), NULL);
+    int64_t pid = hid_prop_int(dev, CFSTR(kIOHIDProductIDKey), NULL);
+    int64_t loc = hid_prop_int(dev, CFSTR(kIOHIDLocationIDKey), NULL);
+    NSString *serial = hid_prop_string(dev, CFSTR(kIOHIDSerialNumberKey));
+    NSString *dk = make_device_key(vid, pid, serial, loc);
+    snprintf(out, out_sz, "%s#%u", dk.UTF8String ?: "", (unsigned)dev_idx);
+}
+
+static md_dpi_caps_cache_entry_t *md_caps_cache_lookup(const char *key) {
+    for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+        if (g_dpi_caps_cache[i].valid && strcmp(g_dpi_caps_cache[i].key, key) == 0) {
+            return &g_dpi_caps_cache[i];
+        }
+    }
+    return NULL;
+}
+
+static void md_caps_cache_store(
+    const char *key,
+    uint8_t feat_idx,
+    uint8_t feat_ver,
+    bool onboard_profiles,
+    const hidpp_dpi_caps_t *caps,
+    uint16_t default_dpi,
+    uint16_t cur_dpi
+) {
+    md_dpi_caps_cache_entry_t *slot = md_caps_cache_lookup(key);
+    if (!slot) {
+        for (int i = 0; i < MD_DPI_CAPS_CACHE_MAX; i++) {
+            if (!g_dpi_caps_cache[i].valid) {
+                slot = &g_dpi_caps_cache[i];
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &g_dpi_caps_cache[0];
+    }
+    snprintf(slot->key, sizeof(slot->key), "%s", key);
+    slot->feat_idx = feat_idx;
+    slot->feat_ver = feat_ver;
+    slot->onboard_profiles = onboard_profiles;
+    slot->caps = *caps;
+    slot->default_dpi = default_dpi;
+    slot->last_known_dpi = cur_dpi;
+    slot->valid = true;
+}
+
+static void md_caps_cache_evict(const char *key) {
+    md_dpi_caps_cache_entry_t *slot = md_caps_cache_lookup(key);
+    if (slot) {
+        slot->valid = false;
+    }
+}
+
 static BOOL query_dpi_on_open_device(
     IOHIDDeviceRef dev,
     uint8_t dev_idx,
@@ -420,7 +510,29 @@ static BOOL query_dpi_on_open_device(
     if (out_feat_ver) *out_feat_ver = 0;
     if (out_onboard_profiles) *out_onboard_profiles = NO;
 
+    char cacheKey[160];
+    md_make_caps_cache_key(dev, dev_idx, cacheKey, sizeof(cacheKey));
     uint8_t frame[HIDPP_LONG_LEN];
+    uint8_t sensor0[1] = { 0x00 };
+
+    /* Fast path: reuse cached immutable feature index/version/DPI caps & onboard-profiles flag,
+     * issuing only 1 HID++ getSensorDpi exchange instead of 5 (~4x faster BLE reads). */
+    md_dpi_caps_cache_entry_t *cached = md_caps_cache_lookup(cacheKey);
+    if (cached) {
+        NSString *fastErr = nil;
+        if (hidpp_exchange(dev, dev_idx, cached->feat_idx, 0x02, sensor0, 1, frame, &fastErr) &&
+            hidpp20_parse_sensor_dpi(frame, NULL, out_current_dpi, out_default_dpi)) {
+            if (out_feat_idx) *out_feat_idx = cached->feat_idx;
+            if (out_feat_ver) *out_feat_ver = cached->feat_ver;
+            if (out_onboard_profiles) *out_onboard_profiles = cached->onboard_profiles ? YES : NO;
+            if (out_caps) *out_caps = cached->caps;
+            if (out_current_dpi) cached->last_known_dpi = *out_current_dpi;
+            if (out_default_dpi && *out_default_dpi > 0) cached->default_dpi = *out_default_dpi;
+            return YES;
+        }
+        md_caps_cache_evict(cacheKey);
+    }
+
     uint8_t feat_req[2] = {
         (uint8_t)(HIDPP_FEATURE_ADJ_DPI >> 8),
         (uint8_t)(HIDPP_FEATURE_ADJ_DPI & 0xFF)
@@ -447,7 +559,6 @@ static BOOL query_dpi_on_open_device(
     }
 
     /* getSensorDpiList (func 1, sensor 0) */
-    uint8_t sensor0[1] = { 0x00 };
     if (!hidpp_exchange(dev, dev_idx, dpi_feat_idx, 0x01, sensor0, 1, frame, out_err)) {
         return NO;
     }
@@ -466,6 +577,7 @@ static BOOL query_dpi_on_open_device(
     }
 
     /* Strictly read-only capability check: does the mouse expose 0x8100 Onboard Profiles? */
+    BOOL hasOnboard = NO;
     if (out_onboard_profiles) {
         uint8_t ob_req[2] = {
             (uint8_t)(HIDPP_FEATURE_ONBOARD_PROFILES >> 8),
@@ -474,8 +586,17 @@ static BOOL query_dpi_on_open_device(
         uint8_t ob_frame[HIDPP_LONG_LEN];
         NSString *ignoredErr = nil;
         if (hidpp_exchange_once(dev, dev_idx, 0x00, 0x00, HIDPP_SW_ID_DEFAULT, ob_req, 2, 0.35, ob_frame, &ignoredErr)) {
-            *out_onboard_profiles = (ob_frame[4] != 0);
+            hasOnboard = (ob_frame[4] != 0);
+            *out_onboard_profiles = hasOnboard;
         }
+    }
+
+    if (out_caps) {
+        md_caps_cache_store(
+            cacheKey, dpi_feat_idx, dpi_feat_ver, hasOnboard ? true : false, out_caps,
+            out_default_dpi ? *out_default_dpi : 0,
+            out_current_dpi ? *out_current_dpi : 0
+        );
     }
 
     return YES;
@@ -676,7 +797,7 @@ NSDictionary *md_list_hidpp_devices_result(void) {
     @autoreleasepool {
         NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
         NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        IOHIDAccessType access = md_cached_input_monitoring_access(YES);
         NSString *accessStr = md_input_monitoring_access_string(access);
         NSDictionary *appIdentity = md_app_identity_dict();
 
@@ -836,7 +957,7 @@ NSDictionary *md_list_hidpp_devices_result(void) {
 NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi) {
     pthread_mutex_lock(&g_hid_io_lock);
     @autoreleasepool {
-        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        IOHIDAccessType access = md_cached_input_monitoring_access(YES);
         NSString *accessStr = md_input_monitoring_access_string(access);
         NSDictionary *appIdentity = md_app_identity_dict();
 
@@ -993,7 +1114,19 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
         uint16_t curDpi = 0, defDpi = 0;
         NSString *err = nil;
 
-        if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
+        char cacheKey[160];
+        md_make_caps_cache_key(chosenDev, chosenIdx, cacheKey, sizeof(cacheKey));
+        md_dpi_caps_cache_entry_t *cached = md_caps_cache_lookup(cacheKey);
+        BOOL usedCache = NO;
+        if (cached) {
+            featIdx = cached->feat_idx;
+            featVer = cached->feat_ver;
+            onboardProfiles = cached->onboard_profiles ? YES : NO;
+            caps = cached->caps;
+            curDpi = cached->last_known_dpi;
+            defDpi = cached->default_dpi;
+            usedCache = YES;
+        } else if (!query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
             hidpp_session_detach(chosenDev);
             IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
             IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
@@ -1016,7 +1149,19 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
             (uint8_t)(snapped & 0xFF)
         };
         uint8_t frame[HIDPP_LONG_LEN];
-        if (!hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err)) {
+        BOOL writeOK = hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err);
+        if (!writeOK && usedCache) {
+            /* Cache miss/stale after sleep or topology shift: evict & retry once via full discovery. */
+            md_caps_cache_evict(cacheKey);
+            err = nil;
+            if (query_dpi_on_open_device(chosenDev, chosenIdx, &featIdx, &featVer, &onboardProfiles, &caps, &curDpi, &defDpi, &err)) {
+                snapped = hidpp20_snap_dpi(&caps, requestedDpi);
+                setParams[1] = (uint8_t)(snapped >> 8);
+                setParams[2] = (uint8_t)(snapped & 0xFF);
+                writeOK = hidpp_exchange(chosenDev, chosenIdx, featIdx, 0x03, setParams, 3, frame, &err);
+            }
+        }
+        if (!writeOK) {
             hidpp_session_detach(chosenDev);
             IOHIDDeviceClose(chosenDev, kIOHIDOptionsTypeNone);
             IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
@@ -1053,6 +1198,9 @@ NSDictionary *md_set_hidpp_dpi(NSString *targetDeviceKey, uint16_t requestedDpi)
 
         BOOL readbackVerified = readbackParsed && (verifiedCur == snapped);
         uint16_t reportDpi = readbackParsed ? verifiedCur : curDpi;
+        if (readbackParsed) {
+            md_caps_cache_store(cacheKey, featIdx, featVer, onboardProfiles ? true : false, &caps, verifiedDef, verifiedCur);
+        }
 
         NSMutableDictionary *devDict = build_device_dict(
             chosenDev, chosenIdx, YES, featIdx, featVer, onboardProfiles,

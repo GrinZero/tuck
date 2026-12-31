@@ -222,31 +222,28 @@ func ParseGLB(data []byte) (*Scene, error) {
 		}
 	}
 
-	readVec3 := func(accIdx int) ([][3]float32, error) {
+	readVec3Layout := func(accIdx int) (base, stride, count int, err error) {
 		if accIdx < 0 || accIdx >= len(doc.Accessors) {
-			return nil, fmt.Errorf("accessor %d out of range", accIdx)
+			return 0, 0, 0, fmt.Errorf("accessor %d out of range", accIdx)
 		}
 		acc := doc.Accessors[accIdx]
 		if acc.ComponentType != 5126 || acc.Type != "VEC3" {
-			return nil, fmt.Errorf("accessor %d expected float32 VEC3, got comp=%d type=%s", accIdx, acc.ComponentType, acc.Type)
+			return 0, 0, 0, fmt.Errorf("accessor %d expected float32 VEC3, got comp=%d type=%s", accIdx, acc.ComponentType, acc.Type)
 		}
 		bv := doc.BufferViews[acc.BufferView]
-		stride := bv.ByteStride
+		stride = bv.ByteStride
 		if stride == 0 {
 			stride = 12
 		}
-		base := bv.ByteOffset + acc.ByteOffset
-		res := make([][3]float32, acc.Count)
-		for k := 0; k < acc.Count; k++ {
-			off := base + k*stride
-			if off+12 > len(bin) {
-				return nil, fmt.Errorf("accessor %d out of BIN bounds", accIdx)
+		base = bv.ByteOffset + acc.ByteOffset
+		count = acc.Count
+		if count > 0 {
+			last := base + (count-1)*stride + 12
+			if base < 0 || last > len(bin) {
+				return 0, 0, 0, fmt.Errorf("accessor %d out of BIN bounds", accIdx)
 			}
-			res[k][0] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off : off+4]))
-			res[k][1] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off+4 : off+8]))
-			res[k][2] = math.Float32frombits(binary.LittleEndian.Uint32(bin[off+8 : off+12]))
 		}
-		return res, nil
+		return base, stride, count, nil
 	}
 
 	readIndices := func(accIdx int) ([]uint32, error) {
@@ -256,43 +253,62 @@ func ParseGLB(data []byte) (*Scene, error) {
 		acc := doc.Accessors[accIdx]
 		bv := doc.BufferViews[acc.BufferView]
 		base := bv.ByteOffset + acc.ByteOffset
-		res := make([]uint32, acc.Count)
+		count := acc.Count
+		res := make([]uint32, count)
+		if count == 0 {
+			return res, nil
+		}
 		switch acc.ComponentType {
 		case 5123: // UNSIGNED_SHORT
 			stride := bv.ByteStride
 			if stride == 0 {
 				stride = 2
 			}
-			for k := 0; k < acc.Count; k++ {
-				off := base + k*stride
-				if off+2 > len(bin) {
-					return nil, fmt.Errorf("uint16 index out of bounds")
+			if base < 0 || base+(count-1)*stride+2 > len(bin) {
+				return nil, fmt.Errorf("uint16 index out of bounds")
+			}
+			if stride == 2 {
+				off := base
+				for k := range res {
+					res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
+					off += 2
 				}
-				res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
+			} else {
+				for k := range res {
+					off := base + k*stride
+					res[k] = uint32(binary.LittleEndian.Uint16(bin[off : off+2]))
+				}
 			}
 		case 5125: // UNSIGNED_INT
 			stride := bv.ByteStride
 			if stride == 0 {
 				stride = 4
 			}
-			for k := 0; k < acc.Count; k++ {
-				off := base + k*stride
-				if off+4 > len(bin) {
-					return nil, fmt.Errorf("uint32 index out of bounds")
+			if base < 0 || base+(count-1)*stride+4 > len(bin) {
+				return nil, fmt.Errorf("uint32 index out of bounds")
+			}
+			if stride == 4 {
+				off := base
+				for k := range res {
+					res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
+					off += 4
 				}
-				res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
+			} else {
+				for k := range res {
+					off := base + k*stride
+					res[k] = binary.LittleEndian.Uint32(bin[off : off+4])
+				}
 			}
 		case 5121: // UNSIGNED_BYTE
 			stride := bv.ByteStride
 			if stride == 0 {
 				stride = 1
 			}
-			for k := 0; k < acc.Count; k++ {
-				off := base + k*stride
-				if off+1 > len(bin) {
-					return nil, fmt.Errorf("uint8 index out of bounds")
-				}
-				res[k] = uint32(bin[off])
+			if base < 0 || base+(count-1)*stride+1 > len(bin) {
+				return nil, fmt.Errorf("uint8 index out of bounds")
+			}
+			for k := range res {
+				res[k] = uint32(bin[base+k*stride])
 			}
 		default:
 			return nil, fmt.Errorf("unsupported index component type %d", acc.ComponentType)
@@ -308,29 +324,37 @@ func ParseGLB(data []byte) (*Scene, error) {
 			if !hasPos || !hasNorm || p.Indices == nil {
 				continue
 			}
-			positions, err := readVec3(posIdx)
+			posBase, posStride, posCount, err := readVec3Layout(posIdx)
 			if err != nil {
 				return nil, fmt.Errorf("mesh %s positions: %w", m.Name, err)
 			}
-			normals, err := readVec3(normIdx)
+			normBase, normStride, normCount, err := readVec3Layout(normIdx)
 			if err != nil {
 				return nil, fmt.Errorf("mesh %s normals: %w", m.Name, err)
+			}
+			if posCount != normCount {
+				return nil, fmt.Errorf("mesh %s pos/normal length mismatch", m.Name)
 			}
 			indices, err := readIndices(*p.Indices)
 			if err != nil {
 				return nil, fmt.Errorf("mesh %s indices: %w", m.Name, err)
 			}
-			if len(positions) != len(normals) {
-				return nil, fmt.Errorf("mesh %s pos/normal length mismatch", m.Name)
-			}
-			verts := make([]float32, len(positions)*6)
-			for v := range positions {
-				verts[v*6+0] = positions[v][0]
-				verts[v*6+1] = positions[v][1]
-				verts[v*6+2] = positions[v][2]
-				verts[v*6+3] = normals[v][0]
-				verts[v*6+4] = normals[v][1]
-				verts[v*6+5] = normals[v][2]
+			// Interleave [px,py,pz,nx,ny,nz] directly from BIN chunk with zero intermediate slice allocations.
+			verts := make([]float32, posCount*6)
+			pOff := posBase
+			nOff := normBase
+			for v := 0; v < posCount; v++ {
+				dst := verts[v*6 : v*6+6]
+				pSlice := bin[pOff : pOff+12]
+				nSlice := bin[nOff : nOff+12]
+				dst[0] = math.Float32frombits(binary.LittleEndian.Uint32(pSlice[0:4]))
+				dst[1] = math.Float32frombits(binary.LittleEndian.Uint32(pSlice[4:8]))
+				dst[2] = math.Float32frombits(binary.LittleEndian.Uint32(pSlice[8:12]))
+				dst[3] = math.Float32frombits(binary.LittleEndian.Uint32(nSlice[0:4]))
+				dst[4] = math.Float32frombits(binary.LittleEndian.Uint32(nSlice[4:8]))
+				dst[5] = math.Float32frombits(binary.LittleEndian.Uint32(nSlice[8:12]))
+				pOff += posStride
+				nOff += normStride
 			}
 			matID := 0
 			if p.Material != nil {

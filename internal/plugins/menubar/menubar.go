@@ -463,7 +463,8 @@ func (p *Plugin) startEventPump() {
 				return
 			default:
 			}
-			ev, ok := p.backend.WaitEvent(1000)
+			// Block without idle polling; stopEventPump() wakes WaitEvent immediately via WakeEvents().
+			ev, ok := p.backend.WaitEvent(3600000)
 			select {
 			case <-stopCh:
 				return
@@ -1901,7 +1902,7 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 // Truthful Health Computation & Status Snapshot
 // =========================================================================
 
-func (p *Plugin) computeHealthLocked() (HealthState, string) {
+func (p *Plugin) computeHealthLocked(pendingCount int) (HealthState, string) {
 	if p.bridgeError != "" {
 		return HealthBridgeError, "原生桥接加载失败：" + p.bridgeError
 	}
@@ -1916,9 +1917,8 @@ func (p *Plugin) computeHealthLocked() (HealthState, string) {
 		return HealthManagerConflict, fmt.Sprintf("检测到外部菜单栏管理器冲突（%s）· 只读保护中，Tuck 已撤回占位条以防顶栏入口离屏", mgrs)
 	}
 	if p.hasGeometry && !p.lastSnap.AccessibilityTrusted {
-		pending := len(p.pendingReconcileIntentsLocked())
-		if pending > 0 {
-			return HealthNoPermission, fmt.Sprintf("未授予「辅助功能」权限，已配置的 %d 个隐藏项暂无法自动收纳，授权后将自动对账", pending)
+		if pendingCount > 0 {
+			return HealthNoPermission, fmt.Sprintf("未授予「辅助功能」权限，已配置的 %d 个隐藏项暂无法自动收纳，授权后将自动对账", pendingCount)
 		}
 		return HealthNoPermission, "未授予「辅助功能」权限，无法识别托管应用或执行物理排序"
 	}
@@ -1940,10 +1940,10 @@ func (p *Plugin) computeHealthLocked() (HealthState, string) {
 func (p *Plugin) Status() Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	health, healthMsg := p.computeHealthLocked()
+	pendingIntents := p.pendingReconcileIntentsLocked()
+	health, healthMsg := p.computeHealthLocked(len(pendingIntents))
 	tb := p.tuckBar
 	tb.Items = slices.Clone(p.tuckBar.Items)
-	pendingIntents := p.pendingReconcileIntentsLocked()
 	var pendingNames []string
 	if len(pendingIntents) > 0 {
 		pendingNames = make([]string, 0, len(pendingIntents))

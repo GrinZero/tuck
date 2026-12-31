@@ -11,7 +11,28 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+type pngBufPool struct {
+	p sync.Pool
+}
+
+func (bp *pngBufPool) Get() *png.EncoderBuffer {
+	if v := bp.p.Get(); v != nil {
+		return v.(*png.EncoderBuffer)
+	}
+	return nil
+}
+
+func (bp *pngBufPool) Put(b *png.EncoderBuffer) {
+	bp.p.Put(b)
+}
+
+var fastPNGEncoder = png.Encoder{
+	CompressionLevel: png.BestSpeed,
+	BufferPool:       &pngBufPool{},
+}
 
 // ToolKind enumerates the 7 annotation drawing tools.
 type ToolKind string
@@ -187,8 +208,23 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 			crop = b
 		}
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
-	draw.Draw(dst, dst.Bounds(), baseImg, crop.Min, draw.Src)
+	dstW, dstH := crop.Dx(), crop.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcRGBA, ok := baseImg.(*image.RGBA); ok {
+		if crop == srcRGBA.Rect && dst.Stride == srcRGBA.Stride {
+			copy(dst.Pix, srcRGBA.Pix)
+		} else {
+			rowBytes := dstW * 4
+			srcOff0 := srcRGBA.PixOffset(crop.Min.X, crop.Min.Y)
+			for y := 0; y < dstH; y++ {
+				s := srcOff0 + y*srcRGBA.Stride
+				d := y * dst.Stride
+				copy(dst.Pix[d:d+rowBytes], srcRGBA.Pix[s:s+rowBytes])
+			}
+		}
+	} else {
+		draw.Draw(dst, dst.Bounds(), baseImg, crop.Min, draw.Src)
+	}
 
 	scalePt := func(pt Point2D) Point2D {
 		return Point2D{X: pt.X * scale, Y: pt.Y * scale}
@@ -229,16 +265,20 @@ func RenderAnnotatedImageScaled(baseImg image.Image, region Rect2D, annotations 
 	return dst
 }
 
-// EncodeImage encodes img as PNG or JPEG bytes.
+// EncodeImage encodes img as PNG or JPEG bytes using pooled fast lossless PNG compression.
 func EncodeImage(img image.Image, format string) ([]byte, error) {
 	var buf bytes.Buffer
+	if b := img.Bounds(); b.Dx() > 0 && b.Dy() > 0 {
+		// Pre-size output buffer to avoid repeated slice reallocations during compression.
+		buf.Grow(max(4096, b.Dx()*b.Dy()/4))
+	}
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "jpg", "jpeg":
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
 			return nil, err
 		}
 	default:
-		if err := png.Encode(&buf, img); err != nil {
+		if err := fastPNGEncoder.Encode(&buf, img); err != nil {
 			return nil, err
 		}
 	}
@@ -298,53 +338,264 @@ func GeneratePreviewCanvas(w, h int, isDark bool) *image.RGBA {
 }
 
 func blendPixel(img *image.RGBA, x, y int, c color.RGBA, alpha float64) {
-	if !image.Pt(x, y).In(img.Bounds()) || alpha <= 0 {
+	b := img.Rect
+	if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y || alpha <= 0 {
 		return
 	}
+	off := (y-b.Min.Y)*img.Stride + (x-b.Min.X)*4
+	pix := img.Pix
 	if alpha >= 1 {
-		img.SetRGBA(x, y, c)
+		pix[off] = c.R
+		pix[off+1] = c.G
+		pix[off+2] = c.B
+		pix[off+3] = 0xFF
 		return
 	}
-	dst := img.RGBAAt(x, y)
 	inv := 1.0 - alpha
-	img.SetRGBA(x, y, color.RGBA{
-		R: uint8(float64(c.R)*alpha + float64(dst.R)*inv),
-		G: uint8(float64(c.G)*alpha + float64(dst.G)*inv),
-		B: uint8(float64(c.B)*alpha + float64(dst.B)*inv),
-		A: 0xFF,
-	})
+	pix[off] = uint8(float64(c.R)*alpha + float64(pix[off])*inv)
+	pix[off+1] = uint8(float64(c.G)*alpha + float64(pix[off+1])*inv)
+	pix[off+2] = uint8(float64(c.B)*alpha + float64(pix[off+2])*inv)
+	pix[off+3] = 0xFF
+}
+
+func fillSolidRect(img *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
+	b := img.Rect
+	if x0 < b.Min.X {
+		x0 = b.Min.X
+	}
+	if y0 < b.Min.Y {
+		y0 = b.Min.Y
+	}
+	if x1 > b.Max.X {
+		x1 = b.Max.X
+	}
+	if y1 > b.Max.Y {
+		y1 = b.Max.Y
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	pix := img.Pix
+	stride := img.Stride
+	w := x1 - x0
+	firstOff := (y0-b.Min.Y)*stride + (x0-b.Min.X)*4
+	for i := 0; i < w; i++ {
+		o := firstOff + i*4
+		pix[o] = c.R
+		pix[o+1] = c.G
+		pix[o+2] = c.B
+		pix[o+3] = 0xFF
+	}
+	rowBytes := w * 4
+	firstRow := pix[firstOff : firstOff+rowBytes]
+	for y := y0 + 1; y < y1; y++ {
+		dstOff := (y-b.Min.Y)*stride + (x0-b.Min.X)*4
+		copy(pix[dstOff:dstOff+rowBytes], firstRow)
+	}
 }
 
 func drawFilledCircle(img *image.RGBA, cx, cy, r float64, c color.RGBA) {
-	minX := int(math.Floor(cx - r - 1))
-	maxX := int(math.Ceil(cx + r + 1))
-	minY := int(math.Floor(cy - r - 1))
-	maxY := int(math.Ceil(cy + r + 1))
+	b := img.Rect
+	minX := max(b.Min.X, int(math.Floor(cx-r-0.5)))
+	maxX := min(b.Max.X-1, int(math.Ceil(cx+r+0.5)))
+	minY := max(b.Min.Y, int(math.Floor(cy-r-0.5)))
+	maxY := min(b.Max.Y-1, int(math.Ceil(cy+r+0.5)))
+	if minX > maxX || minY > maxY {
+		return
+	}
+	rIn := r - 0.5
+	rOut := r + 0.5
+	rIn2 := 0.0
+	if rIn > 0 {
+		rIn2 = rIn * rIn
+	}
+	rOut2 := rOut * rOut
+	pix := img.Pix
+	stride := img.Stride
+	cR, cG, cB := float64(c.R), float64(c.G), float64(c.B)
 	for y := minY; y <= maxY; y++ {
+		dy := float64(y) - cy
+		dy2 := dy * dy
+		rowOff := (y-b.Min.Y)*stride - b.Min.X*4
 		for x := minX; x <= maxX; x++ {
-			d := math.Hypot(float64(x)-cx, float64(y)-cy)
-			if d <= r-0.5 {
-				blendPixel(img, x, y, c, 1.0)
-			} else if d <= r+0.5 {
-				blendPixel(img, x, y, c, r+0.5-d)
+			dx := float64(x) - cx
+			d2 := dx*dx + dy2
+			if d2 > rOut2 {
+				continue
+			}
+			off := rowOff + x*4
+			if d2 <= rIn2 {
+				pix[off] = c.R
+				pix[off+1] = c.G
+				pix[off+2] = c.B
+				pix[off+3] = 0xFF
+			} else {
+				alpha := rOut - math.Sqrt(d2)
+				inv := 1.0 - alpha
+				pix[off] = uint8(cR*alpha + float64(pix[off])*inv)
+				pix[off+1] = uint8(cG*alpha + float64(pix[off+1])*inv)
+				pix[off+2] = uint8(cB*alpha + float64(pix[off+2])*inv)
+				pix[off+3] = 0xFF
 			}
 		}
 	}
 }
 
+// drawThickLine renders an exact anti-aliased capsule SDF visiting each candidate pixel at most once
+// (replacing O(dist * r^2) overlapping circle stamps with zero overdraw).
 func drawThickLine(img *image.RGBA, p0, p1 Point2D, width float64, c color.RGBA) {
 	dx := p1.X - p0.X
 	dy := p1.Y - p0.Y
-	dist := math.Hypot(dx, dy)
+	len2 := dx*dx + dy*dy
 	r := math.Max(1.0, width*0.5)
-	if dist < 0.5 {
+	if len2 < 0.25 {
 		drawFilledCircle(img, p0.X, p0.Y, r, c)
 		return
 	}
-	steps := int(math.Ceil(dist * 1.5))
-	for i := 0; i <= steps; i++ {
-		t := float64(i) / float64(steps)
-		drawFilledCircle(img, p0.X+dx*t, p0.Y+dy*t, r, c)
+
+	b := img.Rect
+	rIn := r - 0.5
+	rOut := r + 0.5
+	rIn2 := 0.0
+	if rIn > 0 {
+		rIn2 = rIn * rIn
+	}
+	rOut2 := rOut * rOut
+
+	minXf, maxXf := p0.X, p1.X
+	if minXf > maxXf {
+		minXf, maxXf = maxXf, minXf
+	}
+	minYf, maxYf := p0.Y, p1.Y
+	if minYf > maxYf {
+		minYf, maxYf = maxYf, minYf
+	}
+	minX := max(b.Min.X, int(math.Floor(minXf-rOut)))
+	maxX := min(b.Max.X-1, int(math.Ceil(maxXf+rOut)))
+	minY := max(b.Min.Y, int(math.Floor(minYf-rOut)))
+	maxY := min(b.Max.Y-1, int(math.Ceil(maxYf+rOut)))
+	if minX > maxX || minY > maxY {
+		return
+	}
+
+	// Fast path for horizontal/vertical segments: fill solid interior in bulk + rounded caps.
+	if math.Abs(dy) < 1e-6 {
+		fillSolidRect(img, int(math.Ceil(minXf)), int(math.Ceil(p0.Y-rIn)), int(math.Floor(maxXf))+1, int(math.Floor(p0.Y+rIn))+1, c)
+		// Anti-alias top & bottom edges and caps without visiting solid interior pixels.
+		drawFilledCircle(img, p0.X, p0.Y, r, c)
+		drawFilledCircle(img, p1.X, p1.Y, r, c)
+		xL := max(b.Min.X, int(math.Floor(minXf)))
+		xR := min(b.Max.X-1, int(math.Ceil(maxXf)))
+		yTop := int(math.Floor(p0.Y - rOut))
+		yBot := int(math.Ceil(p0.Y + rOut))
+		for _, y := range []int{yTop, yTop + 1, yBot - 1, yBot} {
+			if y < b.Min.Y || y >= b.Max.Y {
+				continue
+			}
+			ad := math.Abs(float64(y) - p0.Y)
+			if ad <= rIn || ad >= rOut {
+				continue
+			}
+			alpha := rOut - ad
+			inv := 1.0 - alpha
+			cR, cG, cB := float64(c.R)*alpha, float64(c.G)*alpha, float64(c.B)*alpha
+			rowOff := (y-b.Min.Y)*img.Stride - b.Min.X*4
+			pix := img.Pix
+			for x := xL; x <= xR; x++ {
+				off := rowOff + x*4
+				pix[off] = uint8(cR + float64(pix[off])*inv)
+				pix[off+1] = uint8(cG + float64(pix[off+1])*inv)
+				pix[off+2] = uint8(cB + float64(pix[off+2])*inv)
+				pix[off+3] = 0xFF
+			}
+		}
+		return
+	}
+	if math.Abs(dx) < 1e-6 {
+		fillSolidRect(img, int(math.Ceil(p0.X-rIn)), int(math.Ceil(minYf)), int(math.Floor(p0.X+rIn))+1, int(math.Floor(maxYf))+1, c)
+		drawFilledCircle(img, p0.X, p0.Y, r, c)
+		drawFilledCircle(img, p1.X, p1.Y, r, c)
+		yT := max(b.Min.Y, int(math.Floor(minYf)))
+		yB := min(b.Max.Y-1, int(math.Ceil(maxYf)))
+		xLeft := int(math.Floor(p0.X - rOut))
+		xRight := int(math.Ceil(p0.X + rOut))
+		for _, x := range []int{xLeft, xLeft + 1, xRight - 1, xRight} {
+			if x < b.Min.X || x >= b.Max.X {
+				continue
+			}
+			ad := math.Abs(float64(x) - p0.X)
+			if ad <= rIn || ad >= rOut {
+				continue
+			}
+			alpha := rOut - ad
+			inv := 1.0 - alpha
+			cR, cG, cB := float64(c.R)*alpha, float64(c.G)*alpha, float64(c.B)*alpha
+			pix := img.Pix
+			stride := img.Stride
+			xCol := (x - b.Min.X) * 4
+			for y := yT; y <= yB; y++ {
+				off := (y-b.Min.Y)*stride + xCol
+				pix[off] = uint8(cR + float64(pix[off])*inv)
+				pix[off+1] = uint8(cG + float64(pix[off+1])*inv)
+				pix[off+2] = uint8(cB + float64(pix[off+2])*inv)
+				pix[off+3] = 0xFF
+			}
+		}
+		return
+	}
+
+	// General sloped capsule SDF with per-scanline x-range clipping (O(length * width) instead of O(bbW * bbH)).
+	invLen2 := 1.0 / len2
+	invDy := 1.0 / dy
+	slopeX := dx * invDy
+	xHalfSpan := rOut * math.Sqrt(1.0+slopeX*slopeX)
+	pix := img.Pix
+	stride := img.Stride
+	cR, cG, cB := float64(c.R), float64(c.G), float64(c.B)
+	for y := minY; y <= maxY; y++ {
+		fy := float64(y)
+		// Compute tight x-span on scanline y intersecting the infinite line strip, clamped to capsule bbox.
+		tLine := (fy - p0.Y) * invDy
+		if tLine < 0 {
+			tLine = 0
+		} else if tLine > 1 {
+			tLine = 1
+		}
+		cx := p0.X + dx*tLine
+		sx0 := max(minX, int(math.Floor(cx-xHalfSpan-1)))
+		sx1 := min(maxX, int(math.Ceil(cx+xHalfSpan+1)))
+		py := fy - p0.Y
+		pyDy := py * dy
+		rowOff := (y-b.Min.Y)*stride - b.Min.X*4
+		for x := sx0; x <= sx1; x++ {
+			px := float64(x) - p0.X
+			t := (px*dx + pyDy) * invLen2
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			ex := px - dx*t
+			ey := py - dy*t
+			d2 := ex*ex + ey*ey
+			if d2 > rOut2 {
+				continue
+			}
+			off := rowOff + x*4
+			if d2 <= rIn2 {
+				pix[off] = c.R
+				pix[off+1] = c.G
+				pix[off+2] = c.B
+				pix[off+3] = 0xFF
+			} else {
+				alpha := rOut - math.Sqrt(d2)
+				inv := 1.0 - alpha
+				pix[off] = uint8(cR*alpha + float64(pix[off])*inv)
+				pix[off+1] = uint8(cG*alpha + float64(pix[off+1])*inv)
+				pix[off+2] = uint8(cB*alpha + float64(pix[off+2])*inv)
+				pix[off+3] = 0xFF
+			}
+		}
 	}
 }
 
@@ -365,13 +616,96 @@ func drawEllipseStroke(img *image.RGBA, p0, p1 Point2D, width float64, c color.R
 	if rx < 1 || ry < 1 {
 		return
 	}
-	segs := int(math.Max(48, (rx+ry)*1.2))
-	prev := Point2D{X: cx + rx, Y: cy}
-	for i := 1; i <= segs; i++ {
-		ang := (2.0 * math.Pi * float64(i)) / float64(segs)
-		cur := Point2D{X: cx + rx*math.Cos(ang), Y: cy + ry*math.Sin(ang)}
-		drawThickLine(img, prev, cur, width, c)
-		prev = cur
+	r := math.Max(1.0, width*0.5)
+	if rx < 4 || ry < 4 {
+		segs := 48
+		prev := Point2D{X: cx + rx, Y: cy}
+		for i := 1; i <= segs; i++ {
+			ang := (2.0 * math.Pi * float64(i)) / float64(segs)
+			cur := Point2D{X: cx + rx*math.Cos(ang), Y: cy + ry*math.Sin(ang)}
+			drawThickLine(img, prev, cur, width, c)
+			prev = cur
+		}
+		return
+	}
+
+	// Analytical ellipse ring SDF with interior scanline jump (visits only pixels near the stroke).
+	b := img.Rect
+	rIn := r - 0.5
+	rOut := r + 0.5
+	minY := max(b.Min.Y, int(math.Floor(cy-ry-rOut-1)))
+	maxY := min(b.Max.Y-1, int(math.Ceil(cy+ry+rOut+1)))
+	if minY > maxY {
+		return
+	}
+	invRx2 := 1.0 / (rx * rx)
+	invRy2 := 1.0 / (ry * ry)
+	invRx4 := invRx2 * invRx2
+	invRy4 := invRy2 * invRy2
+	outerRx := rx + rOut + 1.0
+	outerRy := ry + rOut + 1.0
+	innerRx := rx - rOut - 1.0
+	innerRy := ry - rOut - 1.0
+	pix := img.Pix
+	stride := img.Stride
+	cR, cG, cB := float64(c.R), float64(c.G), float64(c.B)
+
+	for y := minY; y <= maxY; y++ {
+		dy := float64(y) - cy
+		yRatioOut := dy / outerRy
+		if yRatioOut*yRatioOut > 1.0 {
+			continue
+		}
+		outerSpan := outerRx * math.Sqrt(1.0-yRatioOut*yRatioOut)
+		xStart := max(b.Min.X, int(math.Floor(cx-outerSpan)))
+		xEnd := min(b.Max.X-1, int(math.Ceil(cx+outerSpan)))
+		if xStart > xEnd {
+			continue
+		}
+		skipStart, skipEnd := 1, 0
+		if innerRx > 0 && innerRy > 0 {
+			yRatioIn := dy / innerRy
+			if yRatioIn*yRatioIn < 1.0 {
+				innerSpan := innerRx * math.Sqrt(1.0-yRatioIn*yRatioIn)
+				skipStart = int(math.Ceil(cx - innerSpan))
+				skipEnd = int(math.Floor(cx + innerSpan))
+			}
+		}
+		dy2 := dy * dy
+		dy2Ry2 := dy2 * invRy2
+		dy2Ry4 := dy2 * invRy4
+		rowOff := (y-b.Min.Y)*stride - b.Min.X*4
+		for x := xStart; x <= xEnd; x++ {
+			if x >= skipStart && x <= skipEnd {
+				x = skipEnd
+				continue
+			}
+			dx := float64(x) - cx
+			dx2 := dx * dx
+			f := dx2*invRx2 + dy2Ry2 - 1.0
+			grad := 2.0 * math.Sqrt(dx2*invRx4+dy2Ry4)
+			if grad < 1e-9 {
+				continue
+			}
+			d := math.Abs(f) / grad
+			if d > rOut {
+				continue
+			}
+			off := rowOff + x*4
+			if d <= rIn {
+				pix[off] = c.R
+				pix[off+1] = c.G
+				pix[off+2] = c.B
+				pix[off+3] = 0xFF
+			} else {
+				alpha := rOut - d
+				inv := 1.0 - alpha
+				pix[off] = uint8(cR*alpha + float64(pix[off])*inv)
+				pix[off+1] = uint8(cG*alpha + float64(pix[off+1])*inv)
+				pix[off+2] = uint8(cB*alpha + float64(pix[off+2])*inv)
+				pix[off+3] = 0xFF
+			}
+		}
 	}
 }
 
@@ -396,38 +730,59 @@ func applyMosaic(img *image.RGBA, p0, p1 Point2D, block int) {
 	if block < 6 {
 		block = 10
 	}
-	b := img.Bounds()
+	b := img.Rect
 	x0 := max(b.Min.X, int(math.Min(p0.X, p1.X)))
 	y0 := max(b.Min.Y, int(math.Min(p0.Y, p1.Y)))
 	x1 := min(b.Max.X, int(math.Max(p0.X, p1.X)))
 	y1 := min(b.Max.Y, int(math.Max(p0.Y, p1.Y)))
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	pix := img.Pix
+	stride := img.Stride
 	for by := y0; by < y1; by += block {
+		ey := min(by+block, y1)
+		bh := ey - by
+		stepY := 1
+		if bh >= 12 {
+			stepY = 2
+		}
 		for bx := x0; bx < x1; bx += block {
 			ex := min(bx+block, x1)
-			ey := min(by+block, y1)
-			var sr, sg, sb, cnt uint64
-			for y := by; y < ey; y++ {
-				for x := bx; x < ex; x++ {
-					px := img.RGBAAt(x, y)
-					sr += uint64(px.R)
-					sg += uint64(px.G)
-					sb += uint64(px.B)
+			bw := ex - bx
+			rowBytes := bw * 4
+			stepXBytes := 4
+			if bw >= 12 {
+				stepXBytes = 8
+			}
+			var sr, sg, sb, cnt uint32
+			for y := by; y < ey; y += stepY {
+				rowOff := (y-b.Min.Y)*stride + (bx-b.Min.X)*4
+				row := pix[rowOff : rowOff+rowBytes]
+				for o := 0; o < len(row); o += stepXBytes {
+					sr += uint32(row[o])
+					sg += uint32(row[o+1])
+					sb += uint32(row[o+2])
 					cnt++
 				}
 			}
 			if cnt == 0 {
 				continue
 			}
-			avg := color.RGBA{
-				R: uint8(sr / cnt),
-				G: uint8(sg / cnt),
-				B: uint8(sb / cnt),
-				A: 0xFF,
+			rAvg := uint8(sr / cnt)
+			gAvg := uint8(sg / cnt)
+			bAvg := uint8(sb / cnt)
+			firstOff := (by-b.Min.Y)*stride + (bx-b.Min.X)*4
+			firstRow := pix[firstOff : firstOff+rowBytes]
+			for o := 0; o < len(firstRow); o += 4 {
+				firstRow[o] = rAvg
+				firstRow[o+1] = gAvg
+				firstRow[o+2] = bAvg
+				firstRow[o+3] = 0xFF
 			}
-			for y := by; y < ey; y++ {
-				for x := bx; x < ex; x++ {
-					img.SetRGBA(x, y, avg)
-				}
+			for y := by + 1; y < ey; y++ {
+				dstOff := (y-b.Min.Y)*stride + (bx-b.Min.X)*4
+				copy(pix[dstOff:dstOff+rowBytes], firstRow)
 			}
 		}
 	}

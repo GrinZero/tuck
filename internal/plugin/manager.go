@@ -203,13 +203,6 @@ func (m *Manager) loadSingle(ctx context.Context, backend PluginBackend, disc Di
 			m.mu.Unlock()
 			return
 		}
-		if len(rec.Config) > 0 {
-			if err := inst.ApplyConfig(rec.Config); err != nil {
-				m.mu.Lock()
-				entry.lastError = fmt.Sprintf("apply_config: %v", err)
-				m.mu.Unlock()
-			}
-		}
 	}
 	m.mu.Lock()
 	entry.hasApplied = true

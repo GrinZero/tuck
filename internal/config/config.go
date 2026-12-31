@@ -798,19 +798,23 @@ func SaveAtomic(path string, cfg AppConfig) error {
 	return nil
 }
 
-// Watcher polls config.json content hash so external edits hot-reload cleanly
-// without platform-specific kqueue edge cases on atomic renames.
+// Watcher observes config.json changes using OS file-system events (kqueue on macOS)
+// with SHA-256 deduplication so external edits hot-reload in ~milliseconds with zero idle disk I/O.
 type Watcher struct {
 	path     string
 	interval time.Duration
 	onChange func(AppConfig)
 	onError  func(error)
 
-	mu       sync.Mutex
-	lastHash [32]byte
-	hasHash  bool
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	mu        sync.Mutex
+	lastHash  [32]byte
+	hasHash   bool
+	lastSize  int64
+	lastMtime int64
+	hasStat   bool
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+	wakeFn    func()
 }
 
 // NewWatcher creates a hot-reload watcher for path.
@@ -826,6 +830,11 @@ func NewWatcher(path string, interval time.Duration, onChange func(AppConfig), o
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
+	if info, err := os.Stat(path); err == nil {
+		w.lastSize = info.Size()
+		w.lastMtime = info.ModTime().UnixNano()
+		w.hasStat = true
+	}
 	if raw, err := os.ReadFile(path); err == nil {
 		w.lastHash = sha256.Sum256(raw)
 		w.hasHash = true
@@ -838,10 +847,25 @@ func (w *Watcher) MarkSaved(cfg AppConfig) {
 	if w == nil {
 		return
 	}
-	if raw, err := os.ReadFile(w.path); err == nil {
+	var sum [32]byte
+	var ok bool
+	if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
+		data = append(data, '\n')
+		sum = sha256.Sum256(data)
+		ok = true
+	} else if raw, err := os.ReadFile(w.path); err == nil {
+		sum = sha256.Sum256(raw)
+		ok = true
+	}
+	if ok {
 		w.mu.Lock()
-		w.lastHash = sha256.Sum256(raw)
+		w.lastHash = sum
 		w.hasHash = true
+		if info, err := os.Stat(w.path); err == nil {
+			w.lastSize = info.Size()
+			w.lastMtime = info.ModTime().UnixNano()
+			w.hasStat = true
+		}
 		w.mu.Unlock()
 	}
 }
@@ -850,20 +874,38 @@ func (w *Watcher) MarkSaved(cfg AppConfig) {
 func (w *Watcher) Start() {
 	go func() {
 		defer close(w.doneCh)
-		ticker := time.NewTicker(w.interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-w.stopCh:
-				return
-			case <-ticker.C:
-				w.checkOnce()
-			}
-		}
+		w.watchLoop()
 	}()
 }
 
-func (w *Watcher) checkOnce() {
+func (w *Watcher) watchLoopPoll() {
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.checkOnce(false)
+		}
+	}
+}
+
+func (w *Watcher) checkOnce(forceRead bool) {
+	info, err := os.Stat(w.path)
+	if err != nil {
+		return
+	}
+	size := info.Size()
+	mtime := info.ModTime().UnixNano()
+	if !forceRead {
+		w.mu.Lock()
+		sameStat := w.hasStat && size == w.lastSize && mtime == w.lastMtime
+		w.mu.Unlock()
+		if sameStat {
+			return
+		}
+	}
 	raw, err := os.ReadFile(w.path)
 	if err != nil {
 		return
@@ -871,6 +913,9 @@ func (w *Watcher) checkOnce() {
 	sum := sha256.Sum256(raw)
 	w.mu.Lock()
 	unchanged := w.hasHash && sum == w.lastHash
+	w.lastSize = size
+	w.lastMtime = mtime
+	w.hasStat = true
 	if !unchanged {
 		w.lastHash = sum
 		w.hasHash = true
@@ -900,6 +945,12 @@ func (w *Watcher) Stop() {
 	case <-w.stopCh:
 	default:
 		close(w.stopCh)
+	}
+	w.mu.Lock()
+	wake := w.wakeFn
+	w.mu.Unlock()
+	if wake != nil {
+		wake()
 	}
 	<-w.doneCh
 }

@@ -84,6 +84,7 @@ type Plugin struct {
 
 	stopCh chan struct{}
 	doneCh chan struct{}
+	wakeCh chan struct{}
 }
 
 // Meta returns declarative metadata for the KeepAwake plugin.
@@ -121,6 +122,7 @@ func New(callbacks plugin.HostCallbacks, backend PowerBackend) *Plugin {
 		power:         backend.ReadPowerInfo(),
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
+		wakeCh:        make(chan struct{}, 1),
 	}
 	activePluginsMu.Lock()
 	activePlugins[p] = struct{}{}
@@ -188,6 +190,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	if needPowerEval {
 		p.EvaluatePowerGuards()
 	}
+	p.wakeTickerLoop()
 	return nil
 }
 
@@ -320,6 +323,7 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
+	p.wakeTickerLoop()
 	if listener != nil {
 		listener(p.Status())
 	}
@@ -376,6 +380,7 @@ func (p *Plugin) Stop(reason string) {
 	if oldID != 0 {
 		_ = p.backend.Release(oldID)
 	}
+	p.wakeTickerLoop()
 	if wasActive && listener != nil {
 		listener(p.Status())
 	}
@@ -455,20 +460,76 @@ func (p *Plugin) EvaluatePowerGuards() {
 	}
 }
 
+func (p *Plugin) wakeTickerLoop() {
+	if p == nil || p.wakeCh == nil {
+		return
+	}
+	select {
+	case p.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (p *Plugin) tickerLoop() {
 	defer close(p.doneCh)
-	secTicker := time.NewTicker(1 * time.Second)
-	pwrTicker := time.NewTicker(10 * time.Second)
-	defer secTicker.Stop()
-	defer pwrTicker.Stop()
+	var (
+		secTicker *time.Ticker
+		pwrTicker *time.Ticker
+		secC      <-chan time.Time
+		pwrC      <-chan time.Time
+	)
+	stopTickers := func() {
+		if secTicker != nil {
+			secTicker.Stop()
+			secTicker = nil
+			secC = nil
+		}
+		if pwrTicker != nil {
+			pwrTicker.Stop()
+			pwrTicker = nil
+			pwrC = nil
+		}
+	}
+	defer stopTickers()
+
+	syncTimers := func() {
+		p.mu.Lock()
+		needSec := p.active && !p.indefinite
+		needPwr := (p.active && p.cfg.LowBatteryDisable) || (!p.active && p.cfg.AutoEnableOnAC)
+		p.mu.Unlock()
+
+		if needSec && secTicker == nil {
+			secTicker = time.NewTicker(1 * time.Second)
+			secC = secTicker.C
+		} else if !needSec && secTicker != nil {
+			secTicker.Stop()
+			secTicker = nil
+			secC = nil
+		}
+
+		if needPwr && pwrTicker == nil {
+			pwrTicker = time.NewTicker(10 * time.Second)
+			pwrC = pwrTicker.C
+		} else if !needPwr && pwrTicker != nil {
+			pwrTicker.Stop()
+			pwrTicker = nil
+			pwrC = nil
+		}
+	}
+
+	syncTimers()
 	for {
 		select {
 		case <-p.stopCh:
 			return
-		case <-secTicker.C:
+		case <-p.wakeCh:
+			syncTimers()
+		case <-secC:
 			p.StepSecond()
-		case <-pwrTicker.C:
+			syncTimers()
+		case <-pwrC:
 			p.EvaluatePowerGuards()
+			syncTimers()
 		}
 	}
 }

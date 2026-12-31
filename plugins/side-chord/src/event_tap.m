@@ -38,6 +38,15 @@ typedef struct sc_tap_engine {
     void *notify_ctx;
 } sc_tap_engine_t;
 
+static dispatch_queue_t sc_notify_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("dev.pocketlake.tuck.sidechord.notify", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 static uint64_t monotonic_ms(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) {
@@ -51,7 +60,7 @@ static bool lookup_keycode(const char *key, CGKeyCode *out_code, bool *out_is_fn
     *out_is_fn_key = false;
     if (!key || !*key) return false;
 
-    struct { const char *name; CGKeyCode code; bool fn; } table[] = {
+    static const struct { const char *name; CGKeyCode code; bool fn; } table[] = {
         {"return", 36, false}, {"enter", 36, false},
         {"tab", 48, false}, {"space", 49, false},
         {"delete", 51, false}, {"backspace", 51, false},
@@ -189,7 +198,16 @@ static void engine_fsm_action_cb(const sc_action_event_t *ev, void *user_data) {
     snprintf(eng->last_action, sizeof(eng->last_action), "%s -> %s (%s)",
              ev->slot_name ? ev->slot_name : "slot", ev->binding.expr, kind_str);
     if (eng->notify_fn) {
-        eng->notify_fn(ev->slot_name ? ev->slot_name : "slot", ev->binding.expr, kind_str, eng->notify_ctx);
+        // Dispatch host event notification asynchronously off the real-time CGEventTap critical path
+        // so ObjC JSON serialization / Go bridge latency can never stall mouse input or trigger tap timeout.
+        sc_action_notify_fn fn = eng->notify_fn;
+        void *nctx = eng->notify_ctx;
+        NSString *slotCopy = [NSString stringWithUTF8String:(ev->slot_name ? ev->slot_name : "slot")] ?: @"slot";
+        NSString *exprCopy = [NSString stringWithUTF8String:ev->binding.expr] ?: @"";
+        NSString *kindCopy = [NSString stringWithUTF8String:kind_str] ?: @"tap";
+        dispatch_async(sc_notify_queue(), ^{
+            fn(slotCopy.UTF8String, exprCopy.UTF8String, kindCopy.UTF8String, nctx);
+        });
     }
 }
 

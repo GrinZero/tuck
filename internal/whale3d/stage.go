@@ -1,10 +1,12 @@
 package whale3d
 
 import (
-	"encoding/binary"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/gpu"
@@ -19,7 +21,34 @@ var (
 
 	propsOnce sync.Once
 	propParts []PropPart
+
+	shaderOnce      sync.Once
+	cachedBGMod     *gpu.ShaderModule
+	cachedWhaleMod  *gpu.ShaderModule
+	pipeCacheOnce   sync.Once
+	sharedPipeCache *gpu.PipelineCache
 )
+
+func loadCachedShaders() (*gpu.ShaderModule, *gpu.ShaderModule) {
+	shaderOnce.Do(func() {
+		cachedBGMod = gpu.MustCompileWGSL(bgWGSL)
+		cachedWhaleMod = gpu.MustCompileWGSL(whaleWGSL)
+	})
+	return cachedBGMod, cachedWhaleMod
+}
+
+func loadPipelineCache() *gpu.PipelineCache {
+	pipeCacheOnce.Do(func() {
+		if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+			if pc, err := gpu.NewPipelineCache(filepath.Join(dir, "tuck", "gpu-pipeline-cache")); err == nil {
+				sharedPipeCache = pc
+				return
+			}
+		}
+		sharedPipeCache = gpu.NewMemoryPipelineCache()
+	})
+	return sharedPipeCache
+}
 
 func loadEmbeddedScene() (*Scene, error) {
 	parsedOnce.Do(func() {
@@ -82,7 +111,8 @@ type rendererState struct {
 	meshPipe   *gpu.Pipeline
 	draws      []gpuDrawItem
 	props      []gpuPropItem
-	uboScratch [44 * 4]byte
+	ownedBufs  []*gpu.Buffer
+	worldMats  []Mat4
 
 	progress    [2]float32
 	pressed     [2]float32
@@ -95,37 +125,23 @@ type rendererState struct {
 	suspended   bool
 }
 
-func packFloat32Slice(vals []float32) []byte {
-	b := make([]byte, len(vals)*4)
-	for i, v := range vals {
-		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(v))
+// Zero-copy byte views on little-endian macOS (arm64/amd64).
+func float32Bytes(vals []float32) []byte {
+	if len(vals) == 0 {
+		return nil
 	}
-	return b
+	return unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), len(vals)*4)
 }
 
-func packUint32Slice(vals []uint32) []byte {
-	b := make([]byte, len(vals)*4)
-	for i, v := range vals {
-		binary.LittleEndian.PutUint32(b[i*4:], v)
+func uint32Bytes(vals []uint32) []byte {
+	if len(vals) == 0 {
+		return nil
 	}
-	return b
+	return unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), len(vals)*4)
 }
 
 func compileWGSL(src string) (*gpu.ShaderModule, error) {
 	return gpu.CompileWGSL(src)
-}
-
-func packFloat32Into(dst []byte, vals []float32) []byte {
-	n := len(vals) * 4
-	if cap(dst) < n {
-		dst = make([]byte, n)
-	} else {
-		dst = dst[:n]
-	}
-	for i, v := range vals {
-		binary.LittleEndian.PutUint32(dst[i*4:], math.Float32bits(v))
-	}
-	return dst
 }
 
 func (st *rendererState) releaseResources() {
@@ -136,12 +152,6 @@ func (st *rendererState) releaseResources() {
 		if st.draws[i].ubo != nil {
 			_ = st.draws[i].ubo.Close()
 		}
-		if st.draws[i].ibuf != nil {
-			_ = st.draws[i].ibuf.Close()
-		}
-		if st.draws[i].vbuf != nil {
-			_ = st.draws[i].vbuf.Close()
-		}
 	}
 	st.draws = nil
 	for i := range st.props {
@@ -151,14 +161,14 @@ func (st *rendererState) releaseResources() {
 		if st.props[i].ubo != nil {
 			_ = st.props[i].ubo.Close()
 		}
-		if st.props[i].ibuf != nil {
-			_ = st.props[i].ibuf.Close()
-		}
-		if st.props[i].vbuf != nil {
-			_ = st.props[i].vbuf.Close()
-		}
 	}
 	st.props = nil
+	for _, buf := range st.ownedBufs {
+		if buf != nil {
+			_ = buf.Close()
+		}
+	}
+	st.ownedBufs = nil
 	if st.meshPipe != nil {
 		_ = st.meshPipe.Close()
 		st.meshPipe = nil
@@ -190,18 +200,9 @@ func isSRGBSurfaceFormat(f gpu.TextureFormat) bool {
 }
 
 // StageView mounts the native NSGo gpu.View hosting the 3D Tuck Whale and 5 in-place plugin prop sets.
+// GLB parsing and procedural prop generation are deferred until GPU OnReady so hidden tray launches use zero 3D CPU/RAM.
 func StageView(cx *core.Scope, props StageProps) core.Node {
-	scene, err := loadEmbeddedScene()
-	if err != nil {
-		return core.View{
-			TestID:   props.TestID,
-			Style:    props.Style,
-			Children: props.Children,
-		}
-	}
-
 	st := &rendererState{
-		scene:      scene,
 		encodeSRGB: 1.0,
 		propPop:    1.0,
 	}
@@ -343,15 +344,18 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		if mode == SceneSideChord {
 			sideChordFlag = 1.0
 		}
-		bgData := []float32{
+		bgData := [12]float32{
 			lightMode, st.progress[0], st.progress[1], st.encodeSRGB,
 			float32(w), float32(h), sideChordFlag, 1.0,
 			accent[0], accent[1], accent[2], 1.0,
 		}
-		st.dev.WriteBuffer(st.bgUBO, 0, packFloat32Into(st.uboScratch[:0], bgData))
+		st.dev.WriteBuffer(st.bgUBO, 0, float32Bytes(bgData[:]))
 
-		// Traverse glTF node hierarchy and compute world matrices
-		worldMats := make([]Mat4, len(st.scene.Nodes))
+		// Traverse glTF node hierarchy and compute world matrices into pre-allocated scratch slice.
+		if len(st.worldMats) < len(st.scene.Nodes) {
+			st.worldMats = make([]Mat4, len(st.scene.Nodes))
+		}
+		worldMats := st.worldMats
 		a0, a1 := st.progress[0], st.progress[1]
 		maxA := a0
 		if a1 > maxA {
@@ -424,7 +428,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = em[0], em[1], em[2], lightMode
 			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = shine, st.encodeSRGB, 0, 0
 			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
-			st.dev.WriteBuffer(d.ubo, 0, packFloat32Into(st.uboScratch[:0], ubuf[:]))
+			st.dev.WriteBuffer(d.ubo, 0, float32Bytes(ubuf[:]))
 		}
 
 		// Upload active scene's procedural prop uniforms
@@ -452,7 +456,7 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			ubuf[32], ubuf[33], ubuf[34], ubuf[35] = mat.Emissive[0], mat.Emissive[1], mat.Emissive[2], lightMode
 			ubuf[36], ubuf[37], ubuf[38], ubuf[39] = 0, st.encodeSRGB, 0, 0
 			ubuf[40], ubuf[41], ubuf[42], ubuf[43] = vp[0], vp[1], vp[2], vp[3]
-			st.dev.WriteBuffer(pr.ubo, 0, packFloat32Into(st.uboScratch[:0], ubuf[:]))
+			st.dev.WriteBuffer(pr.ubo, 0, float32Bytes(ubuf[:]))
 		}
 
 		frame := st.dev.BeginFrame(at)
@@ -510,6 +514,16 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 
 	buildResources := func(dev *gpu.Device) {
 		st.releaseResources()
+		if st.scene == nil {
+			sc, err := loadEmbeddedScene()
+			if err != nil {
+				return
+			}
+			st.scene = sc
+		}
+		if len(st.worldMats) < len(st.scene.Nodes) {
+			st.worldMats = make([]Mat4, len(st.scene.Nodes))
+		}
 		st.dev = dev
 		st.lastAt = time.Time{}
 		if isSRGBSurfaceFormat(dev.SurfaceFormat()) {
@@ -523,6 +537,8 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			samples = 4
 		}
 
+		bgMod, whaleMod := loadCachedShaders()
+
 		var bErr error
 		st.bgLayout, bErr = dev.CreateBindGroupLayout(nil, []gpu.BindGroupLayoutEntry{
 			{Binding: 0, Visibility: gpu.StageVertex | gpu.StageFragment, Type: gpu.BindingUniform},
@@ -530,7 +546,6 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		if bErr != nil {
 			return
 		}
-		bgMod := gpu.MustCompileWGSL(bgWGSL)
 		st.bgPipe, bErr = dev.CreatePipeline(nil, gpu.PipelineDesc{
 			Label:       "tuck-stage-bg",
 			Vertex:      gpu.ShaderStage{Module: bgMod, EntryPoint: "vs_bg"},
@@ -568,7 +583,6 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 		if bErr != nil {
 			return
 		}
-		whaleMod := gpu.MustCompileWGSL(whaleWGSL)
 		st.meshPipe, bErr = dev.CreatePipeline(nil, gpu.PipelineDesc{
 			Label:    "tuck-whale-mesh",
 			Vertex:   gpu.ShaderStage{Module: whaleMod, EntryPoint: "vs_main"},
@@ -598,6 +612,40 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			return
 		}
 
+		// Share immutable GPU vertex/index buffers across repeated meshes & procedural prop instances.
+		type meshBufPair struct {
+			vb *gpu.Buffer
+			ib *gpu.Buffer
+		}
+		sharedBufs := make(map[*float32]meshBufPair, 64)
+		getOrUpload := func(prim Primitive) (*gpu.Buffer, *gpu.Buffer, error) {
+			if len(prim.Vertices) == 0 || len(prim.Indices) == 0 {
+				return nil, nil, nil
+			}
+			key := &prim.Vertices[0]
+			if pair, ok := sharedBufs[key]; ok {
+				return pair.vb, pair.ib, nil
+			}
+			vb, err1 := dev.CreateBuffer(nil, gpu.BufferDesc{
+				Usage: gpu.UsageVertex,
+				Data:  float32Bytes(prim.Vertices),
+			})
+			if err1 != nil {
+				return nil, nil, err1
+			}
+			ib, err2 := dev.CreateBuffer(nil, gpu.BufferDesc{
+				Usage: gpu.UsageIndex,
+				Data:  uint32Bytes(prim.Indices),
+			})
+			if err2 != nil {
+				_ = vb.Close()
+				return nil, nil, err2
+			}
+			st.ownedBufs = append(st.ownedBufs, vb, ib)
+			sharedBufs[key] = meshBufPair{vb: vb, ib: ib}
+			return vb, ib, nil
+		}
+
 		// Upload glTF whale + side-keycap meshes, tagging keycap subtree so it renders only in SceneSideChord.
 		var collect func(idx int, underKey bool)
 		collect = func(idx int, underKey bool) {
@@ -607,25 +655,22 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			if n.MeshIndex >= 0 && n.MeshIndex < len(st.scene.Meshes) {
 				mesh := st.scene.Meshes[n.MeshIndex]
 				for pIdx, prim := range mesh.Primitives {
-					vb, err1 := dev.CreateBuffer(nil, gpu.BufferDesc{
-						Usage: gpu.UsageVertex,
-						Data:  packFloat32Slice(prim.Vertices),
-					})
-					ib, err2 := dev.CreateBuffer(nil, gpu.BufferDesc{
-						Usage: gpu.UsageIndex,
-						Data:  packUint32Slice(prim.Indices),
-					})
+					vb, ib, err1 := getOrUpload(prim)
+					if err1 != nil || vb == nil || ib == nil {
+						continue
+					}
 					ubo, err3 := dev.CreateBuffer(nil, gpu.BufferDesc{
 						Usage: gpu.UsageUniform | gpu.UsageCopyDst,
 						Size:  44 * 4,
 					})
-					if err1 != nil || err2 != nil || err3 != nil {
+					if err3 != nil {
 						continue
 					}
 					bg, err4 := dev.CreateBindGroup(nil, st.meshLayout, []gpu.BindGroupEntry{
 						{Binding: 0, Buffer: ubo},
 					})
 					if err4 != nil {
+						_ = ubo.Close()
 						continue
 					}
 					mat := Material{BaseColor: [3]float32{1, 1, 1}, Roughness: 0.4}
@@ -655,27 +700,24 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 			collect(rootIdx, false)
 		}
 
-		// Upload procedural 3D props for Overview, MenuBar, Capture, KeepAwake.
+		// Upload procedural 3D props for Overview, MenuBar, Capture, KeepAwake (sharing VBO/IBO across identical instances).
 		for _, part := range loadSceneProps() {
-			vb, err1 := dev.CreateBuffer(nil, gpu.BufferDesc{
-				Usage: gpu.UsageVertex,
-				Data:  packFloat32Slice(part.Prim.Vertices),
-			})
-			ib, err2 := dev.CreateBuffer(nil, gpu.BufferDesc{
-				Usage: gpu.UsageIndex,
-				Data:  packUint32Slice(part.Prim.Indices),
-			})
+			vb, ib, err1 := getOrUpload(part.Prim)
+			if err1 != nil || vb == nil || ib == nil {
+				continue
+			}
 			ubo, err3 := dev.CreateBuffer(nil, gpu.BufferDesc{
 				Usage: gpu.UsageUniform | gpu.UsageCopyDst,
 				Size:  44 * 4,
 			})
-			if err1 != nil || err2 != nil || err3 != nil {
+			if err3 != nil {
 				continue
 			}
 			bg, err4 := dev.CreateBindGroup(nil, st.meshLayout, []gpu.BindGroupEntry{
 				{Binding: 0, Buffer: ubo},
 			})
 			if err4 != nil {
+				_ = ubo.Close()
 				continue
 			}
 			st.props = append(st.props, gpuPropItem{
@@ -730,10 +772,11 @@ func StageView(cx *core.Scope, props StageProps) core.Node {
 	})
 
 	return gpu.View(cx, gpu.ViewProps{
-		TestID:      props.TestID,
-		DepthFormat: gpu.FormatDepth24Plus,
-		SampleCount: 4,
-		Style:       props.Style,
+		TestID:        props.TestID,
+		DepthFormat:   gpu.FormatDepth24Plus,
+		SampleCount:   4,
+		PipelineCache: loadPipelineCache(),
+		Style:         props.Style,
 		Children:    props.Children,
 		OnReady: func(dev *gpu.Device) {
 			buildResources(dev)

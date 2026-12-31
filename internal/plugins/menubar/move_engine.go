@@ -561,6 +561,110 @@ var configuredAppAliases = map[string][]string{
 	"电池":       {"battery"},
 }
 
+type normalizedPref struct {
+	want    string
+	aliases []string
+}
+
+func normalizePrefs(prefs []string) []normalizedPref {
+	if len(prefs) == 0 {
+		return nil
+	}
+	out := make([]normalizedPref, 0, len(prefs))
+	for _, pref := range prefs {
+		if IsUnstablePositionalKey(pref) {
+			continue
+		}
+		want := strings.ToLower(strings.TrimSpace(pref))
+		if want == "" {
+			continue
+		}
+		out = append(out, normalizedPref{
+			want:    want,
+			aliases: configuredAppAliases[want],
+		})
+	}
+	return out
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// matchCandFoldLower matches a raw trimmed candidate string against an already-lowercased token
+// (exact match or word-boundary prefix " " / "." / "-") with ZERO heap allocations for ASCII strings.
+func matchCandFoldLower(rawCand, lowerTok string) bool {
+	cand := strings.TrimSpace(rawCand)
+	n := len(lowerTok)
+	if len(cand) < n || n == 0 {
+		return false
+	}
+	if len(cand) == n {
+		for i := 0; i < n; i++ {
+			cb := cand[i]
+			tb := lowerTok[i]
+			if cb >= 0x80 || tb >= 0x80 {
+				return strings.ToLower(cand) == lowerTok
+			}
+			if asciiLowerByte(cb) != tb {
+				return false
+			}
+		}
+		return true
+	}
+	if n < 3 {
+		return false
+	}
+	sep := cand[n]
+	if sep != ' ' && sep != '.' && sep != '-' {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		cb := cand[i]
+		tb := lowerTok[i]
+		if cb >= 0x80 || tb >= 0x80 {
+			lc := strings.ToLower(cand)
+			return len(lc) > n && strings.HasPrefix(lc, lowerTok) && (lc[n] == ' ' || lc[n] == '.' || lc[n] == '-')
+		}
+		if asciiLowerByte(cb) != tb {
+			return false
+		}
+	}
+	return true
+}
+
+func extractItemCandidates(it LiveMenuItem) [6]string {
+	return [6]string{it.IdentityKey, it.ID, it.Owner, it.AppName, it.BundleID, it.Title}
+}
+
+func matchTokenAgainstCandidates(tok string, cands *[6]string) bool {
+	for i := range cands {
+		cand := cands[i]
+		if cand == "" {
+			continue
+		}
+		if matchCandFoldLower(cand, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchNormalizedPref(np normalizedPref, cands *[6]string) bool {
+	if matchTokenAgainstCandidates(np.want, cands) {
+		return true
+	}
+	for _, alias := range np.aliases {
+		if matchTokenAgainstCandidates(alias, cands) {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchConfiguredItem reports whether a saved preference entry (owner name, localized name,
 // bundle ID, or stable identity key) refers to a discovered LiveMenuItem.
 func MatchConfiguredItem(pref string, it LiveMenuItem) bool {
@@ -574,41 +678,8 @@ func MatchConfiguredItem(pref string, it LiveMenuItem) bool {
 	if want == "" {
 		return false
 	}
-	candidates := []string{
-		strings.ToLower(strings.TrimSpace(it.IdentityKey)),
-		strings.ToLower(strings.TrimSpace(it.ID)),
-		strings.ToLower(strings.TrimSpace(it.Owner)),
-		strings.ToLower(strings.TrimSpace(it.AppName)),
-		strings.ToLower(strings.TrimSpace(it.BundleID)),
-		strings.ToLower(strings.TrimSpace(it.Title)),
-	}
-	matchToken := func(tok string) bool {
-		for _, cand := range candidates {
-			if cand == "" {
-				continue
-			}
-			if cand == tok {
-				return true
-			}
-			// Allow clean word-boundary prefix matches such as "docker" -> "docker desktop"
-			// or "clash" -> "clash verge", avoiding short ambiguous substring matches.
-			if len(tok) >= 3 && (strings.HasPrefix(cand, tok+" ") || strings.HasPrefix(cand, tok+".") || strings.HasPrefix(cand, tok+"-")) {
-				return true
-			}
-		}
-		return false
-	}
-	if matchToken(want) {
-		return true
-	}
-	if aliases, ok := configuredAppAliases[want]; ok {
-		for _, alias := range aliases {
-			if matchToken(alias) {
-				return true
-			}
-		}
-	}
-	return false
+	cands := extractItemCandidates(it)
+	return matchNormalizedPref(normalizedPref{want: want, aliases: configuredAppAliases[want]}, &cands)
 }
 
 // PlanConfigReconciliation computes ordered MoveIntents for live icons whose saved
@@ -618,8 +689,16 @@ func PlanConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) []Mov
 	if len(snap.Items) == 0 || (len(cfg.HiddenItems) == 0 && (!cfg.AlwaysHiddenEnabled || len(cfg.AlwaysHiddenItems) == 0)) {
 		return nil
 	}
-	intents := make([]MoveIntent, 0)
-	seen := make(map[string]struct{})
+	var alwaysPrefs []normalizedPref
+	if cfg.AlwaysHiddenEnabled {
+		alwaysPrefs = normalizePrefs(cfg.AlwaysHiddenItems)
+	}
+	hiddenPrefs := normalizePrefs(cfg.HiddenItems)
+	if len(alwaysPrefs) == 0 && len(hiddenPrefs) == 0 {
+		return nil
+	}
+	var intents []MoveIntent
+	var seen map[string]struct{}
 	for _, it := range snap.Items {
 		if it.Immovable || !HasStableConfigIdentity(it) {
 			continue
@@ -628,26 +707,27 @@ func PlanConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) []Mov
 		if key == "" {
 			continue
 		}
-		if _, dup := seen[key]; dup {
-			continue
+		if seen != nil {
+			if _, dup := seen[key]; dup {
+				continue
+			}
 		}
 		actual := Section(it.Zone)
 		if actual == "" {
 			actual = Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen))
 		}
 
+		cands := extractItemCandidates(it)
 		var target Section
-		if cfg.AlwaysHiddenEnabled {
-			for _, pref := range cfg.AlwaysHiddenItems {
-				if MatchConfiguredItem(pref, it) {
-					target = SectionAlwaysHidden
-					break
-				}
+		for _, np := range alwaysPrefs {
+			if matchNormalizedPref(np, &cands) {
+				target = SectionAlwaysHidden
+				break
 			}
 		}
 		if target == "" {
-			for _, pref := range cfg.HiddenItems {
-				if MatchConfiguredItem(pref, it) {
+			for _, np := range hiddenPrefs {
+				if matchNormalizedPref(np, &cands) {
 					target = SectionHidden
 					break
 				}
@@ -655,6 +735,9 @@ func PlanConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) []Mov
 		}
 		if target == "" || actual == target {
 			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 8)
 		}
 		seen[key] = struct{}{}
 		intents = append(intents, MoveIntent{

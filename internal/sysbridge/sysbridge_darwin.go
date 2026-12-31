@@ -3,10 +3,12 @@
 package sysbridge
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -57,6 +59,8 @@ var (
 	fnPinClose            func(pinID string)
 	fnPinCloseAll         func()
 	fnPinPollEvent        func() uintptr
+	fnCaptureWaitEvents   func(timeoutMs int32) int32
+	fnCaptureWakeEvents   func()
 
 	fnPermAXTrusted      func() int32
 	fnPermAXRequest      func() int32
@@ -161,6 +165,8 @@ func ensureLoaded() error {
 		purego.RegisterLibFunc(&fnPinClose, lib, "tuck_pin_close")
 		purego.RegisterLibFunc(&fnPinCloseAll, lib, "tuck_pin_close_all")
 		purego.RegisterLibFunc(&fnPinPollEvent, lib, "tuck_pin_poll_event_json")
+		purego.RegisterLibFunc(&fnCaptureWaitEvents, lib, "tuck_capture_wait_events")
+		purego.RegisterLibFunc(&fnCaptureWakeEvents, lib, "tuck_capture_wake_events")
 		purego.RegisterLibFunc(&fnPermAXTrusted, lib, "tuck_permission_accessibility_trusted")
 		purego.RegisterLibFunc(&fnPermAXRequest, lib, "tuck_permission_request_accessibility")
 		purego.RegisterLibFunc(&fnPermIMStatus, lib, "tuck_permission_input_monitoring_status")
@@ -183,21 +189,28 @@ func cstrToGoAndFree(ptr uintptr) string {
 		}
 	}()
 	// Cap at 8MB so base64-encoded real menu bar PNG icons are never truncated.
-	// Measure C-string length first so we do a single allocation instead of ~20 append reallocations.
-	const maxLen = uintptr(8 << 20)
-	var n uintptr
-	for n < maxLen {
-		if *(*byte)(unsafe.Pointer(ptr + n)) == 0 {
+	// Scan strictly within 4KB page boundaries via SIMD-accelerated bytes.IndexByte
+	// and copy once directly into a single strings.Builder allocation.
+	const maxLen = 8 << 20
+	var total int
+	for total < maxLen {
+		cur := ptr + uintptr(total)
+		pageRem := 4096 - int(cur&4095)
+		chunk := min(pageRem, maxLen-total)
+		slice := unsafe.Slice((*byte)(unsafe.Pointer(cur)), chunk)
+		if idx := bytes.IndexByte(slice, 0); idx >= 0 {
+			total += idx
 			break
 		}
-		n++
+		total += chunk
 	}
-	if n == 0 {
+	if total == 0 {
 		return ""
 	}
-	buf := make([]byte, n)
-	copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n))
-	return string(buf)
+	var b strings.Builder
+	b.Grow(total)
+	b.Write(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), total))
+	return b.String()
 }
 
 func IOPMAcquire(assertionType, reason string) (uint32, error) {
@@ -567,6 +580,23 @@ func PinPollEventJSON() string {
 		return ""
 	}
 	return cstrToGoAndFree(fnPinPollEvent())
+}
+
+// CaptureWaitEvents blocks until a capture overlay or pin event arrives (or CaptureWakeEvents is called).
+// timeoutMs < 0 waits indefinitely with zero idle polling.
+func CaptureWaitEvents(timeoutMs int) bool {
+	if err := ensureLoaded(); err != nil || fnCaptureWaitEvents == nil {
+		return false
+	}
+	return fnCaptureWaitEvents(int32(timeoutMs)) != 0
+}
+
+// CaptureWakeEvents wakes any goroutine blocked in CaptureWaitEvents.
+func CaptureWakeEvents() {
+	if err := ensureLoaded(); err != nil || fnCaptureWakeEvents == nil {
+		return
+	}
+	fnCaptureWakeEvents()
 }
 
 // AccessibilityTrusted returns true if macOS Accessibility (AXIsProcessTrusted) is granted.

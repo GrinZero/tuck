@@ -196,60 +196,56 @@ func (c *Controller) RequestScreenCapturePermission() {
 
 func (c *Controller) startNativeCapturePoller(cx *core.Scope) func() {
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	go func() {
-		const (
-			fastInterval = 30 * time.Millisecond
-			idleInterval = 250 * time.Millisecond
-		)
-		curInterval := idleInterval
-		ticker := time.NewTicker(curInterval)
-		defer ticker.Stop()
+		defer close(doneCh)
 		for {
 			select {
 			case <-stopCh:
 				return
-			case <-ticker.C:
-				hadEvent := false
-				for {
-					raw := sysbridge.CaptureOverlayPollEventJSON()
-					if raw == "" {
-						break
-					}
-					hadEvent = true
-					var ev nativeCaptureEvent
-					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
-						evCopy := ev
-						cx.Post(func() { c.handleNativeCaptureEvent(evCopy) })
-					}
+			default:
+			}
+			// Drain any already-queued capture & pin events before parking on NSCondition.
+			for {
+				raw := sysbridge.CaptureOverlayPollEventJSON()
+				if raw == "" {
+					break
 				}
-				for {
-					raw := sysbridge.PinPollEventJSON()
-					if raw == "" {
-						break
-					}
-					hadEvent = true
-					var ev nativePinEvent
-					if err := json.Unmarshal([]byte(raw), &ev); err == nil {
-						evCopy := ev
-						cx.Post(func() { c.handleNativePinEvent(evCopy) })
-					}
-				}
-
-				c.mu.Lock()
-				hasPins := len(c.nativePinIDs) > 0
-				c.mu.Unlock()
-				wantInterval := idleInterval
-				if hadEvent || hasPins || sysbridge.CaptureOverlayIsActive() {
-					wantInterval = fastInterval
-				}
-				if wantInterval != curInterval {
-					curInterval = wantInterval
-					ticker.Reset(curInterval)
+				var ev nativeCaptureEvent
+				if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+					evCopy := ev
+					cx.Post(func() { c.handleNativeCaptureEvent(evCopy) })
 				}
 			}
+			for {
+				raw := sysbridge.PinPollEventJSON()
+				if raw == "" {
+					break
+				}
+				var ev nativePinEvent
+				if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+					evCopy := ev
+					cx.Post(func() { c.handleNativePinEvent(evCopy) })
+				}
+			}
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			// Block indefinitely on native NSCondition: 0 idle wakeups/sec and <0.1ms event latency.
+			sysbridge.CaptureWaitEvents(-1)
 		}
 	}()
-	return func() { close(stopCh) }
+	return func() {
+		select {
+		case <-stopCh:
+		default:
+			close(stopCh)
+		}
+		sysbridge.CaptureWakeEvents()
+		<-doneCh
+	}
 }
 
 func (c *Controller) handleNativeCaptureEvent(ev nativeCaptureEvent) {

@@ -68,6 +68,8 @@ type Controller struct {
 	autoApplied        bool
 	dpiRestoreGen      atomic.Uint64
 	dpiStopCh          chan struct{}
+	permWatchWake      chan struct{}
+	permMissing        atomic.Bool
 
 	// P0 app lifecycle & global preferences
 	LaunchHidden    *core.Signal[bool]
@@ -206,6 +208,7 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		pinWindows:      make(map[string]*core.Window),
 		nativePinIDs:    make(map[string]bool),
 		dpiStopCh:       make(chan struct{}),
+		permWatchWake:   make(chan struct{}, 1),
 		LaunchHidden:    core.NewSignal(cx, cfg.LaunchHidden),
 		ShowTrayTitle:   core.NewSignal(cx, cfg.ShowTrayTitle),
 		RescueHotkey:    core.NewSignal(cx, cfg.RescueHotkey),
@@ -224,16 +227,16 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		TrialMask:        core.NewSignal(cx, 0),
 		SimScenario:      core.NewSignal(cx, ""),
 		SimResultText:    core.NewSignal(cx, "只显示结果，不会发送按键。"),
-		Plugins:          core.NewSignalFunc(cx, []plugin.Snapshot(nil), func(a, b []plugin.Snapshot) bool { return false }),
-		MenuBarConfig:    core.NewSignalFunc(cx, mc, func(a, b config.MenuBarConfig) bool { return false }),
-		MenuBarStatus:    core.NewSignalFunc(cx, menubar.Status{Enabled: mc.Enabled, Collapsed: mc.Collapsed, AlwaysVisible: mc.AlwaysVisible, HiddenItems: mc.HiddenItems}, func(a, b menubar.Status) bool { return false }),
+		Plugins:          core.NewSignalFunc(cx, []plugin.Snapshot(nil), snapshotsEqual),
+		MenuBarConfig:    core.NewSignalFunc(cx, mc, menuBarConfigEqual),
+		MenuBarStatus:    core.NewSignalFunc(cx, menubar.Status{Enabled: mc.Enabled, Collapsed: mc.Collapsed, AlwaysVisible: mc.AlwaysVisible, HiddenItems: mc.HiddenItems}, menuBarStatusEqual),
 		CaptureConfig:    core.NewSignal(cx, cc),
-		CaptureStatus:    core.NewSignalFunc(cx, capture.Status{Enabled: cc.Enabled}, func(a, b capture.Status) bool { return false }),
+		CaptureStatus:    core.NewSignalFunc(cx, capture.Status{Enabled: cc.Enabled}, captureStatusEqual),
 		KeepAwakeConfig:  core.NewSignal(cx, kc),
 		KeepAwakeStatus:  core.NewSignal(cx, keepawake.Status{AssertionKind: "none", LidClosePolicy: kc.LidClosePolicy}),
 		SideConfig:       core.NewSignal(cx, sc),
 		SideStatus:       core.NewSignal(cx, SideChordStatus{MiddleButtonPassthrough: true, UpButton: sc.UpButton, DownButton: sc.DownButton}),
-		Devices:               core.NewSignalFunc(cx, []HIDDevice(nil), func(a, b []HIDDevice) bool { return false }),
+		Devices:               core.NewSignalFunc(cx, []HIDDevice(nil), hidDevicesEqual),
 		Accessibility:         core.NewSignal(cx, core.PermissionUnknown),
 		InputMonitoring:       core.NewSignal(cx, core.PermissionUnknown),
 		ScreenCapture:         core.NewSignal(cx, true),
@@ -241,8 +244,8 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		BannerNotice:          core.NewSignal(cx, ""),
 		ActivityLog:           core.NewSignalFunc(cx, []string(nil), slices.Equal),
 		ConfigReloadNote:      core.NewSignal(cx, fmt.Sprintf("配置文件：%s", opts.ConfigPath)),
-		DPIConfig:             core.NewSignalFunc(cx, md, func(a, b config.MouseDPIConfig) bool { return false }),
-		DPIDevices:            core.NewSignalFunc(cx, []DPIDevice(nil), func(a, b []DPIDevice) bool { return false }),
+		DPIConfig:             core.NewSignalFunc(cx, md, dpiConfigEqual),
+		DPIDevices:            core.NewSignalFunc(cx, []DPIDevice(nil), dpiDevicesEqual),
 		SelectedDPIKey:        core.NewSignal(cx, ""),
 		DraftDPI:              core.NewSignal(cx, 400.0),
 		DPIBusy:               core.NewSignal(cx, false),
@@ -312,12 +315,15 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 				c.MenuBarStatus.Set(st)
 				c.mu.Lock()
 				mcCur := c.appCfg.MenuBar()
-				if mcCur.Collapsed != st.Collapsed {
+				collapsedChanged := mcCur.Collapsed != st.Collapsed
+				if collapsedChanged {
 					mcCur.Collapsed = st.Collapsed
 					c.appCfg.SetMenuBar(mcCur)
 				}
 				c.mu.Unlock()
-				c.MenuBarConfig.Set(mcCur)
+				if collapsedChanged {
+					c.MenuBarConfig.Set(mcCur)
+				}
 				c.syncTuckBarPanel(st)
 			})
 		})
@@ -431,7 +437,20 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		c.RefreshDPIDevices()
 	}
 	c.RefreshPermissions()
-	c.RefreshFrontmostApp()
+
+	// Event-driven frontmost-app & fullscreen tracking via NSGo's native workspace signal (0 polling!).
+	cx.Effect(func() {
+		c.RefreshFrontmostApp()
+	})
+	// Refresh permissions automatically whenever the user switches back to Tuck (e.g. from System Settings).
+	lastLC := cx.Env().Lifecycle()
+	cx.Effect(func() {
+		lc := cx.Env().Lifecycle()
+		if lc == core.LifecycleActive && lastLC != core.LifecycleActive {
+			c.RefreshPermissions()
+		}
+		lastLC = lc
+	})
 
 	if opts.InitialExpand != GroupNone {
 		c.ActivePage.Set(PageSideChord)
@@ -461,17 +480,42 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	)
 	c.watcher.Start()
 
+	// Adaptive permission-recovery watcher: polls every 2.5s ONLY while a required TCC permission
+	// is missing; parks at 0 wakeups/sec once all permissions are granted.
+	c.syncPermissionWatchState()
 	stopPoll := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(2500 * time.Millisecond)
-		defer ticker.Stop()
+		var ticker *time.Ticker
+		var tickC <-chan time.Time
+		sync := func() {
+			if c.permMissing.Load() {
+				if ticker == nil {
+					ticker = time.NewTicker(2500 * time.Millisecond)
+					tickC = ticker.C
+				}
+			} else if ticker != nil {
+				ticker.Stop()
+				ticker = nil
+				tickC = nil
+			}
+		}
+		defer func() {
+			if ticker != nil {
+				ticker.Stop()
+			}
+		}()
+		sync()
 		for {
 			select {
 			case <-stopPoll:
 				return
-			case <-ticker.C:
+			case <-c.permWatchWake:
+				sync()
+			case <-tickC:
 				cx.Post(func() {
-					c.RefreshFrontmostApp()
+					if c.closed.Load() {
+						return
+					}
 					c.RefreshPermissions()
 				})
 			}
@@ -2252,6 +2296,20 @@ func (c *Controller) probeScreenCapture() bool {
 	return capture.HasScreenCapturePermission()
 }
 
+func (c *Controller) syncPermissionWatchState() {
+	missing := c.Accessibility.Get() != core.PermissionGranted ||
+		c.InputMonitoring.Get() != core.PermissionGranted ||
+		!c.ScreenCapture.Get() ||
+		c.DPIPermissionDenied.Get()
+	prev := c.permMissing.Swap(missing)
+	if prev != missing && c.permWatchWake != nil {
+		select {
+		case c.permWatchWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (c *Controller) handleAccessibilityStatus(st core.PermissionStatus) {
 	prev := c.Accessibility.Get()
 	c.Accessibility.Set(st)
@@ -2265,12 +2323,14 @@ func (c *Controller) handleAccessibilityStatus(st core.PermissionStatus) {
 		}
 		c.RefreshSideChordStatus()
 	}
+	c.syncPermissionWatchState()
 }
 
 func (c *Controller) handleInputMonitoringStatus(st core.PermissionStatus) {
 	prev := c.InputMonitoring.Get()
 	c.InputMonitoring.Set(st)
 	if c.opts.DemoDPIState != "" {
+		c.syncPermissionWatchState()
 		return
 	}
 	if st == core.PermissionGranted && (prev != core.PermissionGranted || c.DPIPermissionDenied.Get()) {
@@ -2282,6 +2342,7 @@ func (c *Controller) handleInputMonitoringStatus(st core.PermissionStatus) {
 			c.TriggerDPIAutoRestore("permission_granted", "")
 		}
 	}
+	c.syncPermissionWatchState()
 }
 
 func (c *Controller) handleScreenCaptureStatus(granted bool) {
@@ -2289,6 +2350,9 @@ func (c *Controller) handleScreenCaptureStatus(granted bool) {
 	c.ScreenCapture.Set(granted)
 	mbNeedsRecovery := c.menuBarPlugin != nil && !c.menuBarPlugin.Status().ScreenCaptureAccess
 	capNeedsRecovery := c.capturePlugin != nil && !c.capturePlugin.Status().ScreenCaptureAccess
+	if c.capturePlugin != nil {
+		c.capturePlugin.SetScreenCaptureAccess(granted)
+	}
 	if granted && (!prev || mbNeedsRecovery || capNeedsRecovery) {
 		if !prev {
 			c.appendLog("检测到屏幕录制权限已生效，正在自动刷新截图与 2x 顶栏图标")
@@ -2304,6 +2368,7 @@ func (c *Controller) handleScreenCaptureStatus(granted bool) {
 			c.CaptureStatus.Set(c.capturePlugin.Status())
 		}
 	}
+	c.syncPermissionWatchState()
 }
 
 func (c *Controller) RefreshPermissions() {

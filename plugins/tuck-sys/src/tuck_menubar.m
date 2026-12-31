@@ -62,8 +62,19 @@ static const NSTimeInterval kTuckIconCacheTTL = 60.0;
 // Bounded AX identity cache (maps CGWindowID -> resolved source app/bundle/title/disambiguator).
 static NSLock *gTuckAXCacheLock = nil;
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gTuckAXByWID = nil;
+static NSMutableSet<NSNumber *> *gTuckAXNoExtrasPIDs = nil;
+static uint64_t gTuckAXLastWinSig = 0;
 static CFAbsoluteTime gTuckAXCacheUpdatedAt = 0;
 static const NSTimeInterval kTuckAXCacheTTL = 30.0;
+
+// Short-TTL caches for slow OS IPC queries in the geometry hot path (invalidated on workspace/permission events).
+static NSLock *gTuckProbeCacheLock = nil;
+static BOOL gTuckCachedScreenCap = NO;
+static CFAbsoluteTime gTuckCachedScreenCapAt = 0;
+static NSArray<NSString *> *gTuckCachedCompetitorApps = nil;
+static CFAbsoluteTime gTuckCachedCompetitorAppsAt = 0;
+static BOOL gTuckCachedAutoHide = NO;
+static CFAbsoluteTime gTuckCachedAutoHideAt = 0;
 
 // Cached screen & notch metrics updated on main thread.
 static NSLock *gTuckScreenMetricsLock = nil;
@@ -71,6 +82,17 @@ static CGDirectDisplayID gTuckNotchDispID = kCGNullDirectDisplay;
 static int gTuckPrimaryScreenW = 0;
 static int gTuckPrimaryNotchLeftX = 0;
 static int gTuckPrimaryNotchRightX = 0;
+
+// Cached Cocoa-coordinate menu bar hit bands (pure C array: zero [NSScreen screens] IPC on pointer events).
+#define kTuckMaxCachedScreenBands 16
+typedef struct {
+    CGFloat minX;
+    CGFloat maxX;
+    CGFloat barBottomY;
+    CGFloat maxY;
+} TuckScreenBand;
+static TuckScreenBand gTuckScreenBands[kTuckMaxCachedScreenBands];
+static int gTuckScreenBandCount = 0;
 
 // Main-thread NSStatusItems, monitors, and state diffs.
 static NSStatusItem *gTuckSeparatorItem = nil;
@@ -116,6 +138,8 @@ static void tuckEnsureMenuBarState(void) {
         gTuckIconCacheOrder = [NSMutableArray array];
         gTuckAXCacheLock = [[NSLock alloc] init];
         gTuckAXByWID = [NSMutableDictionary dictionary];
+        gTuckAXNoExtrasPIDs = [NSMutableSet set];
+        gTuckProbeCacheLock = [[NSLock alloc] init];
         gTuckScreenMetricsLock = [[NSLock alloc] init];
     });
 }
@@ -156,14 +180,24 @@ static void tuckCurrentSeparatorAnchor(int *outX, int *outY, uint32_t *outDispID
 
 static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
     tuckEnsureMenuBarState();
-    NSScreen *primary = [[NSScreen screens] firstObject];
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSScreen *primary = [screens firstObject];
     if (!primary) return;
     int sw = (int)llround(primary.frame.size.width);
     int nl = 0, nr = 0;
     CGDirectDisplayID notchDisp = kCGNullDirectDisplay;
-    if (@available(macOS 12.0, *)) {
-        for (NSScreen *sc in [NSScreen screens]) {
-            if (sc.safeAreaInsets.top > 0) {
+    int bandCount = 0;
+    for (NSScreen *sc in screens) {
+        if (bandCount < kTuckMaxCachedScreenBands) {
+            NSRect f = sc.frame;
+            gTuckScreenBands[bandCount].minX = NSMinX(f) - 2.0;
+            gTuckScreenBands[bandCount].maxX = NSMaxX(f) + 2.0;
+            gTuckScreenBands[bandCount].barBottomY = NSMaxY(f) - 44.0;
+            gTuckScreenBands[bandCount].maxY = NSMaxY(f) + 4.0;
+            bandCount++;
+        }
+        if (@available(macOS 12.0, *)) {
+            if (notchDisp == kCGNullDirectDisplay && sc.safeAreaInsets.top > 0) {
                 NSRect auxL = sc.auxiliaryTopLeftArea;
                 NSRect auxR = sc.auxiliaryTopRightArea;
                 if (auxL.size.width > 0 && auxR.size.width > 0) {
@@ -172,11 +206,11 @@ static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
                     CGRect cgB = CGDisplayBounds(notchDisp);
                     nl = (int)llround(cgB.origin.x + (NSMaxX(auxL) - sc.frame.origin.x));
                     nr = (int)llround(cgB.origin.x + (NSMinX(auxR) - sc.frame.origin.x));
-                    break;
                 }
             }
         }
     }
+    gTuckScreenBandCount = bandCount;
     [gTuckScreenMetricsLock lock];
     gTuckNotchDispID = notchDisp;
     gTuckPrimaryScreenW = sw;
@@ -222,6 +256,17 @@ static NSString *tuckSeparatorTitle(const char *style, int32_t collapsed, int32_
 }
 
 static BOOL tuckIsPointInAnyMenuBarBand(NSPoint cocoaPt) {
+    int count = gTuckScreenBandCount;
+    if (count > 0) {
+        for (int i = 0; i < count; i++) {
+            const TuckScreenBand *b = &gTuckScreenBands[i];
+            if (cocoaPt.x >= b->minX && cocoaPt.x <= b->maxX &&
+                cocoaPt.y >= b->barBottomY && cocoaPt.y <= b->maxY) {
+                return YES;
+            }
+        }
+        return NO;
+    }
     for (NSScreen *sc in [NSScreen screens]) {
         if (cocoaPt.x >= NSMinX(sc.frame) - 2.0 && cocoaPt.x <= NSMaxX(sc.frame) + 2.0) {
             CGFloat barBottom = NSMaxY(sc.frame) - 44.0;
@@ -367,15 +412,40 @@ static void tuckHandleSysDragEvent(NSEvent *ev) {
 
 static void tuckHandleLeaveBarEvent(void) {
     if (!atomic_load(&gTuckMenuBarEnabled)) return;
+    if (atomic_load(&gTuckHiddenCollapsed)) return;
     if (atomic_load(&gTuckSyntheticDragActive)) return;
     BOOL inBand = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
     if (inBand) {
         gTuckMouseWasInBar = YES;
         return;
     }
-    if (gTuckMouseWasInBar && !atomic_load(&gTuckHiddenCollapsed)) {
+    if (gTuckMouseWasInBar) {
         gTuckMouseWasInBar = NO;
         tuckPushMenuBarEvent(@{@"type": @"mouse_left_bar", @"source": @"pointer"});
+    }
+}
+
+// Install global/local MouseMoved leave-bar monitors ONLY while inline menu bar is expanded.
+// When collapsed (99.9% of uptime and 100% of Tuck Bar mode), WindowServer sends 0 mouse-move wakeups!
+static void tuckSyncLeaveBarMonitor(BOOL wantActive) {
+    if (wantActive) {
+        if (!gTuckLeaveBarMonitorActive) {
+            gTuckLeaveBarMonitorActive = YES;
+            gTuckMouseWasInBar = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
+            gTuckLeaveGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *ev) {
+                (void)ev;
+                tuckHandleLeaveBarEvent();
+            }];
+            gTuckLeaveLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *ev) {
+                tuckHandleLeaveBarEvent();
+                return ev;
+            }];
+        }
+    } else if (gTuckLeaveBarMonitorActive) {
+        if (gTuckLeaveGlobalMonitor) { [NSEvent removeMonitor:gTuckLeaveGlobalMonitor]; gTuckLeaveGlobalMonitor = nil; }
+        if (gTuckLeaveLocalMonitor) { [NSEvent removeMonitor:gTuckLeaveLocalMonitor]; gTuckLeaveLocalMonitor = nil; }
+        gTuckLeaveBarMonitorActive = NO;
+        gTuckMouseWasInBar = NO;
     }
 }
 
@@ -417,39 +487,43 @@ static void tuckInstallAuxMonitorsOnce(void) {
             return ev;
         }];
     }
-    if (!gTuckLeaveBarMonitorActive) {
-        gTuckLeaveBarMonitorActive = YES;
-        gTuckMouseWasInBar = tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation]);
-        gTuckLeaveGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *ev) {
-            (void)ev;
-            tuckHandleLeaveBarEvent();
-        }];
-        gTuckLeaveLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *ev) {
-            tuckHandleLeaveBarEvent();
-            return ev;
-        }];
-    }
     if (!gTuckWorkspaceObserversInstalled) {
         gTuckWorkspaceObserversInstalled = YES;
         NSNotificationCenter *wsNC = [[NSWorkspace sharedWorkspace] notificationCenter];
         gTuckObsLaunch = [wsNC addObserverForName:NSWorkspaceDidLaunchApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
+            [gTuckAXCacheLock lock];
+            [gTuckAXNoExtrasPIDs removeAllObjects];
+            [gTuckAXCacheLock unlock];
+            [gTuckProbeCacheLock lock];
+            gTuckCachedCompetitorAppsAt = 0;
+            [gTuckProbeCacheLock unlock];
             tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_launch"});
         }];
         gTuckObsTerminate = [wsNC addObserverForName:NSWorkspaceDidTerminateApplicationNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
             [gTuckAXCacheLock lock];
             gTuckAXCacheUpdatedAt = 0;
+            [gTuckAXNoExtrasPIDs removeAllObjects];
             [gTuckAXCacheLock unlock];
+            [gTuckProbeCacheLock lock];
+            gTuckCachedCompetitorAppsAt = 0;
+            [gTuckProbeCacheLock unlock];
             tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_terminate"});
         }];
         gTuckObsSpace = [wsNC addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
+            [gTuckProbeCacheLock lock];
+            gTuckCachedAutoHideAt = 0;
+            [gTuckProbeCacheLock unlock];
             tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"space_change"});
         }];
         gTuckObsScreen = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
             tuckRefreshPrimaryScreenMetricsOnMain();
+            [gTuckProbeCacheLock lock];
+            gTuckCachedAutoHideAt = 0;
+            [gTuckProbeCacheLock unlock];
             tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"screen_change"});
         }];
     }
@@ -636,14 +710,14 @@ char *tuck_menubar_wait_event_json(int32_t timeout_ms) {
         [gTuckEventCond unlock];
 
         if (!ev) {
-            return strdup("");
+            return NULL;
         }
         NSData *data = [NSJSONSerialization dataWithJSONObject:ev options:0 error:nil];
         if (!data) {
-            return strdup("");
+            return NULL;
         }
         NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        return strdup(str ? str.UTF8String : "");
+        return str ? strdup(str.UTF8String) : NULL;
     }
 }
 
@@ -766,6 +840,7 @@ void tuck_menubar_set_controller_v2(
         }
         tuckInstallTriggerMonitorsIfChanged(triggerStr);
         tuckInstallAuxMonitorsOnce();
+        tuckSyncLeaveBarMonitor(hidden_collapsed == 0);
 
         tuckPushMenuBarEvent(@{
             @"type": @"applied",
@@ -795,6 +870,9 @@ void tuck_menubar_clear_icon_cache(void) {
     [gTuckIconPixelCache removeAllObjects];
     [gTuckIconCacheOrder removeAllObjects];
     [gTuckIconCacheLock unlock];
+    [gTuckProbeCacheLock lock];
+    gTuckCachedScreenCapAt = 0;
+    [gTuckProbeCacheLock unlock];
 }
 
 static NSDictionary *tuckLoadMemCachedIcon(NSString *cacheKey) {
@@ -985,29 +1063,48 @@ static NSString *tuckRenderAppIconPNG(NSImage *appIcon, CGFloat widthPt, CGFloat
 // Competitor / External Menu Bar Manager Graded Conflict Detection
 // =========================================================================
 
-static NSDictionary *tuckDetectExternalManagers(NSArray<NSDictionary *> *allStatusWins, pid_t myPID,
-                                                uint32_t sepWinNum, uint32_t spacerWinNum,
-                                                uint32_t ahSepWinNum, uint32_t ahSpacerWinNum) {
-    NSMutableOrderedSet<NSString *> *managers = [NSMutableOrderedSet orderedSet];
-    int externalSpacerCount = 0;
-    BOOL externalControlWinFound = NO;
+static NSArray<NSString *> *tuckRunningCompetitorManagersCached(pid_t myPID) {
+    tuckEnsureMenuBarState();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [gTuckProbeCacheLock lock];
+    if (gTuckCachedCompetitorApps != nil && (now - gTuckCachedCompetitorAppsAt) < 2.0) {
+        NSArray<NSString *> *res = gTuckCachedCompetitorApps;
+        [gTuckProbeCacheLock unlock];
+        return res;
+    }
+    [gTuckProbeCacheLock unlock];
 
+    NSMutableOrderedSet<NSString *> *found = [NSMutableOrderedSet orderedSet];
     NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
     for (NSRunningApplication *app in apps) {
         if (app.processIdentifier == myPID) continue;
         NSString *bid = app.bundleIdentifier ?: @"";
         if ([bid isEqualToString:@"com.jordanbaird.Ice"]) {
-            [managers addObject:@"Ice"];
+            [found addObject:@"Ice"];
         } else if ([bid hasPrefix:@"com.surteesstudios.Bartender"] || [bid hasPrefix:@"com.macbartender."]) {
-            [managers addObject:@"Bartender"];
+            [found addObject:@"Bartender"];
         } else if ([bid isEqualToString:@"com.dwarvesv.minimalbar"]) {
-            [managers addObject:@"Hidden Bar"];
+            [found addObject:@"Hidden Bar"];
         } else if ([bid isEqualToString:@"com.mortennn.Dozer"]) {
-            [managers addObject:@"Dozer"];
+            [found addObject:@"Dozer"];
         } else if ([bid isEqualToString:@"dev.pocketlake.tuck"] || [bid isEqualToString:@"dev.grinzero.tuck"]) {
-            [managers addObject:[NSString stringWithFormat:@"Tuck (PID %d)", app.processIdentifier]];
+            [found addObject:[NSString stringWithFormat:@"Tuck (PID %d)", app.processIdentifier]];
         }
     }
+    NSArray<NSString *> *arr = [found array];
+    [gTuckProbeCacheLock lock];
+    gTuckCachedCompetitorApps = arr;
+    gTuckCachedCompetitorAppsAt = now;
+    [gTuckProbeCacheLock unlock];
+    return arr;
+}
+
+static NSDictionary *tuckDetectExternalManagers(NSArray<NSDictionary *> *allStatusWins, pid_t myPID,
+                                                uint32_t sepWinNum, uint32_t spacerWinNum,
+                                                uint32_t ahSepWinNum, uint32_t ahSpacerWinNum) {
+    NSMutableOrderedSet<NSString *> *managers = [NSMutableOrderedSet orderedSetWithArray:tuckRunningCompetitorManagersCached(myPID)];
+    int externalSpacerCount = 0;
+    BOOL externalControlWinFound = NO;
 
     for (NSDictionary *w in allStatusWins) {
         uint32_t wid = [w[@"wid"] unsignedIntValue];
@@ -1055,6 +1152,16 @@ static NSDictionary *tuckDetectExternalManagers(NSArray<NSDictionary *> *allStat
 }
 
 static BOOL tuckIsMenuBarAutoHidden(void) {
+    tuckEnsureMenuBarState();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [gTuckProbeCacheLock lock];
+    if (gTuckCachedAutoHideAt > 0 && (now - gTuckCachedAutoHideAt) < 2.0) {
+        BOOL cached = gTuckCachedAutoHide;
+        [gTuckProbeCacheLock unlock];
+        return cached;
+    }
+    [gTuckProbeCacheLock unlock];
+
     CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("_HIHideMenuBar"), kCFPreferencesAnyApplication);
     BOOL hidden = NO;
     if (val) {
@@ -1063,7 +1170,33 @@ static BOOL tuckIsMenuBarAutoHidden(void) {
         }
         CFRelease(val);
     }
+    [gTuckProbeCacheLock lock];
+    gTuckCachedAutoHide = hidden;
+    gTuckCachedAutoHideAt = now;
+    [gTuckProbeCacheLock unlock];
     return hidden;
+}
+
+static BOOL tuckCachedPreflightScreenCapture(void) {
+    tuckEnsureMenuBarState();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [gTuckProbeCacheLock lock];
+    if (gTuckCachedScreenCapAt > 0 && (now - gTuckCachedScreenCapAt) < 1.0) {
+        BOOL cached = gTuckCachedScreenCap;
+        [gTuckProbeCacheLock unlock];
+        return cached;
+    }
+    [gTuckProbeCacheLock unlock];
+
+    BOOL hasScreenCap = YES;
+    if (@available(macOS 10.15, *)) {
+        hasScreenCap = CGPreflightScreenCaptureAccess();
+    }
+    [gTuckProbeCacheLock lock];
+    gTuckCachedScreenCap = hasScreenCap;
+    gTuckCachedScreenCapAt = now;
+    [gTuckProbeCacheLock unlock];
+    return hasScreenCap;
 }
 
 static NSString *tuckFriendlyDisplayName(NSString *owner, NSString *winTitle, NSString *axApp, NSString *axDesc) {
@@ -1115,12 +1248,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     cachedNotchRightX = gTuckPrimaryNotchRightX;
     [gTuckScreenMetricsLock unlock];
 
-    BOOL hasScreenCap = NO;
-    if (@available(macOS 10.15, *)) {
-        hasScreenCap = CGPreflightScreenCaptureAccess();
-    } else {
-        hasScreenCap = YES;
-    }
+    BOOL hasScreenCap = tuckCachedPreflightScreenCapture();
     BOOL axTrusted = AXIsProcessTrusted();
     BOOL menuAutoHide = tuckIsMenuBarAutoHidden();
 
@@ -1518,6 +1646,125 @@ char *tuck_menubar_probe_geometry_json(void) {
 // Async Bounded AX Identity Resolution (80ms per-PID cap, Control Center aware)
 // =========================================================================
 
+typedef struct {
+    CGWindowID wid;
+    pid_t pid;
+    int cx;
+    int wy;
+    BOOL matched;
+} TuckAXStatusWin;
+
+static void tuckProbeAppsAXParallel(
+    NSArray<NSRunningApplication *> *candidates,
+    CFAbsoluteTime start,
+    double budgetSec,
+    NSMutableArray<NSDictionary *> *outItems,
+    NSMutableSet<NSNumber *> *outNoExtrasPIDs
+) {
+    NSUInteger count = candidates.count;
+    if (count == 0) return;
+    NSLock *collectLock = [[NSLock alloc] init];
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply(count, q, ^(size_t idx) {
+        @autoreleasepool {
+            if (CFAbsoluteTimeGetCurrent() - start >= budgetSec) {
+                return;
+            }
+            NSRunningApplication *app = candidates[idx];
+            pid_t pid = app.processIdentifier;
+            AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+            if (!appEl) return;
+            AXUIElementSetMessagingTimeout(appEl, 0.03f);
+
+            CFTypeRef extras = NULL;
+            AXError axErr = AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras);
+            if (axErr == kAXErrorSuccess && extras) {
+                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.03f);
+                CFTypeRef children = NULL;
+                if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+                    NSArray *arr = (__bridge NSArray *)children;
+                    NSMutableArray<NSDictionary *> *local = [NSMutableArray arrayWithCapacity:arr.count];
+                    NSString *appName = app.localizedName ?: @"";
+                    NSString *bundleID = app.bundleIdentifier ?: @"";
+                    static CFArrayRef sAXAttrs = NULL;
+                    static dispatch_once_t attrsOnce;
+                    dispatch_once(&attrsOnce, ^{
+                        CFStringRef keys[4] = {
+                            kAXPositionAttribute,
+                            kAXSizeAttribute,
+                            kAXTitleAttribute,
+                            kAXDescriptionAttribute,
+                        };
+                        sAXAttrs = CFArrayCreate(kCFAllocatorDefault, (const void **)keys, 4, &kCFTypeArrayCallBacks);
+                    });
+                    for (id child in arr) {
+                        AXUIElementRef cEl = (__bridge AXUIElementRef)child;
+                        AXUIElementSetMessagingTimeout(cEl, 0.03f);
+                        CGPoint pt = CGPointZero;
+                        CGSize sz = CGSizeZero;
+                        NSString *t = @"";
+                        NSString *d = @"";
+                        // Single batched Mach IPC fetches all 4 attributes in one round-trip (4x fewer RPCs).
+                        CFArrayRef vals = NULL;
+                        if (sAXAttrs && AXUIElementCopyMultipleAttributeValues(cEl, sAXAttrs, 0, &vals) == kAXErrorSuccess && vals) {
+                            CFIndex n = CFArrayGetCount(vals);
+                            if (n >= 1) {
+                                CFTypeRef v = CFArrayGetValueAtIndex(vals, 0);
+                                if (v && CFGetTypeID(v) == AXValueGetTypeID()) {
+                                    AXValueGetValue((AXValueRef)v, kAXValueCGPointType, &pt);
+                                }
+                            }
+                            if (n >= 2) {
+                                CFTypeRef v = CFArrayGetValueAtIndex(vals, 1);
+                                if (v && CFGetTypeID(v) == AXValueGetTypeID()) {
+                                    AXValueGetValue((AXValueRef)v, kAXValueCGSizeType, &sz);
+                                }
+                            }
+                            if (n >= 3) {
+                                CFTypeRef v = CFArrayGetValueAtIndex(vals, 2);
+                                if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+                                    t = [(__bridge NSString *)v copy];
+                                }
+                            }
+                            if (n >= 4) {
+                                CFTypeRef v = CFArrayGetValueAtIndex(vals, 3);
+                                if (v && CFGetTypeID(v) == CFStringGetTypeID()) {
+                                    d = [(__bridge NSString *)v copy];
+                                }
+                            }
+                            CFRelease(vals);
+                        }
+                        if (sz.width < 4 || sz.width > 500) continue;
+                        [local addObject:@{
+                            @"app_name": appName,
+                            @"bundle_id": bundleID,
+                            @"pid": @(pid),
+                            @"x": @((int)round(pt.x)),
+                            @"y": @((int)round(pt.y)),
+                            @"w": @((int)round(sz.width)),
+                            @"title": t ?: @"",
+                            @"desc": d ?: @"",
+                        }];
+                    }
+                    if (local.count > 0) {
+                        [collectLock lock];
+                        [outItems addObjectsFromArray:local];
+                        [collectLock unlock];
+                    }
+                    CFRelease(children);
+                }
+                CFRelease(extras);
+            } else if (outNoExtrasPIDs != nil &&
+                       (axErr == kAXErrorAttributeUnsupported || axErr == kAXErrorNoValue || axErr == kAXErrorInvalidUIElement)) {
+                [collectLock lock];
+                [outNoExtrasPIDs addObject:@(pid)];
+                [collectLock unlock];
+            }
+            CFRelease(appEl);
+        }
+    });
+}
+
 char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
     @autoreleasepool {
         tuckEnsureMenuBarState();
@@ -1530,64 +1777,14 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         double budgetSec = (double)timeout_ms / 1000.0;
 
-        NSMutableArray<NSDictionary *> *axItems = [NSMutableArray array];
-        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
-        for (NSRunningApplication *app in apps) {
-            if (CFAbsoluteTimeGetCurrent() - start >= budgetSec) {
-                break;
-            }
-            if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
-            AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
-            if (!appEl) continue;
-            AXUIElementSetMessagingTimeout(appEl, 0.04f);
-
-            CFTypeRef extras = NULL;
-            if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXExtrasMenuBar"), &extras) == kAXErrorSuccess && extras) {
-                AXUIElementSetMessagingTimeout((AXUIElementRef)extras, 0.04f);
-                CFTypeRef children = NULL;
-                if (AXUIElementCopyAttributeValue((AXUIElementRef)extras, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
-                    NSArray *arr = (__bridge NSArray *)children;
-                    for (id child in arr) {
-                        AXUIElementRef cEl = (__bridge AXUIElementRef)child;
-                        AXUIElementSetMessagingTimeout(cEl, 0.05f);
-                        CFTypeRef posVal = NULL, sizeVal = NULL, titleVal = NULL, descVal = NULL;
-                        AXUIElementCopyAttributeValue(cEl, kAXPositionAttribute, &posVal);
-                        AXUIElementCopyAttributeValue(cEl, kAXSizeAttribute, &sizeVal);
-                        AXUIElementCopyAttributeValue(cEl, kAXTitleAttribute, &titleVal);
-                        AXUIElementCopyAttributeValue(cEl, kAXDescriptionAttribute, &descVal);
-                        CGPoint pt = CGPointZero;
-                        CGSize sz = CGSizeZero;
-                        if (posVal) { AXValueGetValue(posVal, kAXValueCGPointType, &pt); CFRelease(posVal); }
-                        if (sizeVal) { AXValueGetValue(sizeVal, kAXValueCGSizeType, &sz); CFRelease(sizeVal); }
-                        NSString *t = titleVal ? (__bridge_transfer NSString *)titleVal : @"";
-                        NSString *d = descVal ? (__bridge_transfer NSString *)descVal : @"";
-                        if (sz.width < 4 || sz.width > 500) continue;
-                        [axItems addObject:@{
-                            @"app_name": app.localizedName ?: @"",
-                            @"bundle_id": app.bundleIdentifier ?: @"",
-                            @"pid": @(app.processIdentifier),
-                            @"x": @((int)round(pt.x)),
-                            @"y": @((int)round(pt.y)),
-                            @"w": @((int)round(sz.width)),
-                            @"title": t ?: @"",
-                            @"desc": d ?: @"",
-                        }];
-                    }
-                    CFRelease(children);
-                }
-                CFRelease(extras);
-            }
-            CFRelease(appEl);
-        }
-
-        // Match AX items against current CG status windows by stable row + center X.
+        // 1. Collect current CG status-layer windows FIRST (~1-2ms) so we know exact candidate PIDs & layout signature.
         CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
-        NSMutableDictionary<NSString *, NSDictionary *> *outMap = [NSMutableDictionary dictionary];
+        TuckAXStatusWin statusWins[256];
+        int statusCount = 0;
+        uint64_t winSig = 1469598103934665603ULL;
+        NSMutableSet<NSNumber *> *statusPIDs = [NSMutableSet set];
         if (list) {
             int32_t statusLayer = CGWindowLevelForKey(kCGStatusWindowLevelKey);
-            NSMutableSet<NSNumber *> *usedAX = [NSMutableSet set];
-            NSMutableDictionary<NSNumber *, NSDictionary *> *freshCache = [NSMutableDictionary dictionary];
-
             NSArray *wins = (__bridge NSArray *)list;
             for (NSDictionary *win in wins) {
                 NSNumber *layerNum = win[(id)kCGWindowLayer];
@@ -1596,11 +1793,87 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                 CGRect rect = CGRectZero;
                 if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
                 if (rect.size.height < 18.0 || rect.size.height > 44.0 || rect.size.width < 12.0 || rect.size.width > 460.0) continue;
+                if (statusCount < 256) {
+                    pid_t ownerPID = (pid_t)[win[(id)kCGWindowOwnerPID] intValue];
+                    CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
+                    int cx = (int)llround(rect.origin.x + rect.size.width / 2.0);
+                    int wy = (int)llround(rect.origin.y);
+                    statusWins[statusCount].wid = wid;
+                    statusWins[statusCount].pid = ownerPID;
+                    statusWins[statusCount].cx = cx;
+                    statusWins[statusCount].wy = wy;
+                    statusWins[statusCount].matched = NO;
+                    statusCount++;
+                    winSig = (winSig ^ (uint64_t)wid) * 1099511628211ULL;
+                    winSig = (winSig ^ (uint64_t)(uint32_t)cx) * 1099511628211ULL;
+                    winSig = (winSig ^ (uint64_t)(uint32_t)wy) * 1099511628211ULL;
+                    if (ownerPID > 0) {
+                        [statusPIDs addObject:@(ownerPID)];
+                    }
+                }
+            }
+            CFRelease(list);
+        }
 
-                CGWindowID wid = (CGWindowID)[win[(id)kCGWindowNumber] unsignedIntValue];
-                int cx = (int)llround(rect.origin.x + rect.size.width / 2.0);
-                int wy = (int)llround(rect.origin.y);
+        // Fast-path: if status-window geometry signature is unchanged and cache was updated < 2s ago
+        // (invalidated immediately on app launch/terminate), return verified cached identities in ~1ms!
+        NSSet<NSNumber *> *noExtrasSnap = nil;
+        NSMutableDictionary<NSString *, NSDictionary *> *cachedOut = nil;
+        [gTuckAXCacheLock lock];
+        if (statusCount > 0 && winSig == gTuckAXLastWinSig && gTuckAXCacheUpdatedAt > 0 &&
+            (start - gTuckAXCacheUpdatedAt) < 2.0) {
+            cachedOut = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)statusCount];
+            for (int w = 0; w < statusCount; w++) {
+                NSDictionary *hit = gTuckAXByWID[@(statusWins[w].wid)];
+                if (hit) {
+                    cachedOut[[NSString stringWithFormat:@"%u", statusWins[w].wid]] = hit;
+                }
+            }
+        } else {
+            noExtrasSnap = [gTuckAXNoExtrasPIDs copy];
+        }
+        [gTuckAXCacheLock unlock];
 
+        if (cachedOut != nil) {
+            NSDictionary *resp = @{
+                @"trusted": tuckJSONBool(YES),
+                @"elapsed_ms": @((int)llround((CFAbsoluteTimeGetCurrent() - start) * 1000.0)),
+                @"identities": cachedOut,
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            if (!jsonData) return strdup("{\"trusted\":true,\"identities\":{}}");
+            NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            return strdup(str ? str.UTF8String : "{\"trusted\":true,\"identities\":{}}");
+        }
+
+        NSMutableArray<NSRunningApplication *> *priorityApps = [NSMutableArray arrayWithCapacity:statusPIDs.count + 4];
+        NSMutableArray<NSRunningApplication *> *fallbackApps = [NSMutableArray array];
+        NSArray<NSRunningApplication *> *allApps = [[NSWorkspace sharedWorkspace] runningApplications];
+        for (NSRunningApplication *app in allApps) {
+            if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
+            NSNumber *pidNum = @(app.processIdentifier);
+            if ([statusPIDs containsObject:pidNum]) {
+                [priorityApps addObject:app];
+            } else if (![noExtrasSnap containsObject:pidNum]) {
+                [fallbackApps addObject:app];
+            }
+        }
+
+        // 2. Pass 1: probe ONLY apps owning status-layer windows in parallel (~3-10ms).
+        NSMutableArray<NSDictionary *> *axItems = [NSMutableArray array];
+        tuckProbeAppsAXParallel(priorityApps, start, budgetSec, axItems, nil);
+
+        NSMutableDictionary<NSString *, NSDictionary *> *outMap = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSNumber *, NSDictionary *> *freshCache = [NSMutableDictionary dictionary];
+        NSMutableSet<NSNumber *> *usedAX = [NSMutableSet set];
+
+        TuckAXStatusWin *winsPtr = statusWins;
+        int (^matchUnmatched)(void) = ^int {
+            int remaining = 0;
+            for (int w = 0; w < statusCount; w++) {
+                if (winsPtr[w].matched) continue;
+                int cx = winsPtr[w].cx;
+                int wy = winsPtr[w].wy;
                 NSDictionary *matched = nil;
                 NSInteger bestIdx = -1;
                 int bestDist = 14;
@@ -1617,19 +1890,39 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
                     }
                 }
                 if (bestIdx >= 0 && matched) {
+                    winsPtr[w].matched = YES;
                     [usedAX addObject:@(bestIdx)];
-                    freshCache[@(wid)] = matched;
-                    outMap[[NSString stringWithFormat:@"%u", wid]] = matched;
+                    freshCache[@(winsPtr[w].wid)] = matched;
+                    outMap[[NSString stringWithFormat:@"%u", winsPtr[w].wid]] = matched;
+                } else {
+                    remaining++;
                 }
             }
-            CFRelease(list);
+            return remaining;
+        };
 
+        int unmatched = matchUnmatched();
+
+        // 3. Pass 2 (only if Control Center-hosted or unmatched windows remain AND uncached apps exist):
+        // probe remaining candidates in parallel and record non-menubar PIDs into negative cache.
+        if (unmatched > 0 && fallbackApps.count > 0 && (CFAbsoluteTimeGetCurrent() - start < budgetSec)) {
+            NSMutableSet<NSNumber *> *newNoExtras = [NSMutableSet set];
+            tuckProbeAppsAXParallel(fallbackApps, start, budgetSec, axItems, newNoExtras);
+            if (newNoExtras.count > 0) {
+                [gTuckAXCacheLock lock];
+                [gTuckAXNoExtrasPIDs unionSet:newNoExtras];
+                [gTuckAXCacheLock unlock];
+            }
+            (void)matchUnmatched();
+        }
+
+        if (statusCount > 0) {
             [gTuckAXCacheLock lock];
-            // Merge into cache (preserve recent entries for off-screen windows whose AX center wasn't on-screen).
             if (CFAbsoluteTimeGetCurrent() - gTuckAXCacheUpdatedAt > kTuckAXCacheTTL) {
                 [gTuckAXByWID removeAllObjects];
             }
             [gTuckAXByWID addEntriesFromDictionary:freshCache];
+            gTuckAXLastWinSig = winSig;
             gTuckAXCacheUpdatedAt = CFAbsoluteTimeGetCurrent();
             [gTuckAXCacheLock unlock];
         }

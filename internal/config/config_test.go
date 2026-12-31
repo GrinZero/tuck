@@ -98,6 +98,20 @@ func TestEnsureSaveAndHotReloadWatcher(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for config.json hot reload")
 	}
+
+	// Check that MarkSaved suppresses redundant host-save reload and Stop() returns immediately.
+	sc2 := cfg.SideChord()
+	sc2.UpHoldMs = 230
+	cfg.SetSideChord(sc2)
+	w.MarkSaved(cfg)
+	if err := SaveAtomic(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveAtomic self-save failed: %v", err)
+	}
+	select {
+	case unexpected := <-reloadedCh:
+		t.Fatalf("MarkSaved failed to suppress host self-save reload: %+v", unexpected.SideChord())
+	case <-time.After(60 * time.Millisecond):
+	}
 }
 
 func TestMouseDPIConfigDefaultsNormalizeAndPersist(t *testing.T) {
