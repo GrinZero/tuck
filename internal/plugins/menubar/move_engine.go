@@ -153,8 +153,9 @@ func HasStableConfigIdentity(it LiveMenuItem) bool {
 }
 
 // IsHelperProcessIdentity reports whether an identifier (bundle ID, window title, or process name)
-// belongs to a background Electron/Chromium/XPC helper subprocess (such as com.electron.lark.helper)
+// belongs to a background Electron/Chromium/WebKit/XPC helper subprocess (such as com.electron.lark.helper)
 // that cannot own a genuine user-interactive macOS menu bar status icon.
+// It deliberately does NOT blanket-reject arbitrary "*.helper" bundles such as legitimate VPN companions.
 func IsHelperProcessIdentity(raw string) bool {
 	low := strings.ToLower(strings.TrimSpace(raw))
 	if low == "" {
@@ -167,12 +168,16 @@ func IsHelperProcessIdentity(raw string) bool {
 		strings.Contains(low, ".helper.gpu") ||
 		strings.Contains(low, ".helper.plugin") ||
 		strings.Contains(low, ".helper.alerts") ||
+		strings.Contains(low, ".helper.network") ||
+		strings.Contains(low, ".helper.utility") ||
 		strings.Contains(low, ".helper.eh") ||
 		strings.Contains(low, ".helper.np") ||
 		strings.Contains(low, "helper (renderer)") ||
 		strings.Contains(low, "helper (gpu)") ||
 		strings.Contains(low, "helper (plugin)") ||
 		strings.Contains(low, "helper (alerts)") ||
+		strings.Contains(low, "helper (network)") ||
+		strings.Contains(low, "helper (utility)") ||
 		strings.HasSuffix(low, ".xpc") ||
 		strings.HasSuffix(low, ".xpcservice") ||
 		strings.Contains(low, "crashpad_handler") ||
@@ -181,14 +186,6 @@ func IsHelperProcessIdentity(raw string) bool {
 		return true
 	}
 	return false
-}
-
-func isRawHelperBundleName(raw string) bool {
-	low := strings.ToLower(strings.TrimSpace(raw))
-	if low == "" || strings.ContainsAny(low, " \t") {
-		return false
-	}
-	return strings.HasSuffix(low, ".helper") && strings.Count(low, ".") >= 2
 }
 
 // IsTuckOwnItem reports whether a discovered status item belongs to Tuck itself.
@@ -238,14 +235,6 @@ func IsPhantomMenuItem(it LiveMenuItem, snap LiveSnapshot) bool {
 		IsHelperProcessIdentity(it.AppName) {
 		return true
 	}
-	// Raw reverse-DNS "*.helper" title or owner with no resolved real app name and no real pixels
-	// is a phantom Control Center / background helper slot (e.g. com.bytedance.feishu.helper).
-	if !it.HasRealPixels && (isRawHelperBundleName(it.Title) || isRawHelperBundleName(it.Owner)) {
-		app := strings.TrimSpace(it.AppName)
-		if app == "" || strings.EqualFold(app, "Control Center") || isRawHelperBundleName(app) {
-			return true
-		}
-	}
 	// Ordered-out / hidden window sitting on the visible side of an on-screen separator
 	// while the menu bar is NOT auto-hidden is never a real visible icon.
 	if !snap.MenuBarAutoHide && snap.SeparatorFound && snap.SeparatorOnScreen &&
@@ -255,8 +244,9 @@ func IsPhantomMenuItem(it LiveMenuItem, snap LiveSnapshot) bool {
 	return false
 }
 
-// FilterPhantomMenuItems removes phantom/hidden-process/empty-on-screen ghost windows and
-// deduplicates overlapping shadow windows occupying the same (X, Width) slot.
+// FilterPhantomMenuItems removes phantom/hidden-process/empty-on-screen ghost windows first,
+// then deduplicates overlapping windows occupying the same (X, Width) slot using pixel/AX
+// evidence and breaking ties in favor of the higher (newer) WindowID.
 func FilterPhantomMenuItems(items []LiveMenuItem, snap LiveSnapshot, emptyOnScreenWIDs map[uint32]bool) []LiveMenuItem {
 	if len(items) == 0 {
 		return nil
@@ -279,22 +269,35 @@ func FilterPhantomMenuItems(items []LiveMenuItem, snap LiveSnapshot, emptyOnScre
 	}
 
 	// Deduplicate overlapping windows at the exact same (X, Width) slot within 2pt.
+	// Priority: real pixels > on-screen > resolved non-Control-Center app > known system widget > higher WindowID.
 	itemQuality := func(it LiveMenuItem) int {
 		score := 0
+		if it.HasRealPixels {
+			score += 200
+		}
 		if it.OnScreen {
 			score += 100
 		}
-		if it.HasRealPixels {
-			score += 60
-		}
 		bid := strings.ToLower(strings.TrimSpace(it.BundleID))
 		if bid != "" && bid != "com.apple.controlcenter" {
-			score += 40
+			score += 50
+		} else {
+			app := strings.ToLower(strings.TrimSpace(it.AppName))
+			if app != "" && app != "control center" {
+				score += 50
+			}
 		}
 		if IsKnownSystemMenuItem(it) {
-			score += 20
+			score += 25
 		}
 		return score
+	}
+	betterSlotCandidate := func(cand, prev LiveMenuItem) bool {
+		cq, pq := itemQuality(cand), itemQuality(prev)
+		if cq != pq {
+			return cq > pq
+		}
+		return cand.WindowID > prev.WindowID
 	}
 
 	out := make([]LiveMenuItem, 0, len(filtered))
@@ -302,7 +305,7 @@ func FilterPhantomMenuItems(items []LiveMenuItem, snap LiveSnapshot, emptyOnScre
 		if len(out) > 0 && it.Width > 0 {
 			prev := out[len(out)-1]
 			if prev.Width > 0 && absInt(it.X-prev.X) <= 2 && absInt(it.Width-prev.Width) <= 2 {
-				if itemQuality(it) > itemQuality(prev) {
+				if betterSlotCandidate(it, prev) {
 					out[len(out)-1] = it
 				}
 				continue

@@ -1059,7 +1059,8 @@ static void tuckSaveMemCachedIcon(NSString *cacheKey, NSString *b64, BOOL hasRea
     [gTuckIconCacheLock unlock];
 }
 
-static NSData *tuckEncodeVisibleCGImagePNG(CGImageRef cg) {
+static NSData *tuckEncodeVisibleCGImagePNG(CGImageRef cg, BOOL *outTransparentEmpty) {
+    if (outTransparentEmpty) *outTransparentEmpty = NO;
     if (!cg) return nil;
     size_t w = CGImageGetWidth(cg);
     size_t h = CGImageGetHeight(cg);
@@ -1097,6 +1098,8 @@ static NSData *tuckEncodeVisibleCGImagePNG(CGImageRef cg) {
         }
     }
     if (nonZero < 10) {
+        // Verified: valid CGImage was captured and drawn, and pixel inspection proved it is fully transparent.
+        if (outTransparentEmpty) *outTransparentEmpty = YES;
         CGContextRelease(bctx);
         free(buf);
         return nil;
@@ -1394,6 +1397,8 @@ static BOOL tuckIsBackgroundHelperIdentifier(NSString *raw) {
     if (!raw || raw.length == 0) return NO;
     NSString *low = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
     if (low.length == 0) return NO;
+    // Strictly match known headless/background subprocess helpers (Electron/Chromium/WebKit/XPC)
+    // and NEVER blanket-reject arbitrary "*.helper" bundles such as legitimate VPN/tool menu bar companions.
     if ([low hasPrefix:@"com.electron."] && ([low hasSuffix:@".helper"] || [low containsString:@".helper."])) {
         return YES;
     }
@@ -1401,12 +1406,16 @@ static BOOL tuckIsBackgroundHelperIdentifier(NSString *raw) {
         [low containsString:@".helper.gpu"] ||
         [low containsString:@".helper.plugin"] ||
         [low containsString:@".helper.alerts"] ||
+        [low containsString:@".helper.network"] ||
+        [low containsString:@".helper.utility"] ||
         [low containsString:@".helper.eh"] ||
         [low containsString:@".helper.np"] ||
         [low containsString:@"helper (renderer)"] ||
         [low containsString:@"helper (gpu)"] ||
         [low containsString:@"helper (plugin)"] ||
         [low containsString:@"helper (alerts)"] ||
+        [low containsString:@"helper (network)"] ||
+        [low containsString:@"helper (utility)"] ||
         [low hasSuffix:@".xpc"] ||
         [low hasSuffix:@".xpcservice"] ||
         [low containsString:@"crashpad_handler"] ||
@@ -1414,32 +1423,47 @@ static BOOL tuckIsBackgroundHelperIdentifier(NSString *raw) {
         [low hasPrefix:@"com.apple.webkit."]) {
         return YES;
     }
-    // Raw reverse-DNS bundle ID ending in ".helper" (e.g. "com.electron.lark.helper",
-    // "com.bytedance.feishu.helper", "com.google.chrome.helper").
-    if ([low hasSuffix:@".helper"] && [low rangeOfString:@" "].location == NSNotFound) {
-        NSArray<NSString *> *parts = [low componentsSeparatedByString:@"."];
-        if (parts.count >= 3) {
-            return YES;
-        }
-    }
     return NO;
 }
 
-static BOOL tuckIsKnownSystemStatusTitle(NSString *winTitle) {
-    if (!winTitle || winTitle.length == 0) return NO;
-    static NSSet<NSString *> *sKnown = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sKnown = [NSSet setWithArray:@[
-            @"Clock", @"Battery", @"BentoBox-0", @"WiFi", @"Siri", @"Spotlight",
-            @"Sound", @"Display", @"Bluetooth", @"FocusModes", @"NowPlaying",
-            @"ScreenMirroring", @"AirDrop", @"TimeMachine", @"VPN", @"Weather",
-            @"Timer", @"FastUserSwitching", @"AccessibilityShortcuts", @"Hearing",
-            @"KeyboardBrightness", @"StageManager", @"AudioVideoModule",
-            @"ScreenCapture", @"ScreenSharing",
-        ]];
-    });
-    return [sKnown containsObject:winTitle];
+// Preserve same-slot (x, width) candidates before AX/pixel evidence exists so a low-WID empty shell
+// can NEVER blindly evict a high-WID real icon; only drop an off-screen shadow overlapping an
+// on-screen window at the exact same slot.
+static NSArray<NSDictionary *> *tuckFilterOverlappingGeometryWins(NSArray<NSDictionary *> *sortedWins) {
+    if (sortedWins.count <= 1) {
+        return sortedWins ?: @[];
+    }
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:sortedWins.count];
+    NSUInteger i = 0;
+    while (i < sortedWins.count) {
+        NSDictionary *first = sortedWins[i];
+        int fx = [first[@"x"] intValue];
+        int fw = [first[@"w"] intValue];
+        NSUInteger j = i + 1;
+        BOOL groupHasOnScreen = [first[@"on_screen"] boolValue];
+        while (j < sortedWins.count) {
+            NSDictionary *cand = sortedWins[j];
+            int cx = [cand[@"x"] intValue];
+            int cw = [cand[@"w"] intValue];
+            if (abs(cx - fx) <= 2 && abs(cw - fw) <= 2) {
+                if ([cand[@"on_screen"] boolValue]) {
+                    groupHasOnScreen = YES;
+                }
+                j++;
+            } else {
+                break;
+            }
+        }
+        for (NSUInteger k = i; k < j; k++) {
+            NSDictionary *cand = sortedWins[k];
+            if (groupHasOnScreen && ![cand[@"on_screen"] boolValue]) {
+                continue;
+            }
+            [out addObject:cand];
+        }
+        i = j;
+    }
+    return out;
 }
 
 static BOOL tuckIsSystemHostOwnerName(NSString *ownerName) {
@@ -1812,32 +1836,9 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         return [a[@"wid"] compare:b[@"wid"]];
     }];
 
-    // Deduplicate overlapping shadow windows occupying the exact same (x, width) slot,
-    // preferring on-screen windows, then AX-resolved third-party apps, then known system items.
-    NSMutableArray<NSDictionary *> *dedupWins = [NSMutableArray arrayWithCapacity:rawWins.count];
-    for (NSDictionary *w in rawWins) {
-        if (dedupWins.count > 0) {
-            NSDictionary *prev = dedupWins.lastObject;
-            int px = [prev[@"x"] intValue], pw = [prev[@"w"] intValue];
-            int cx = [w[@"x"] intValue], cw = [w[@"w"] intValue];
-            if (abs(cx - px) <= 2 && abs(cw - pw) <= 2) {
-                int (^scoreWin)(NSDictionary *) = ^int(NSDictionary *d) {
-                    int sc = 0;
-                    if ([d[@"on_screen"] boolValue]) sc += 100;
-                    NSDictionary *axHit = axCacheSnap[d[@"wid"]];
-                    NSString *axBid = axHit ? (axHit[@"bundle_id"] ?: @"") : @"";
-                    if (axBid.length > 0 && ![axBid isEqualToString:@"com.apple.controlcenter"]) sc += 50;
-                    if (tuckIsKnownSystemStatusTitle(d[@"title"])) sc += 25;
-                    return sc;
-                };
-                if (scoreWin(w) > scoreWin(prev)) {
-                    dedupWins[dedupWins.count - 1] = w;
-                }
-                continue;
-            }
-        }
-        [dedupWins addObject:w];
-    }
+    // Only drop provably off-screen shadows overlapping an on-screen window at the exact same slot;
+    // keep same-visibility same-slot candidates intact so Go can resolve AX + pixel evidence before dedup.
+    NSArray<NSDictionary *> *dedupWins = tuckFilterOverlappingGeometryWins(rawWins);
 
     // Count occurrences of (bundleID + title) to build deterministic disambiguators.
     NSMutableDictionary<NSString *, NSNumber *> *keyCounts = [NSMutableDictionary dictionary];
@@ -2560,13 +2561,15 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                 NSString *pngB64 = @"";
                 BOOL hasReal = NO;
                 BOOL emptyOnScreen = NO;
+                BOOL captureFailed = NO;
                 NSString *src = @"fallback";
 
                 if (captureFn != NULL) {
                     CGImageRef cg = captureFn(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
                                               kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
                     if (cg != NULL) {
-                        NSData *pngData = tuckEncodeVisibleCGImagePNG(cg);
+                        BOOL verifiedTransparent = NO;
+                        NSData *pngData = tuckEncodeVisibleCGImagePNG(cg, &verifiedTransparent);
                         CGImageRelease(cg);
                         if (pngData && pngData.length > 0) {
                             pngB64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
@@ -2574,13 +2577,20 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                                 hasReal = YES;
                                 src = @"live";
                                 tuckSaveMemCachedIcon(cacheKey, pngB64, YES, @"live");
+                            } else {
+                                captureFailed = YES;
                             }
+                        } else if (verifiedTransparent && metaOnScreen) {
+                            // ONLY mark empty_on_screen when a valid CGImage was captured and pixel
+                            // inspection verified it contains <10 visible alpha pixels while on-screen.
+                            emptyOnScreen = YES;
+                        } else {
+                            captureFailed = YES;
                         }
-                    }
-                    // If the window claims to be on-screen while Screen Recording is active yet
-                    // renders zero visible pixels, flag it as an empty on-screen phantom window.
-                    if (!hasReal && metaOnScreen) {
-                        emptyOnScreen = YES;
+                    } else {
+                        // CGWindowListCreateImage returned NULL (transient capture/permissions/backing failure):
+                        // NEVER misclassify a capture failure as a verified empty on-screen phantom window!
+                        captureFailed = YES;
                     }
                 }
 
@@ -2637,11 +2647,12 @@ char *tuck_menubar_capture_icons_json(const char *wids_csv) {
                     pngB64 = fallbackB64 ?: @"";
                 }
 
+                NSString *finalSrc = emptyOnScreen ? @"empty_on_screen" : ((pngB64.length == 0 && captureFailed) ? @"capture_failed" : src);
                 iconsOut[[NSString stringWithFormat:@"%u", wid]] = @{
                     @"png_b64": pngB64 ?: @"",
                     @"has_real_pixels": tuckJSONBool(hasReal),
                     @"empty_on_screen": tuckJSONBool(emptyOnScreen),
-                    @"source": emptyOnScreen ? @"empty_on_screen" : src,
+                    @"source": finalSrc,
                 };
             }
 
@@ -2667,6 +2678,109 @@ char *tuck_menubar_list_items_json_ex(int32_t include_icons) {
 
 char *tuck_menubar_list_items_json(void) {
     return tuck_menubar_probe_geometry_json();
+}
+
+// Pure read-only native self-test exercising the compiled ObjC pixel-transparency classifier,
+// helper-identifier filter, and geometry same-slot overlap filter without touching NSStatusBar.
+char *tuck_menubar_verify_phantom_rules_json(void) {
+    @autoreleasepool {
+        @try {
+            // 1. P1-1: Distinguish NULL / invalid capture vs verified transparent CGImage vs opaque CGImage.
+            BOOL nullEmpty = YES;
+            NSData *nullPNG = tuckEncodeVisibleCGImagePNG(NULL, &nullEmpty);
+
+            BOOL transEmpty = NO;
+            NSData *transPNG = nil;
+            BOOL opaqueEmpty = YES;
+            NSData *opaquePNG = nil;
+
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (cs) {
+                uint8_t *clearBuf = (uint8_t *)calloc(32 * 32, 4);
+                CGContextRef clearCtx = clearBuf ? CGBitmapContextCreate(clearBuf, 32, 32, 8, 32 * 4, cs,
+                                                                         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big) : NULL;
+                if (clearCtx) {
+                    CGImageRef clearCG = CGBitmapContextCreateImage(clearCtx);
+                    CGContextRelease(clearCtx);
+                    if (clearCG) {
+                        transPNG = tuckEncodeVisibleCGImagePNG(clearCG, &transEmpty);
+                        CGImageRelease(clearCG);
+                    }
+                }
+                free(clearBuf);
+
+                uint8_t *solidBuf = (uint8_t *)calloc(32 * 32, 4);
+                if (solidBuf) {
+                    for (size_t i = 0; i < 32 * 32; i++) {
+                        solidBuf[i * 4 + 0] = 255;
+                        solidBuf[i * 4 + 1] = 255;
+                        solidBuf[i * 4 + 2] = 255;
+                        solidBuf[i * 4 + 3] = 255;
+                    }
+                    CGContextRef solidCtx = CGBitmapContextCreate(solidBuf, 32, 32, 8, 32 * 4, cs,
+                                                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                    if (solidCtx) {
+                        CGImageRef solidCG = CGBitmapContextCreateImage(solidCtx);
+                        CGContextRelease(solidCtx);
+                        if (solidCG) {
+                            opaquePNG = tuckEncodeVisibleCGImagePNG(solidCG, &opaqueEmpty);
+                            CGImageRelease(solidCG);
+                        }
+                    }
+                    free(solidBuf);
+                }
+                CGColorSpaceRelease(cs);
+            }
+
+            // 2. P1-2: Helper filter must block Electron/Chromium/XPC subprocesses while preserving VPN/tool companions.
+            NSDictionary *helperChecks = @{
+                @"electron_lark_helper": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.electron.lark.helper")),
+                @"electron_lark_renderer": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.electron.lark.helper.renderer")),
+                @"helper_network": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.vendor.app.helper.network")),
+                @"safari_autofill_helper": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.apple.SafariPlatformSupport.Helper")),
+                @"xpc_service": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.vendor.agent.xpc")),
+                @"vpn_helper_blocked": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.vpn.helper")),
+                @"onepassword_helper_blocked": tuckJSONBool(tuckIsBackgroundHelperIdentifier(@"com.agilebits.onepassword7-helper")),
+            };
+
+            // 3. P1-3: Same-slot geometry filter must keep BOTH on-screen candidates (low-WID shell + high-WID real icon),
+            // while still dropping an off-screen shadow overlapping an on-screen window at the exact same slot.
+            NSArray<NSDictionary *> *sameSlotBothOn = @[
+                @{@"wid": @(100), @"x": @(1348), @"w": @(38), @"on_screen": tuckJSONBool(YES)},
+                @{@"wid": @(500), @"x": @(1348), @"w": @(38), @"on_screen": tuckJSONBool(YES)},
+            ];
+            NSArray<NSDictionary *> *keptBoth = tuckFilterOverlappingGeometryWins(sameSlotBothOn);
+            NSMutableArray<NSNumber *> *keptBothWIDs = [NSMutableArray array];
+            for (NSDictionary *d in keptBoth) [keptBothWIDs addObject:d[@"wid"]];
+
+            NSArray<NSDictionary *> *sameSlotMixed = @[
+                @{@"wid": @(101), @"x": @(1348), @"w": @(38), @"on_screen": tuckJSONBool(NO)},
+                @{@"wid": @(501), @"x": @(1348), @"w": @(38), @"on_screen": tuckJSONBool(YES)},
+            ];
+            NSArray<NSDictionary *> *keptMixed = tuckFilterOverlappingGeometryWins(sameSlotMixed);
+            NSMutableArray<NSNumber *> *keptMixedWIDs = [NSMutableArray array];
+            for (NSDictionary *d in keptMixed) [keptMixedWIDs addObject:d[@"wid"]];
+
+            NSDictionary *resp = @{
+                @"null_png_present": tuckJSONBool(nullPNG != nil && nullPNG.length > 0),
+                @"null_marked_empty": tuckJSONBool(nullEmpty),
+                @"transparent_png_present": tuckJSONBool(transPNG != nil && transPNG.length > 0),
+                @"transparent_marked_empty": tuckJSONBool(transEmpty),
+                @"opaque_png_present": tuckJSONBool(opaquePNG != nil && opaquePNG.length > 0),
+                @"opaque_marked_empty": tuckJSONBool(opaqueEmpty),
+                @"helper_checks": helperChecks,
+                @"same_slot_both_on_wids": keptBothWIDs,
+                @"same_slot_mixed_wids": keptMixedWIDs,
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            if (!jsonData) return strdup("{}");
+            NSString *str = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+            return tuck_mb_strdup_nsstring(str, "{}");
+        } @catch (NSException *ex) {
+            (void)ex;
+            return strdup("{}");
+        }
+    }
 }
 
 // =========================================================================

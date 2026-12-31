@@ -1569,12 +1569,13 @@ func TestFilterPhantomMenuItemsDropsHelpersGhostsVisibleOffscreenAndDuplicates(t
 	items := []menubar.LiveMenuItem{
 		// Legitimate hidden-zone items pushed off-left by spacer (OnScreen=false is expected here!)
 		{ID: "ts", IdentityKey: "io.tailscale.ipn.macsys::Item-0::#0", WindowID: 174, Owner: "Tailscale", AppName: "Tailscale", BundleID: "io.tailscale.ipn.macsys", Title: "Item-0", Zone: "hidden", X: -3989, Width: 38, Height: 33, OnScreen: false},
-		{ID: "clash", IdentityKey: "com.vpn.helper::Item-0::#0", WindowID: 302, Owner: "Clash Verge", AppName: "Clash Verge", BundleID: "com.vpn.helper", Title: "Item-0", Zone: "hidden", X: -3940, Width: 34, Height: 33, OnScreen: false, HasRealPixels: true},
+		// Legitimate VPN companion ending in ".helper" MUST be preserved even without pixels or localized AppName!
+		{ID: "vpnCompanion", IdentityKey: "com.vpn.helper::Item-0::#0", WindowID: 302, Owner: "com.vpn.helper", BundleID: "com.vpn.helper", Title: "com.vpn.helper", Zone: "hidden", X: -3940, Width: 34, Height: 33, OnScreen: false, HasRealPixels: false},
 
-		// Phantom Electron/background helper processes (must ALWAYS be dropped)
+		// Phantom Electron/Chromium/XPC helper subprocesses (must ALWAYS be dropped)
 		{ID: "lark1", IdentityKey: "Control Center::com.electron.lark.helper::#0", WindowID: 501, Owner: "com.electron.lark.helper", Title: "com.electron.lark.helper", Zone: "visible", X: 1230, Width: 40, Height: 33, OnScreen: true},
 		{ID: "lark2", IdentityKey: "com.electron.lark.helper.renderer::Item-0::#0", WindowID: 502, Owner: "Lark Helper (Renderer)", AppName: "Lark Helper (Renderer)", BundleID: "com.electron.lark.helper.renderer", Title: "Item-0", Zone: "visible", X: 1272, Width: 36, Height: 33, OnScreen: true},
-		{ID: "feishuH", IdentityKey: "Control Center::com.bytedance.feishu.helper::#0", WindowID: 503, Owner: "com.bytedance.feishu.helper", Title: "com.bytedance.feishu.helper", Zone: "visible", X: 1310, Width: 36, Height: 33, OnScreen: true},
+		{ID: "netHelper", IdentityKey: "com.vendor.app.helper.network::Item-0::#0", WindowID: 503, Owner: "Vendor Helper (Network)", BundleID: "com.vendor.app.helper.network", Title: "Item-0", Zone: "visible", X: 1310, Width: 36, Height: 33, OnScreen: true},
 		{ID: "xpc1", IdentityKey: "com.apple.SafariPlatformSupport.Helper::Item-0::#0", WindowID: 504, Owner: "AutoFill", BundleID: "com.apple.SafariPlatformSupport.Helper", Title: "Item-0", Zone: "visible", X: 1348, Width: 32, Height: 33, OnScreen: true},
 
 		// Tuck's own status item (must be dropped)
@@ -1829,4 +1830,119 @@ func TestAXResolveLatePrunesHelperAndRefreshesStaleFallbackIcon(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("expected Lark Helper (601) pruned and Tailscale (174) icon refreshed after late AX resolve, got %+v", p.Status().LiveItems)
+}
+
+func TestCaptureFailureNeverDropsNormalIconAndTransientEmptyRecoversOnRefresh(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1253,
+		SeparatorWidth:       26,
+		SeparatorOnScreen:    true,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "app1", IdentityKey: "com.example.tool::Item-0::#0", WindowID: 801, Owner: "ExampleTool", AppName: "ExampleTool", BundleID: "com.example.tool", Title: "Item-0", X: 1320, Width: 34, Height: 33, OnScreen: true},
+			{ID: "blink1", IdentityKey: "com.example.blink::Item-0::#0", WindowID: 802, Owner: "BlinkTool", AppName: "BlinkTool", BundleID: "com.example.blink", Title: "Item-0", X: 1360, Width: 34, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newFakeBackend(snap)
+	// 801 suffers a transient capture failure (EmptyOnScreen=false, Source="capture_failed"): MUST NOT be dropped!
+	fb.icons[801] = menubar.CapturedIcon{PNGData: nil, HasRealPixels: false, EmptyOnScreen: false, Source: "capture_failed"}
+	// 802 momentarily renders fully transparent (EmptyOnScreen=true): hidden temporarily, must recover on RefreshLiveItems!
+	fb.icons[802] = menubar.CapturedIcon{PNGData: nil, HasRealPixels: false, EmptyOnScreen: true, Source: "empty_on_screen"}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fb)
+	defer func() { _ = p.Close() }()
+
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	p.SetPreviewVisible(true)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.captureCalls)
+		fb.mu.Unlock()
+		st := p.Status()
+		if n >= 1 && len(st.LiveItems) == 1 && st.LiveItems[0].WindowID == 801 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	st := p.Status()
+	if len(st.LiveItems) != 1 || st.LiveItems[0].WindowID != 801 {
+		t.Fatalf("capture_failed item 801 must stay visible while verified transparent 802 is hidden; got %+v", st.LiveItems)
+	}
+
+	// Now both 801 and 802 draw real pixels; RefreshLiveItems MUST re-verify and restore 802!
+	fb.mu.Lock()
+	fb.icons[801] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47, 0x11}, HasRealPixels: true, EmptyOnScreen: false, Source: "live"}
+	fb.icons[802] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47, 0x22}, HasRealPixels: true, EmptyOnScreen: false, Source: "live"}
+	fb.mu.Unlock()
+
+	p.RefreshLiveItems()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		st = p.Status()
+		if len(st.LiveItems) == 2 && st.LiveItems[0].HasRealPixels && st.LiveItems[1].HasRealPixels {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected both 801 and recovered 802 with real pixels after RefreshLiveItems, got %+v", p.Status().LiveItems)
+}
+
+func TestSameSlotEmptyShellNeverEvictsRealIconRegardlessOfWIDOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		shellWID uint32
+		realWID  uint32
+	}{
+		{"low_wid_shell_vs_high_wid_real", 100, 500},
+		{"high_wid_shell_vs_low_wid_real", 500, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Native geometry preserves BOTH same-slot on-screen candidates before pixel/AX evidence.
+			snap := menubar.LiveSnapshot{
+				DisplayID:            1,
+				ScreenCaptureAccess:  true,
+				AccessibilityTrusted: true,
+				SeparatorFound:       true,
+				SeparatorX:           1253,
+				SeparatorWidth:       26,
+				SeparatorOnScreen:    true,
+				ScreenOriginX:        0,
+				ScreenWidth:          1728,
+				Items: []menubar.LiveMenuItem{
+					{ID: "slot-low", IdentityKey: "Control Center::Item-0::#0", WindowID: 100, Owner: "Control Center", Title: "Item-0", X: 1348, Width: 38, Height: 33, OnScreen: true},
+					{ID: "slot-high", IdentityKey: "Control Center::Item-0::#1", WindowID: 500, Owner: "Control Center", Title: "Item-0", X: 1348, Width: 38, Height: 33, OnScreen: true},
+				},
+			}
+			fb := newFakeBackend(snap)
+			fb.icons[tc.shellWID] = menubar.CapturedIcon{PNGData: nil, HasRealPixels: false, EmptyOnScreen: true, Source: "empty_on_screen"}
+			fb.icons[tc.realWID] = menubar.CapturedIcon{PNGData: []byte{0x89, 0x50, 0x4E, 0x47, 0x77}, HasRealPixels: true, EmptyOnScreen: false, Source: "live"}
+
+			p := menubar.NewWithBackend(plugin.HostCallbacks{}, false, fb)
+			defer func() { _ = p.Close() }()
+
+			if err := p.Activate(); err != nil {
+				t.Fatalf("Activate: %v", err)
+			}
+			p.SetPreviewVisible(true)
+
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				st := p.Status()
+				if len(st.LiveItems) == 1 && st.LiveItems[0].WindowID == tc.realWID && st.LiveItems[0].HasRealPixels {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("expected real icon wid=%d to survive same-slot shell wid=%d, got %+v", tc.realWID, tc.shellWID, p.Status().LiveItems)
+		})
+	}
 }
