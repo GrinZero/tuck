@@ -127,6 +127,7 @@ func (c *Controller) StartRegionCapture(directPin bool) {
 		if c.trayPanel != nil {
 			c.trayPanel.Hide()
 		}
+		wasActive := sysbridge.CaptureOverlayIsActive()
 		if err := sysbridge.CaptureOverlayStart(
 			directPin,
 			c.IsDark.Get(),
@@ -140,7 +141,11 @@ func (c *Controller) StartRegionCapture(directPin bool) {
 			return
 		}
 		c.BannerNotice.Set("")
-		if directPin {
+		if wasActive {
+			if directPin {
+				c.appendLog("已触发贴图热键（已框选区域直接贴图，未框选则切换为松手直接贴图）")
+			}
+		} else if directPin {
 			c.appendLog("已进入快速贴图模式（松手即置顶贴图）")
 		} else {
 			c.appendLog("已进入全屏区域截图（悬停吸附窗口 / 拖拽框选 / Esc 或右键退出）")
@@ -149,10 +154,15 @@ func (c *Controller) StartRegionCapture(directPin bool) {
 	}
 
 	// Headless / SkipTray unit-test path
+	sess := c.CaptureSession
+	if sess.Active.Get() {
+		if directPin {
+			c.FinishCapturePin()
+		}
+		return
+	}
 	img, _, fallback := c.capturePlugin.CaptureScreen(c.IsDark.Get())
 	wins := capture.ListSnapWindows()
-
-	sess := c.CaptureSession
 	sess.BaseImage = img
 	sess.SnapWindows = wins
 	sess.Stack.Clear()
@@ -563,10 +573,11 @@ func (c *Controller) FinishCapturePin() {
 func CaptureOverlayView(cx *core.Scope, ctrl *Controller) core.Node {
 	sess := ctrl.CaptureSession
 
-	// Bind keyboard shortcuts (Esc cancel, Enter copy, P pin, Cmd+S save, Cmd+Z undo, Cmd+Shift+Z redo)
+	// Bind keyboard shortcuts (Esc cancel, Enter copy, P/F3 pin, Cmd+S save, Cmd+Z undo, Cmd+Shift+Z redo)
 	cx.OnKey("escape", func() { ctrl.CloseCaptureOverlay() })
 	cx.OnKey("return", func() { ctrl.FinishCaptureCopy() })
 	cx.OnKey("p", func() { ctrl.FinishCapturePin() })
+	cx.OnKey("f3", func() { ctrl.FinishCapturePin() })
 	cx.OnKey("cmd+s", func() { ctrl.FinishCaptureSave() })
 	cx.OnKey("cmd+z", func() {
 		if sess.Stack.Undo() {
