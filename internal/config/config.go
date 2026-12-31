@@ -11,10 +11,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pocketlake/tuck/internal/brand"
 )
+
+// ErrSaveSuperseded is returned by SaveAtomicAndMarkIf when a newer save or external
+// configuration reload superseded this write before its atomic rename committed.
+var ErrSaveSuperseded = errors.New("config save superseded by newer update")
+
+// testBeforeRenameHook allows white-box config tests to pause SaveAtomicAndMarkIf right
+// after tmpFile.Sync() completes and before acquiring Watcher.ioMu / renaming to disk.
+var testBeforeRenameHook atomic.Pointer[func(tmpPath string)]
 
 // SlotKind represents the four supported mapping behaviors for each of the 6 slots.
 type SlotKind string
@@ -888,6 +897,14 @@ func SaveAtomic(path string, cfg AppConfig) error {
 // with the exact written bytes under Watcher.ioMu so host self-saves never race Watcher.checkOnce
 // while keeping only the single latest saved hash (external reverts to older content always reload).
 func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
+	return SaveAtomicAndMarkIf(path, cfg, w, nil)
+}
+
+// SaveAtomicAndMarkIf behaves like SaveAtomicAndMark, except right before committing os.Rename
+// (while holding Watcher.ioMu when w != nil) it verifies both shouldCommit() and that no un-reloaded
+// external edit has landed on path while the temp file was syncing. If superseded, it removes the
+// temp file, leaves Watcher hashes untouched, and returns ErrSaveSuperseded.
+func SaveAtomicAndMarkIf(path string, cfg AppConfig, w *Watcher, shouldCommit func() bool) error {
 	data, err := MarshalAtomic(cfg)
 	if err != nil {
 		return err
@@ -896,9 +913,25 @@ func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
 	if err != nil {
 		return err
 	}
+	if hookPtr := testBeforeRenameHook.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)(tmp)
+	}
 	if w != nil {
 		w.ioMu.Lock()
 		defer w.ioMu.Unlock()
+		if shouldCommit != nil && !shouldCommit() {
+			_ = os.Remove(tmp)
+			return ErrSaveSuperseded
+		}
+		if shouldCommit != nil && w.hasHash {
+			if diskRaw, rerr := os.ReadFile(path); rerr == nil {
+				diskSum := sha256.Sum256(diskRaw)
+				if diskSum != w.lastHash && !(w.hasPendingSave && diskSum == w.pendingSaveHash) {
+					_ = os.Remove(tmp)
+					return ErrSaveSuperseded
+				}
+			}
+		}
 		w.markSavedBytesLocked(data)
 		w.hasPendingSave = false
 		if err := os.Rename(tmp, path); err != nil {
@@ -908,6 +941,10 @@ func SaveAtomicAndMark(path string, cfg AppConfig, w *Watcher) error {
 		}
 		w.recordStatFromDiskLocked()
 		return nil
+	}
+	if shouldCommit != nil && !shouldCommit() {
+		_ = os.Remove(tmp)
+		return ErrSaveSuperseded
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)

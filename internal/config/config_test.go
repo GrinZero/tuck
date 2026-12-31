@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -646,4 +647,148 @@ func TestWatcherReloadsExternalRevertToPriorSelfSavedContent(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Watcher swallowed external revert to prior self-saved config A")
 	}
+}
+
+// Regression test for Final Audit P1 #3:
+// While a stale host save has already written & fsynced its temp file and is about to commit
+// os.Rename, an external edit + hot-reload (or un-reloaded external write) lands on disk.
+// SaveAtomicAndMarkIf MUST abort with ErrSaveSuperseded, remove the stale temp file, keep the
+// external edit intact on disk, and never deduplicate/swallow the external change.
+func TestSaveAtomicAndMarkIfAbortsStaleRenameAfterExternalEditDuringSync(t *testing.T) {
+	t.Run("SupersededByShouldCommitAfterReload", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		initial, err := EnsureAndLoad(cfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad: %v", err)
+		}
+
+		var saveSeq atomic.Uint64
+		saveSeq.Store(1)
+		reloadedCh := make(chan AppConfig, 2)
+		w := NewWatcher(cfgPath, 30*time.Millisecond, func(c AppConfig) {
+			saveSeq.Add(1) // mirrors Controller's synchronous saveSeq++ in watcher onChange
+			select {
+			case reloadedCh <- c:
+			default:
+			}
+		}, nil)
+		w.Start()
+		defer w.Stop()
+
+		staleCfg := initial.Clone()
+		scStale := staleCfg.SideChord()
+		scStale.Slots.UpTap = "cmd+1"
+		staleCfg.SetSideChord(scStale)
+
+		extCfg := initial.Clone()
+		scExt := extCfg.SideChord()
+		scExt.Slots.UpTap = "cmd+9"
+		extCfg.SetSideChord(scExt)
+
+		var capturedTmp atomic.Value
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		hook := func(tmpPath string) {
+			once.Do(func() {
+				capturedTmp.Store(tmpPath)
+				close(entered)
+				<-release
+			})
+		}
+		testBeforeRenameHook.Store(&hook)
+		defer testBeforeRenameHook.Store(nil)
+
+		mySeq := saveSeq.Load()
+		saveErrCh := make(chan error, 1)
+		go func() {
+			saveErrCh <- SaveAtomicAndMarkIf(cfgPath, staleCfg, w, func() bool {
+				return saveSeq.Load() == mySeq
+			})
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for SaveAtomicAndMarkIf after temp file Sync")
+		}
+
+		// External edit lands and hot-reloads while the stale save is paused after Sync.
+		if err := SaveAtomic(cfgPath, extCfg); err != nil {
+			t.Fatalf("external SaveAtomic: %v", err)
+		}
+		select {
+		case got := <-reloadedCh:
+			if got.SideChord().Slots.UpTap != "cmd+9" {
+				t.Fatalf("expected external reload cmd+9, got %q", got.SideChord().Slots.UpTap)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for external hot reload")
+		}
+
+		// Unblock stale rename -> MUST abort with ErrSaveSuperseded and clean up its temp file!
+		close(release)
+		err = <-saveErrCh
+		if !errors.Is(err, ErrSaveSuperseded) {
+			t.Fatalf("expected ErrSaveSuperseded, got %v", err)
+		}
+		if tmpPath, _ := capturedTmp.Load().(string); tmpPath != "" {
+			if _, statErr := os.Stat(tmpPath); !os.IsNotExist(statErr) {
+				t.Fatalf("superseded temp file was not removed: %s (err=%v)", tmpPath, statErr)
+			}
+		}
+		onDisk, err := EnsureAndLoad(cfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad after superseded save: %v", err)
+		}
+		if got := onDisk.SideChord().Slots.UpTap; got != "cmd+9" {
+			t.Fatalf("stale rename clobbered external config: on-disk UpTap=%q, want cmd+9", got)
+		}
+	})
+
+	t.Run("SupersededByUnreloadedDiskChangeBeforeCheckOnce", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		initial, err := EnsureAndLoad(cfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad: %v", err)
+		}
+		// Watcher NOT started yet so checkOnce cannot run before SaveAtomicAndMarkIf locks ioMu.
+		w := NewWatcher(cfgPath, 30*time.Millisecond, nil, nil)
+
+		staleCfg := initial.Clone()
+		scStale := staleCfg.SideChord()
+		scStale.Slots.UpTap = "cmd+2"
+		staleCfg.SetSideChord(scStale)
+
+		extCfg := initial.Clone()
+		scExt := extCfg.SideChord()
+		scExt.Slots.UpTap = "cmd+8"
+		extCfg.SetSideChord(scExt)
+
+		var capturedTmp atomic.Value
+		hook := func(tmpPath string) {
+			capturedTmp.Store(tmpPath)
+			// External edit lands on disk during Sync BEFORE watcher processes it.
+			_ = SaveAtomic(cfgPath, extCfg)
+		}
+		testBeforeRenameHook.Store(&hook)
+		defer testBeforeRenameHook.Store(nil)
+
+		err = SaveAtomicAndMarkIf(cfgPath, staleCfg, w, func() bool { return true })
+		if !errors.Is(err, ErrSaveSuperseded) {
+			t.Fatalf("expected ErrSaveSuperseded when disk changed before ioMu lock, got %v", err)
+		}
+		if tmpPath, _ := capturedTmp.Load().(string); tmpPath != "" {
+			if _, statErr := os.Stat(tmpPath); !os.IsNotExist(statErr) {
+				t.Fatalf("superseded temp file leaked: %s", tmpPath)
+			}
+		}
+		onDisk, err := EnsureAndLoad(cfgPath)
+		if err != nil {
+			t.Fatalf("EnsureAndLoad: %v", err)
+		}
+		if got := onDisk.SideChord().Slots.UpTap; got != "cmd+8" {
+			t.Fatalf("stale rename overwrote un-reloaded external config: UpTap=%q, want cmd+8", got)
+		}
+	})
 }

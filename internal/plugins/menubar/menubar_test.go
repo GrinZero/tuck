@@ -1407,3 +1407,143 @@ func TestStartupExpandedInlineArmsAutoCollapseTimer(t *testing.T) {
 	}
 	t.Fatalf("startup expanded inline menu bar did not auto-collapse within 4s (AutoCollapseSec=2)")
 }
+
+type blockingEnableControllerBackend struct {
+	*fakeBackend
+	enableEntered chan menubar.ControllerState
+	releaseEnable chan struct{}
+	enterOnce     sync.Once
+
+	stateMu        sync.Mutex
+	maxAcceptedGen uint64
+	nativeEnabled  bool
+	naiveEnabled   bool
+	observed       []menubar.ControllerState
+}
+
+func (b *blockingEnableControllerBackend) SetController(state menubar.ControllerState) error {
+	if state.Enabled {
+		b.enterOnce.Do(func() {
+			b.enableEntered <- state
+			<-b.releaseEnable
+		})
+	}
+	b.stateMu.Lock()
+	b.observed = append(b.observed, state)
+	b.naiveEnabled = state.Enabled
+	// Mirror native tuck_menubar_set_controller_v2 monotonic gTuckControllerGen gate:
+	if state.Generation == 0 || state.Generation >= b.maxAcceptedGen {
+		if state.Generation > b.maxAcceptedGen {
+			b.maxAcceptedGen = state.Generation
+		}
+		b.nativeEnabled = state.Enabled
+	}
+	b.stateMu.Unlock()
+	return b.fakeBackend.SetController(state)
+}
+
+// Regression test for Final Audit P1 #5:
+// If StartNativeController() passes Go's lifecycleGen check and unlocks p.mu right as Close()
+// tears down the event pump and disables the native controller, the stale enable MUST carry a
+// strictly older Generation rejected by native gTuckControllerGen AND Go's post-check MUST
+// re-enforce disable so neither native nor mock backends retain a ghost status bar item.
+func TestMenuBarUnlockWindowCloseVsStaleEnableNeverRebuildsGhostController(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  false,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorX:           1000,
+		SeparatorWidth:       26,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+	}
+	fb := &blockingEnableControllerBackend{
+		fakeBackend:   newFakeBackend(snap),
+		enableEntered: make(chan menubar.ControllerState, 1),
+		releaseEnable: make(chan struct{}),
+	}
+	p1 := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p1.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- p1.Activate()
+	}()
+
+	var staleEnable menubar.ControllerState
+	select {
+	case staleEnable = <-fb.enableEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Activate to reach SetController(Enabled=true)")
+	}
+	if staleEnable.Generation == 0 {
+		t.Fatalf("expected non-zero monotonic controller generation on enable, got 0")
+	}
+
+	// While stale enable is paused right after unlocking p.mu, Close() completes cleanly!
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- p1.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() deadlocked while stale enable was paused in SetController")
+	}
+
+	// Now let the stale enable finish landing on the backend.
+	close(fb.releaseEnable)
+	if err := <-startDone; err != nil {
+		t.Fatalf("Activate returned error: %v", err)
+	}
+
+	if pumps := p1.ActiveEventPumpCount(); pumps != 0 {
+		t.Fatalf("event pump leaked after Close(): activePumps=%d", pumps)
+	}
+
+	fb.stateMu.Lock()
+	nativeOn := fb.nativeEnabled
+	naiveOn := fb.naiveEnabled
+	maxGen := fb.maxAcceptedGen
+	calls := slices.Clone(fb.observed)
+	fb.stateMu.Unlock()
+
+	if maxGen <= staleEnable.Generation {
+		t.Fatalf("expected Close() disable generation (%d) > stale enable generation (%d); calls=%+v", maxGen, staleEnable.Generation, calls)
+	}
+	if nativeOn {
+		t.Fatalf("native generation-gated controller remained enabled after Close(): calls=%+v", calls)
+	}
+	if naiveOn {
+		t.Fatalf("Go post-check failed to re-assert disable on non-generation-aware backend: calls=%+v", calls)
+	}
+
+	// Verify a fresh Plugin instance created later in the same process receives a strictly
+	// higher process-wide controller generation so native gTuckControllerGen never rejects it.
+	fb2 := newFakeBackend(snap)
+	p2 := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb2)
+	p2.SetTimingForTests(time.Millisecond, 5*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p2.Close() }()
+	if err := p2.Activate(); err != nil {
+		t.Fatalf("p2.Activate: %v", err)
+	}
+	fb2.mu.Lock()
+	var p2EnableGen uint64
+	for _, c := range fb2.ctrlCalls {
+		if c.Enabled {
+			p2EnableGen = c.Generation
+		}
+	}
+	fb2.mu.Unlock()
+	if p2EnableGen <= maxGen {
+		t.Fatalf("new Plugin instance controller generation (%d) must exceed prior closed Plugin max generation (%d)", p2EnableGen, maxGen)
+	}
+}

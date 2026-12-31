@@ -259,3 +259,82 @@ func TestImmediateSaveSupersedesPendingDebouncedSnapshot(t *testing.T) {
 		t.Fatalf("immediate save lost prior MenuBar update: SeparatorStyle=%q, want dots", loaded.MenuBar().SeparatorStyle)
 	}
 }
+
+// Regression test for Final Audit P1 #4:
+// When UI starts indefinite KeepAwake directly (StartKeepAwakeDuration(0)) and an external edit
+// later reverts config.json back to the startup disabled state, hot reload MUST deactivate
+// KeepAwake and release its IOKit power assertion (never skipped by stale Manager diff cache).
+func TestExternalConfigRevertDisablesIndefiniteKeepAwakeStartedFromUI(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	startupCfg, err := config.EnsureAndLoad(cfgPath)
+	if err != nil {
+		t.Fatalf("EnsureAndLoad: %v", err)
+	}
+	if startupCfg.KeepAwake().Enabled {
+		t.Fatalf("expected startup KeepAwake.Enabled=false")
+	}
+
+	fb := &uiFakeMenuBarBackend{
+		snap: menubar.LiveSnapshot{
+			DisplayID:            1,
+			ScreenCaptureAccess:  true,
+			AccessibilityTrusted: true,
+			SeparatorFound:       true,
+			SeparatorX:           1020,
+			SeparatorWidth:       26,
+			SeparatorOnScreen:    true,
+			SpacerFound:          true,
+			SpacerX:              1004,
+			SpacerWidth:          16,
+			SpacerOrderValid:     true,
+		},
+	}
+
+	var ctrl *uiapp.Controller
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+			ConfigPath:        cfgPath,
+			PluginDirs:        []string{pluginsDir},
+			SkipTray:          true,
+			InitialAppearance: core.AppearanceDark,
+			MenuBarBackend:    fb,
+			ConflictStatus:    safety.ConflictDaemonStatus{Detected: true},
+		})
+		return core.Text{Content: "keepawake-revert-test"}
+	}, nsgotest.Size(400, 300))
+
+	// 1. UI starts indefinite KeepAwake (minutes = 0).
+	app.PostTest(func() {
+		ctrl.StartKeepAwakeDuration(0)
+	})
+	app.Settle()
+
+	st := ctrl.KeepAwakeStatus.Get()
+	if !st.Active || !st.Indefinite {
+		t.Fatalf("expected active indefinite KeepAwake after UI start, got %+v", st)
+	}
+
+	// 2. External editor restores the exact initial disabled config.json.
+	if err := config.SaveAtomic(cfgPath, startupCfg); err != nil {
+		t.Fatalf("external SaveAtomic(startupCfg): %v", err)
+	}
+
+	// 3. Hot reload MUST deactivate KeepAwake and release its assertion.
+	app.WaitUntil(2*time.Second, func() bool {
+		cur := ctrl.KeepAwakeStatus.Get()
+		return !cur.Active && cur.AssertionID == 0 && !ctrl.KeepAwakeConfig.Get().Enabled
+	})
+	app.Settle()
+
+	finalSt := ctrl.KeepAwakeStatus.Get()
+	if finalSt.Active || finalSt.AssertionID != 0 {
+		t.Fatalf("KeepAwake remained active after external config reverted to disabled: %+v", finalSt)
+	}
+}

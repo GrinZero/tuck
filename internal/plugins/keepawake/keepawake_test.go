@@ -633,3 +633,312 @@ func TestKeepAwakeManualStopReleaseWindowNeverRestartsOnConcurrentACCheck(t *tes
 			p.Status().Active, held, acquires)
 	}
 }
+
+type selectiveSlowAcquireBackend struct {
+	mu          sync.Mutex
+	nextID      uint32
+	held        map[uint32]string
+	power       keepawake.PowerInfo
+	blockCallNo int // 1-based Acquire call index to block
+	acquireCall int
+	enteredCh   chan struct{}
+	releaseCh   chan struct{}
+	enteredOnce sync.Once
+}
+
+func (b *selectiveSlowAcquireBackend) Acquire(assertionType, _ string) (uint32, error) {
+	b.mu.Lock()
+	b.acquireCall++
+	callNo := b.acquireCall
+	blockNo := b.blockCallNo
+	b.mu.Unlock()
+
+	if callNo == blockNo {
+		b.enteredOnce.Do(func() { close(b.enteredCh) })
+		<-b.releaseCh
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextID++
+	b.held[b.nextID] = assertionType
+	return b.nextID, nil
+}
+
+func (b *selectiveSlowAcquireBackend) Release(id uint32) error {
+	b.mu.Lock()
+	delete(b.held, id)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *selectiveSlowAcquireBackend) ReadPowerInfo() keepawake.PowerInfo {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.power
+}
+
+func (b *selectiveSlowAcquireBackend) HeldCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.held)
+}
+
+// Regression test for Final Audit P1 #1:
+// While an active timed session is restarting via a slow StartDuration Acquire, a concurrent
+// AllowDisplaySleep toggle steals assertionGen via reacquireAssertion(). That reacquire MUST
+// unfreeze timerFrozen and arm the pending timed countdown so the assertion expires normally.
+func TestKeepAwakeRestartSlowAcquireWithConcurrentAllowDisplaySleepUnfreezesTimer(t *testing.T) {
+	backend := &selectiveSlowAcquireBackend{
+		nextID:      300,
+		held:        make(map[uint32]string),
+		power:       keepawake.PowerInfo{HasBattery: true, BatteryPercent: 90, OnACPower: true},
+		blockCallNo: 2, // 1st = initial StartDuration(1), 2nd = restarting StartDuration(2), 3rd = concurrent reacquire
+		enteredCh:   make(chan struct{}),
+		releaseCh:   make(chan struct{}),
+	}
+	p := keepawake.NewWithIntervals(plugin.HostCallbacks{}, backend, time.Hour, time.Hour)
+	defer func() { _ = p.Close() }()
+
+	if err := p.StartDuration(1); err != nil {
+		t.Fatalf("initial StartDuration(1): %v", err)
+	}
+
+	restartDone := make(chan error, 1)
+	go func() {
+		restartDone <- p.StartDuration(2)
+	}()
+
+	select {
+	case <-backend.enteredCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for restarting StartDuration(2) to block in Acquire")
+	}
+
+	// Concurrent AllowDisplaySleep toggle steals assertionGen via fast 3rd Acquire().
+	cfg := config.DefaultKeepAwakeConfig()
+	cfg.Enabled = true
+	cfg.AllowDisplaySleep = true
+	raw, _ := json.Marshal(cfg)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("concurrent ApplyConfig(AllowDisplaySleep=true): %v", err)
+	}
+
+	// Release the stale 2nd Acquire; it must release its orphan assertion and not re-freeze timer.
+	close(backend.releaseCh)
+	if err := <-restartDone; err != nil {
+		t.Fatalf("restarting StartDuration(2) returned error: %v", err)
+	}
+
+	st := p.Status()
+	if !st.Active || st.Indefinite || st.AssertionKind != "system_only" {
+		t.Fatalf("expected active timed system_only session after takeover, got %+v", st)
+	}
+	if st.RemainingSeconds != 120 {
+		t.Fatalf("expected unfrozen 120s countdown, got RemainingSeconds=%d (%+v)", st.RemainingSeconds, st)
+	}
+	if held := backend.HeldCount(); held != 1 {
+		t.Fatalf("expected exactly 1 held assertion (orphan released), got %d", held)
+	}
+
+	// Prove timerFrozen is false: StepSecond must tick down and expire cleanly to inactive + 0 held.
+	p.StepSecond()
+	if got := p.Status().RemainingSeconds; got != 119 {
+		t.Fatalf("timer remained frozen after reacquire takeover: RemainingSeconds=%d, want 119", got)
+	}
+	for i := 0; i < 119; i++ {
+		p.StepSecond()
+	}
+	if st := p.Status(); st.Active || backend.HeldCount() != 0 {
+		t.Fatalf("timed session failed to expire cleanly after takeover: active=%v held=%d", st.Active, backend.HeldCount())
+	}
+}
+
+type blockingACPowerBackend struct {
+	mu           sync.Mutex
+	nextID       uint32
+	held         map[uint32]string
+	power        keepawake.PowerInfo
+	readBlock    bool
+	readEntered  chan struct{}
+	readRelease  chan struct{}
+	readOnce     sync.Once
+	acqBlock     bool
+	acqEntered   chan struct{}
+	acqRelease   chan struct{}
+	acqOnce      sync.Once
+}
+
+func (b *blockingACPowerBackend) Acquire(assertionType, _ string) (uint32, error) {
+	b.mu.Lock()
+	doBlock := b.acqBlock
+	b.mu.Unlock()
+	if doBlock {
+		b.acqOnce.Do(func() { close(b.acqEntered) })
+		<-b.acqRelease
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextID++
+	b.held[b.nextID] = assertionType
+	return b.nextID, nil
+}
+
+func (b *blockingACPowerBackend) Release(id uint32) error {
+	b.mu.Lock()
+	delete(b.held, id)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *blockingACPowerBackend) ReadPowerInfo() keepawake.PowerInfo {
+	b.mu.Lock()
+	doBlock := b.readBlock
+	b.mu.Unlock()
+	if doBlock {
+		b.readOnce.Do(func() { close(b.readEntered) })
+		<-b.readRelease
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.power
+}
+
+func (b *blockingACPowerBackend) HeldCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.held)
+}
+
+// Regression test for Final Audit P1 #2:
+// If Stop() interleaves after EvaluatePowerGuards() decides to auto-start on AC (both while
+// EvaluatePowerGuards is inside ReadPowerInfo and while finishAcquire is blocked in slow Acquire),
+// Stop() must NEVER deadlock AND the stale AC decision must NEVER restart KeepAwake.
+func TestKeepAwakeACAutoStartStopInterleaveNeverSpuriouslyRestarts(t *testing.T) {
+	// Subcase A: Stop() arrives while EvaluatePowerGuards() is in finishAcquire (after opMu.Unlock).
+	t.Run("StopDuringACAcquire", func(t *testing.T) {
+		backend := &blockingACPowerBackend{
+			nextID:     400,
+			held:       make(map[uint32]string),
+			power:      keepawake.PowerInfo{HasBattery: true, BatteryPercent: 80, OnACPower: false},
+			acqBlock:   true,
+			acqEntered: make(chan struct{}),
+			acqRelease: make(chan struct{}),
+		}
+		p := keepawake.NewWithIntervals(plugin.HostCallbacks{}, backend, time.Hour, time.Hour)
+		defer func() { _ = p.Close() }()
+
+		cfg := config.DefaultKeepAwakeConfig()
+		cfg.LowBatteryDisable = false
+		cfg.AutoEnableOnAC = true
+		raw, _ := json.Marshal(cfg)
+		if err := p.ApplyConfig(raw); err != nil {
+			t.Fatalf("ApplyConfig: %v", err)
+		}
+
+		// Plug AC -> EvaluatePowerGuards decides auto-start and blocks in Acquire outside opMu.
+		backend.mu.Lock()
+		backend.power.OnACPower = true
+		backend.mu.Unlock()
+
+		evalDone := make(chan struct{})
+		go func() {
+			p.EvaluatePowerGuards()
+			close(evalDone)
+		}()
+
+		select {
+		case <-backend.acqEntered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for AC auto-start to enter Acquire")
+		}
+
+		// Stop() MUST return promptly without deadlocking on opMu!
+		stopDone := make(chan struct{})
+		go func() {
+			p.Stop("manual-stop-during-ac-acquire")
+			close(stopDone)
+		}()
+		select {
+		case <-stopDone:
+		case <-time.After(time.Second):
+			t.Fatal("Stop() deadlocked while AC auto-start was blocked in backend.Acquire()")
+		}
+
+		// Unblock the stale AC Acquire; it must release its orphan and stay inactive.
+		close(backend.acqRelease)
+		<-evalDone
+
+		if p.Status().Active || backend.HeldCount() != 0 {
+			t.Fatalf("stale AC auto-start restarted KeepAwake after Stop(): active=%v held=%d", p.Status().Active, backend.HeldCount())
+		}
+	})
+
+	// Subcase B: Stop() arrives while EvaluatePowerGuards() is mid-ReadPowerInfo() holding opMu.
+	t.Run("StopDuringACReadPowerInfo", func(t *testing.T) {
+		backend := &blockingACPowerBackend{
+			nextID:      500,
+			held:        make(map[uint32]string),
+			power:       keepawake.PowerInfo{HasBattery: true, BatteryPercent: 80, OnACPower: false},
+			readEntered: make(chan struct{}),
+			readRelease: make(chan struct{}),
+			acqEntered:  make(chan struct{}),
+			acqRelease:  make(chan struct{}),
+		}
+		p := keepawake.NewWithIntervals(plugin.HostCallbacks{}, backend, time.Hour, time.Hour)
+		defer func() { _ = p.Close() }()
+
+		cfg := config.DefaultKeepAwakeConfig()
+		cfg.LowBatteryDisable = false
+		cfg.AutoEnableOnAC = true
+		raw, _ := json.Marshal(cfg)
+		if err := p.ApplyConfig(raw); err != nil {
+			t.Fatalf("ApplyConfig: %v", err)
+		}
+
+		backend.mu.Lock()
+		backend.power.OnACPower = true
+		backend.readBlock = true
+		backend.acqBlock = true
+		backend.mu.Unlock()
+
+		evalDone := make(chan struct{})
+		go func() {
+			p.EvaluatePowerGuards()
+			close(evalDone)
+		}()
+
+		select {
+		case <-backend.readEntered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for EvaluatePowerGuards to enter ReadPowerInfo")
+		}
+
+		// Issue concurrent Stop() while EvaluatePowerGuards is paused inside ReadPowerInfo.
+		stopDone := make(chan struct{})
+		go func() {
+			p.Stop("manual-stop-during-ac-read")
+			close(stopDone)
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		// Unblock ReadPowerInfo: EvaluatePowerGuards reserves assertionGen, releases opMu,
+		// enters Acquire -> Stop() immediately acquires opMu, advances assertionGen, returns!
+		backend.mu.Lock()
+		backend.readBlock = false
+		backend.mu.Unlock()
+		close(backend.readRelease)
+
+		select {
+		case <-stopDone:
+		case <-time.After(time.Second):
+			t.Fatal("Stop() failed to complete promptly once EvaluatePowerGuards released opMu")
+		}
+		close(backend.acqRelease)
+		<-evalDone
+
+		if p.Status().Active || backend.HeldCount() != 0 {
+			t.Fatalf("stale AC ReadPowerInfo decision restarted KeepAwake after Stop(): active=%v held=%d", p.Status().Active, backend.HeldCount())
+		}
+	})
+}

@@ -327,7 +327,11 @@ func (m *Manager) applySingleRecord(id string, rec config.PluginRecord) (bool, e
 	inst := entry.inst
 	entryClosed := m.closed || entry.closed
 	nextCfg := canonicalConfigBytes(rec.Config)
-	unchanged := entry.hasApplied && entry.appliedEnabled == rec.Enabled && bytes.Equal(entry.appliedConfig, nextCfg)
+	actualActive := inst != nil && inst.State() == StateActive
+	unchanged := entry.hasApplied &&
+		entry.appliedEnabled == rec.Enabled &&
+		actualActive == rec.Enabled &&
+		bytes.Equal(entry.appliedConfig, nextCfg)
 	m.mu.RUnlock()
 
 	if entryClosed || inst == nil || unchanged {

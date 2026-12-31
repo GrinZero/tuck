@@ -16,6 +16,11 @@ import (
 	"github.com/pocketlake/tuck/internal/plugin"
 )
 
+// globalControllerGen issues strictly monotonic non-zero generations across all
+// MenuBar Plugin instances in this process so native tuck_menubar_set_controller_v2
+// can deterministically reject stale enable calls without blocking newly created plugins.
+var globalControllerGen atomic.Uint64
+
 // Plugin implements Tuck's single-coordinator, three-zone macOS top menu bar organizer
 // with conflict read-only protection, Tuck Bar floating reveal, and verified physical reordering.
 type Plugin struct {
@@ -70,6 +75,7 @@ type Plugin struct {
 	eventPumpDone         chan struct{}
 	oldPumpDones          []chan struct{}
 	activePumps           atomic.Int32
+	minCtrlGen            atomic.Uint64 // highest disable/close controller generation issued by this Plugin
 	closed                bool
 	autoCollapseStop      *time.Timer
 	autoCollapseGen       uint64
@@ -431,7 +437,7 @@ func (p *Plugin) Deactivate() error {
 	p.cfg.Enabled = false
 	p.lifecycleGen++
 	p.generation++
-	gen := p.generation
+	ctrlGen := p.nextControllerGenLocked(true)
 	p.cancelAutoCollapseLocked()
 	p.cancelReconcileTimerLocked()
 	if p.moveCancel != nil {
@@ -450,9 +456,9 @@ func (p *Plugin) Deactivate() error {
 
 	p.stopEventPump(true)
 	if wasNative || p.enableNativeItems {
-		_ = p.backend.SetController(ControllerState{
+		_ = p.applyNativeController(ControllerState{
 			Enabled:    false,
-			Generation: gen,
+			Generation: ctrlGen,
 		})
 	}
 	p.notifyStatus(listener)
@@ -517,10 +523,14 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 			p.mu.Lock()
 			wasNative := p.nativeActive
 			p.nativeActive = false
+			var disableCtrlGen uint64
+			if wasNative || !next.Enabled {
+				disableCtrlGen = p.nextControllerGenLocked(true)
+			}
 			p.mu.Unlock()
 			if wasNative || !next.Enabled {
 				p.stopEventPump(true)
-				_ = p.backend.SetController(ControllerState{Enabled: false, Generation: gen})
+				_ = p.applyNativeController(ControllerState{Enabled: false, Generation: disableCtrlGen})
 			}
 		}
 	}
@@ -557,6 +567,7 @@ func (p *Plugin) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	p.lifecycleGen++
+	_ = p.nextControllerGenLocked(true)
 	p.mu.Unlock()
 	return p.Deactivate()
 }
@@ -652,10 +663,14 @@ func (p *Plugin) enterReadOnlyConflictLocked(snap LiveSnapshot) {
 	wasNative := p.nativeActive
 	p.readOnlyConflict = true
 	p.lifecycleGen++
+	p.generation++
 	p.nativeActive = false
 	p.tuckBar.Open = false
 	p.cancelAutoCollapseLocked()
-	gen := p.generation
+	var disableCtrlGen uint64
+	if wasNative {
+		disableCtrlGen = p.nextControllerGenLocked(true)
+	}
 	p.lastActionNote = fmt.Sprintf("检测到外部菜单栏管理器（%s）· 已切入只读保护", strings.Join(snap.ConflictManagers, ", "))
 	listener := p.onStatusChange
 	p.mu.Unlock()
@@ -664,7 +679,7 @@ func (p *Plugin) enterReadOnlyConflictLocked(snap LiveSnapshot) {
 	// via layout_changed -> RefreshGeometry -> enterReadOnlyConflictLocked.
 	p.stopEventPump(false)
 	if wasNative {
-		_ = p.backend.SetController(ControllerState{Enabled: false, Generation: gen})
+		_ = p.applyNativeController(ControllerState{Enabled: false, Generation: disableCtrlGen})
 	}
 	p.notifyStatus(listener)
 }
@@ -690,16 +705,52 @@ func (p *Plugin) buildControllerStateLocked(gen uint64, showDragMarkers bool) Co
 	}
 }
 
+// nextControllerGenLocked allocates a globally monotonic non-zero native controller generation.
+// When isDisable is true, it also advances minCtrlGen so any in-flight stale enable call with an
+// older generation is rejected before dispatch and re-disabled if it raced concurrently.
+func (p *Plugin) nextControllerGenLocked(isDisable bool) uint64 {
+	g := globalControllerGen.Add(1)
+	if isDisable {
+		for {
+			cur := p.minCtrlGen.Load()
+			if g <= cur || p.minCtrlGen.CompareAndSwap(cur, g) {
+				break
+			}
+		}
+	}
+	return g
+}
+
+func (p *Plugin) applyNativeController(st ControllerState) error {
+	if st.Enabled {
+		if st.Generation != 0 && st.Generation < p.minCtrlGen.Load() {
+			return nil
+		}
+		err := p.backend.SetController(st)
+		// Post-check defense-in-depth: if a concurrent Close/Deactivate/Disable issued a newer
+		// disable generation while this enable call was in flight, immediately re-assert disable
+		// so even non-generation-aware backends can never retain a ghost status item.
+		if disableGen := p.minCtrlGen.Load(); st.Generation != 0 && st.Generation < disableGen {
+			_ = p.backend.SetController(ControllerState{
+				Enabled:    false,
+				Generation: disableGen,
+			})
+		}
+		return err
+	}
+	return p.backend.SetController(st)
+}
+
 func (p *Plugin) syncNativeControllerForLifecycle(lifeGen uint64, showDragMarkers bool) {
 	p.mu.Lock()
 	if p.closed || (lifeGen != 0 && lifeGen != p.lifecycleGen) || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
 		p.mu.Unlock()
 		return
 	}
-	st := p.buildControllerStateLocked(p.generation, showDragMarkers)
+	st := p.buildControllerStateLocked(p.nextControllerGenLocked(false), showDragMarkers)
 	p.mu.Unlock()
 
-	_ = p.backend.SetController(st)
+	_ = p.applyNativeController(st)
 }
 
 func (p *Plugin) syncNativeController(gen uint64, showDragMarkers bool) {
@@ -708,10 +759,10 @@ func (p *Plugin) syncNativeController(gen uint64, showDragMarkers bool) {
 		p.mu.Unlock()
 		return
 	}
-	st := p.buildControllerStateLocked(gen, showDragMarkers)
+	st := p.buildControllerStateLocked(p.nextControllerGenLocked(false), showDragMarkers)
 	p.mu.Unlock()
 
-	_ = p.backend.SetController(st)
+	_ = p.applyNativeController(st)
 }
 
 // HandleNativeEvent processes ordered native events (toggle/show/hide/sys_drag/mouse_left_bar/layout_changed/applied).
@@ -1533,6 +1584,7 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	needAHExpand := Section(target.Zone) == SectionAlwaysHidden
 	p.generation++
 	gen := p.generation
+	expandCtrlGen := p.nextControllerGenLocked(false)
 	autoCollapse := p.cfg.AutoCollapse
 	autoSec := p.cfg.AutoCollapseSec
 	cfgSnap := p.cfg.Clone()
@@ -1546,7 +1598,7 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 		p.mu.Lock()
 		p.moveCancel = nil
 		p.tuckBar.BusyItemKey = ""
-		stillActive := p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
+		stillActive := !p.closed && p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
 		curGen := p.generation
 		stListener := p.onStatusChange
 		p.mu.Unlock()
@@ -1562,7 +1614,7 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	}()
 
 	// 1. Temporarily expand spacer(s) so the real macOS item slides onto the visible menu bar.
-	if err := p.backend.SetController(ControllerState{
+	if err := p.applyNativeController(ControllerState{
 		Enabled:               true,
 		HiddenCollapsed:       false,
 		AlwaysHiddenEnabled:   cfgSnap.AlwaysHiddenEnabled,
@@ -1570,7 +1622,7 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 		Style:                 cfgSnap.SeparatorStyle,
 		Trigger:               cfgSnap.ExpandTrigger,
 		HoverDelayMs:          cfgSnap.HoverDelayMs,
-		Generation:            gen,
+		Generation:            expandCtrlGen,
 	}); err != nil {
 		return err
 	}
@@ -1793,13 +1845,21 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 
 	// Expand spacers temporarily so hidden/always-hidden icons slide on-screen for Cmd+Drag.
 	p.mu.Lock()
+	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+		p.mu.Unlock()
+		return fail("移动途中模块已停用，已安全中止", false)
+	}
 	needExpand := p.cfg.Collapsed || p.cfg.ExpandMode == "tuck_bar" || needAHExpand
 	cfgSnap := p.cfg.Clone()
+	var expandCtrlGen uint64
+	if needExpand {
+		expandCtrlGen = p.nextControllerGenLocked(false)
+	}
 	p.mu.Unlock()
 
 	if needExpand {
 		expandedTemporarily = true
-		if err := p.backend.SetController(ControllerState{
+		if err := p.applyNativeController(ControllerState{
 			Enabled:               true,
 			HiddenCollapsed:       false,
 			AlwaysHiddenEnabled:   cfgSnap.AlwaysHiddenEnabled,
@@ -1808,7 +1868,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 			Style:                 cfgSnap.SeparatorStyle,
 			Trigger:               cfgSnap.ExpandTrigger,
 			HoverDelayMs:          cfgSnap.HoverDelayMs,
-			Generation:            moveGen,
+			Generation:            expandCtrlGen,
 		}); err != nil {
 			return fail("展开顶栏失败："+err.Error(), false)
 		}

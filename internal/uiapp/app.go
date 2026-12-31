@@ -519,6 +519,18 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 	c.watcher = config.NewWatcher(opts.ConfigPath, 400*time.Millisecond,
 		func(newCfg config.AppConfig) {
 			cfgSnap := newCfg.Clone()
+			// Advance saveSeq synchronously inside watcher onChange BEFORE posting to the UI
+			// thread so any older in-flight save finishing tmpFile.Sync() sees saveSeq mismatch
+			// immediately under Watcher.ioMu and aborts without overwriting the external edit.
+			c.mu.Lock()
+			c.saveSeq++
+			if c.saveTimer != nil {
+				c.saveTimer.Stop()
+				c.saveTimer = nil
+			}
+			c.pendingSaveCfg = nil
+			c.pendingSaveSeq = 0
+			c.mu.Unlock()
 			c.safePost(func() {
 				c.onExternalConfigReload(cfgSnap)
 			})
@@ -633,10 +645,14 @@ func NewController(cx *core.Scope, opts LaunchOptions) *Controller {
 		if pendingCfg != nil {
 			c.saveMu.Lock()
 			c.mu.Lock()
-			shouldWrite := pendingSeq > c.lastWrittenSeq
+			shouldWrite := pendingSeq == c.saveSeq && pendingSeq > c.lastWrittenSeq
 			c.mu.Unlock()
 			if shouldWrite {
-				if err := c.persistConfigAtomic(*pendingCfg); err == nil {
+				if err := c.persistConfigAtomicIf(*pendingCfg, func() bool {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					return pendingSeq == c.saveSeq && pendingSeq > c.lastWrittenSeq
+				}); err == nil {
 					c.mu.Lock()
 					if pendingSeq > c.lastWrittenSeq {
 						c.lastWrittenSeq = pendingSeq
@@ -1562,6 +1578,15 @@ func (c *Controller) ToggleKeepAwake(enable bool) {
 	c.StopKeepAwake()
 }
 
+func (c *Controller) syncKeepAwakeManagerRecord(cfgCopy config.AppConfig) {
+	if c.manager == nil {
+		return
+	}
+	if rec, ok := cfgCopy.Plugins[brand.KeepAwakePluginID]; ok {
+		c.manager.SyncAppliedRecord(brand.KeepAwakePluginID, rec)
+	}
+}
+
 func (c *Controller) StartKeepAwakeDuration(minutes int) {
 	c.mu.Lock()
 	kc := c.appCfg.KeepAwake()
@@ -1589,6 +1614,7 @@ func (c *Controller) StartKeepAwakeDuration(minutes int) {
 			c.mu.Unlock()
 		}
 	}
+	c.syncKeepAwakeManagerRecord(cfgCopy)
 	c.KeepAwakeConfig.Set(kc)
 	c.saveConfigSync(cfgCopy)
 	c.appendLog(fmt.Sprintf("已开启防休眠（%s）", keepAwakeDurationLabel(minutes)))
@@ -1615,6 +1641,7 @@ func (c *Controller) StopKeepAwake() {
 	cfgCopy := c.appCfg.Clone()
 	c.mu.Unlock()
 
+	c.syncKeepAwakeManagerRecord(cfgCopy)
 	c.KeepAwakeConfig.Set(kc)
 	c.saveConfigSync(cfgCopy)
 	c.appendLog("已停止防休眠并释放 IOKit 电源断言")
@@ -1638,6 +1665,7 @@ func (c *Controller) UpdateKeepAwakeConfig(mutate func(*config.KeepAwakeConfig),
 		_ = c.keepAwakePlugin.ApplyConfig(raw)
 		c.KeepAwakeStatus.Set(c.keepAwakePlugin.Status())
 	}
+	c.syncKeepAwakeManagerRecord(cfgCopy)
 	c.saveConfigSync(cfgCopy)
 	c.appendLog(note)
 }
@@ -2663,15 +2691,18 @@ func (c *Controller) onExternalConfigReload(cfg config.AppConfig) {
 	c.appendLog("检测到配置文件变更，已自动热更新")
 }
 
-func (c *Controller) persistConfigAtomic(cfg config.AppConfig) error {
+func (c *Controller) persistConfigAtomicIf(cfg config.AppConfig, shouldCommit func() bool) error {
 	if c.opts.SaveConfigFunc != nil {
+		if shouldCommit != nil && !shouldCommit() {
+			return config.ErrSaveSuperseded
+		}
 		err := c.opts.SaveConfigFunc(c.opts.ConfigPath, cfg)
-		if err == nil && c.watcher != nil {
+		if err == nil && c.watcher != nil && (shouldCommit == nil || shouldCommit()) {
 			c.watcher.MarkSaved(cfg)
 		}
 		return err
 	}
-	return config.SaveAtomicAndMark(c.opts.ConfigPath, cfg, c.watcher)
+	return config.SaveAtomicAndMarkIf(c.opts.ConfigPath, cfg, c.watcher, shouldCommit)
 }
 
 // saveConfigSync cancels any pending debounced snapshot, invalidates older in-flight timer
@@ -2691,13 +2722,15 @@ func (c *Controller) saveConfigSync(cfg config.AppConfig) {
 
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
-	c.mu.Lock()
-	stale := mySeq < c.saveSeq || mySeq <= c.lastWrittenSeq
-	c.mu.Unlock()
-	if stale {
+	shouldCommit := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return mySeq == c.saveSeq && mySeq > c.lastWrittenSeq
+	}
+	if !shouldCommit() {
 		return
 	}
-	if err := c.persistConfigAtomic(cfgSnap); err == nil {
+	if err := c.persistConfigAtomicIf(cfgSnap, shouldCommit); err == nil {
 		c.mu.Lock()
 		if mySeq > c.lastWrittenSeq {
 			c.lastWrittenSeq = mySeq
@@ -2751,15 +2784,17 @@ func (c *Controller) scheduleSaveConfig(cfg config.AppConfig) {
 		defer c.saveWG.Done()
 		c.saveMu.Lock()
 		defer c.saveMu.Unlock()
-		// Re-check sequence under saveMu so a newer sync save or external reload can NEVER
-		// be overwritten by an already-fired older debounced timer snapshot.
-		c.mu.Lock()
-		stale := toSeq < c.saveSeq || toSeq <= c.lastWrittenSeq
-		c.mu.Unlock()
-		if stale {
+		// Re-check sequence under saveMu AND right before os.Rename under Watcher.ioMu so a
+		// newer sync save or external reload during tmpFile.Sync() can NEVER be overwritten.
+		shouldCommit := func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.closed.Load() && toSeq == c.saveSeq && toSeq > c.lastWrittenSeq
+		}
+		if !shouldCommit() {
 			return
 		}
-		if err := c.persistConfigAtomic(*toSave); err == nil {
+		if err := c.persistConfigAtomicIf(*toSave, shouldCommit); err == nil {
 			c.mu.Lock()
 			if toSeq > c.lastWrittenSeq {
 				c.lastWrittenSeq = toSeq

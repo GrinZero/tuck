@@ -906,3 +906,86 @@ func TestNativePluginStartupConfigAppliedAfterActivationAndRetryOnError(t *testi
 		t.Fatalf("side-chord lost config or broke after rapid deactivate/activate cycles: %+v", respAfter.Actions)
 	}
 }
+
+type autonomousKeepAwakeStub struct {
+	mu              sync.Mutex
+	meta            plugin.PluginMeta
+	state           plugin.PluginState
+	deactivateCalls int
+}
+
+func (s *autonomousKeepAwakeStub) ID() string                 { return s.meta.ID }
+func (s *autonomousKeepAwakeStub) Track() plugin.RuntimeTrack { return plugin.TrackBuiltin }
+func (s *autonomousKeepAwakeStub) Meta() plugin.PluginMeta    { return s.meta }
+func (s *autonomousKeepAwakeStub) State() plugin.PluginState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+func (s *autonomousKeepAwakeStub) Activate() error {
+	s.mu.Lock()
+	s.state = plugin.StateActive
+	s.mu.Unlock()
+	return nil
+}
+func (s *autonomousKeepAwakeStub) Deactivate() error {
+	s.mu.Lock()
+	s.deactivateCalls++
+	s.state = plugin.StateDeactivated
+	s.mu.Unlock()
+	return nil
+}
+func (s *autonomousKeepAwakeStub) ApplyConfig(json.RawMessage) error          { return nil }
+func (s *autonomousKeepAwakeStub) Invoke(string, []byte) ([]byte, error)      { return []byte("{}"), nil }
+func (s *autonomousKeepAwakeStub) Resident() bool                             { return false }
+func (s *autonomousKeepAwakeStub) RestartRequired() bool                      { return false }
+func (s *autonomousKeepAwakeStub) Close() error                               { return s.Deactivate() }
+
+// Regression test for Final Audit P1 #4:
+// If a plugin becomes StateActive outside Manager (e.g. direct UI StartKeepAwakeDuration or
+// AC auto-enable), an external config reload reverting back to the initial disabled record
+// MUST still call Deactivate() instead of being skipped by Manager's stale appliedEnabled cache.
+func TestApplyAppConfigDeactivatesAutonomouslyActivatedPluginWhenRevertedToDisabled(t *testing.T) {
+	cfg := config.DefaultAppConfig()
+	kc := cfg.KeepAwake()
+	kc.Enabled = false
+	cfg.SetKeepAwake(kc)
+
+	meta := plugin.PluginMeta{
+		ID:    brand.KeepAwakePluginID,
+		Name:  "KeepAwakeStub",
+		Track: plugin.TrackBuiltin,
+	}
+	stub := &autonomousKeepAwakeStub{
+		meta:  meta,
+		state: plugin.StateLoaded,
+	}
+	builtin := plugin.NewBuiltinBackend()
+	builtin.Register(meta, func(plugin.HostCallbacks) plugin.PluginInstance { return stub })
+	mgr := plugin.NewManager(nil, plugin.HostCallbacks{}, builtin)
+	defer func() { _ = mgr.Close() }()
+
+	if err := mgr.DiscoverAndLoad(context.Background(), cfg); err != nil {
+		t.Fatalf("DiscoverAndLoad: %v", err)
+	}
+	if stub.State() != plugin.StateLoaded {
+		t.Fatalf("expected plugin initially inactive, got %s", stub.State())
+	}
+
+	// Simulate plugin becoming active directly (bypassing Manager.ApplyAppConfig).
+	if err := stub.Activate(); err != nil {
+		t.Fatalf("direct Activate: %v", err)
+	}
+	if stub.State() != plugin.StateActive {
+		t.Fatalf("expected StateActive after direct activation, got %s", stub.State())
+	}
+
+	// External reload delivers the EXACT original disabled config record.
+	if err := mgr.ApplyAppConfig(cfg); err != nil {
+		t.Fatalf("ApplyAppConfig(disabled): %v", err)
+	}
+	if stub.State() != plugin.StateDeactivated || stub.deactivateCalls != 1 {
+		t.Fatalf("Manager skipped Deactivate due to stale cache; state=%s deactivateCalls=%d, want %s/1",
+			stub.State(), stub.deactivateCalls, plugin.StateDeactivated)
+	}
+}

@@ -77,7 +77,8 @@ type Plugin struct {
 	closed              bool
 	assertionGen        uint64 // lifecycle generation for IOKit assertion acquire/reacquire/stop/close
 	timerGen            uint64 // countdown & AddMinutes renewal version (isolated from assertionGen)
-	timerFrozen         bool   // true while StartDuration is replacing an active session's assertion
+	timerFrozen         bool   // true while StartDuration/auto-start is replacing or acquiring an assertion
+	pendingDurationMin  int    // target duration for an in-flight StartDuration/auto-start when timerFrozen is true
 	state               plugin.PluginState
 	cfg                 config.KeepAwakeConfig
 	active              bool
@@ -333,6 +334,7 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	// Freeze & clear any prior session countdown BEFORE unlocking so a 1s-remaining old
 	// countdown can never tick and cancel this in-flight session restart.
 	p.timerFrozen = true
+	p.pendingDurationMin = durationMinutes
 	p.remainingSeconds = 0
 	p.totalSeconds = 0
 	p.endsAt = time.Time{}
@@ -340,6 +342,32 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 	p.assertionID = 0
 	p.mu.Unlock()
 
+	return p.finishAcquire(aGen, durationMinutes, cfg, pwr, oldID)
+}
+
+func (p *Plugin) applySessionDurationLocked(durationMinutes int, now time.Time) {
+	p.timerFrozen = false
+	p.cfg.Enabled = true
+	p.cfg.DefaultDurationMin = durationMinutes
+	p.lowBatteryTriggered = false
+	if durationMinutes <= 0 {
+		p.indefinite = true
+		p.totalSeconds = 0
+		p.remainingSeconds = 0
+		p.endsAt = time.Time{}
+		p.lastMessage = "保持清醒中（手动关闭前持续生效）"
+	} else {
+		p.indefinite = false
+		p.totalSeconds = durationMinutes * 60
+		p.remainingSeconds = durationMinutes * 60
+		p.endsAt = now.Add(time.Duration(durationMinutes) * time.Minute)
+		p.lastMessage = fmt.Sprintf("保持清醒中（%d 分钟）", durationMinutes)
+	}
+}
+
+// finishAcquire performs the blocking backend Release/Acquire outside both opMu and mu,
+// then commits the acquired assertion ONLY if closed==false and assertionGen still matches aGen.
+func (p *Plugin) finishAcquire(aGen uint64, durationMinutes int, cfg config.KeepAwakeConfig, pwr PowerInfo, oldID uint32) error {
 	if oldID != 0 {
 		_ = p.backend.Release(oldID)
 	}
@@ -371,27 +399,11 @@ func (p *Plugin) StartDuration(durationMinutes int) error {
 		}
 		return nil
 	}
-	p.timerFrozen = false
 	p.assertionID = id
 	p.assertionKind = kind
 	p.active = true
 	p.state = plugin.StateActive
-	p.cfg.Enabled = true
-	p.cfg.DefaultDurationMin = durationMinutes
-	p.lowBatteryTriggered = false
-	if durationMinutes <= 0 {
-		p.indefinite = true
-		p.totalSeconds = 0
-		p.remainingSeconds = 0
-		p.endsAt = time.Time{}
-		p.lastMessage = "保持清醒中（手动关闭前持续生效）"
-	} else {
-		p.indefinite = false
-		p.totalSeconds = durationMinutes * 60
-		p.remainingSeconds = durationMinutes * 60
-		p.endsAt = now.Add(time.Duration(durationMinutes) * time.Minute)
-		p.lastMessage = fmt.Sprintf("保持清醒中（%d 分钟）", durationMinutes)
-	}
+	p.applySessionDurationLocked(durationMinutes, now)
 	listener := p.onStatusChange
 	p.mu.Unlock()
 
@@ -458,7 +470,7 @@ func (p *Plugin) stopLocked(reason string) (bool, func(Status)) {
 	}
 	// Snapshot live AC state while still holding opMu so no concurrent EvaluatePowerGuards
 	// tick can observe !active with stale prevAC=false and spuriously re-acquire an assertion.
-	if wasActive && autoAC && !closed {
+	if autoAC && !closed {
 		pwr := p.backend.ReadPowerInfo()
 		p.mu.Lock()
 		if !p.closed {
@@ -585,6 +597,7 @@ func (p *Plugin) reacquireAssertion() error {
 		p.stopIfAssertionGen(aGen, "切换电源断言失败："+err.Error(), false)
 		return err
 	}
+	now := p.nowFn()
 	p.mu.Lock()
 	if p.closed || !p.active || p.assertionGen != aGen {
 		p.mu.Unlock()
@@ -595,8 +608,18 @@ func (p *Plugin) reacquireAssertion() error {
 	}
 	p.assertionID = id
 	p.assertionKind = kind
+	unfroze := false
+	if p.timerFrozen {
+		// We took over assertionGen from an in-flight StartDuration restart: unfreeze and
+		// arm the pending session countdown/indefinite state so it can never hang forever.
+		p.applySessionDurationLocked(p.pendingDurationMin, now)
+		unfroze = true
+	}
 	listener := p.onStatusChange
 	p.mu.Unlock()
+	if unfroze {
+		p.wakeTickerLoop()
+	}
 	p.notifyListener(listener)
 	return nil
 }
@@ -642,10 +665,11 @@ func (p *Plugin) EvaluatePowerGuards() {
 	p.power = pwr
 	cfg := p.cfg
 	active := p.active
+	frozen := p.timerFrozen
 	aGen := p.assertionGen
-	p.mu.Unlock()
 
 	if active && cfg.LowBatteryDisable && pwr.HasBattery && !pwr.OnACPower && pwr.BatteryPercent > 0 && pwr.BatteryPercent < cfg.LowBatteryThreshold {
+		p.mu.Unlock()
 		stopped, listener := p.stopIfAssertionGenLocked(aGen, fmt.Sprintf("电量低于 %d%%，已自动停止防休眠并释放断言", cfg.LowBatteryThreshold), true)
 		p.opMu.Unlock()
 		if stopped {
@@ -654,13 +678,29 @@ func (p *Plugin) EvaluatePowerGuards() {
 		}
 		return
 	}
-	shouldAutoStart := !active && cfg.AutoEnableOnAC && pwr.OnACPower && !prevAC
-	durMin := cfg.DefaultDurationMin
-	p.opMu.Unlock()
+	if !active && !frozen && cfg.AutoEnableOnAC && pwr.OnACPower && !prevAC {
+		// Atomically reserve assertionGen BEFORE releasing opMu so any concurrent Stop/Close
+		// that runs right after opMu.Unlock() bumps assertionGen and deterministically aborts
+		// this AC auto-start without ever holding opMu across blocking backend.Acquire().
+		p.assertionGen++
+		startGen := p.assertionGen
+		p.timerGen++
+		p.timerFrozen = true
+		p.pendingDurationMin = cfg.DefaultDurationMin
+		p.remainingSeconds = 0
+		p.totalSeconds = 0
+		p.endsAt = time.Time{}
+		oldID := p.assertionID
+		p.assertionID = 0
+		durMin := cfg.DefaultDurationMin
+		p.mu.Unlock()
+		p.opMu.Unlock()
 
-	if shouldAutoStart {
-		_ = p.StartDuration(durMin)
+		_ = p.finishAcquire(startGen, durMin, cfg, pwr, oldID)
+		return
 	}
+	p.mu.Unlock()
+	p.opMu.Unlock()
 }
 
 func (p *Plugin) wakeTickerLoop() {

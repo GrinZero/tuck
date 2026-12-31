@@ -40,6 +40,10 @@ static atomic_bool gTuckAlwaysHiddenEnabled = false;
 static atomic_bool gTuckAlwaysHiddenCollapsed = true;
 static atomic_bool gTuckSyntheticDragActive = false;
 static atomic_int gTuckHoverDelayMs = 250;
+// Highest non-zero controller generation accepted by tuck_menubar_set_controller_v2.
+// Stale calls (generation < gTuckControllerGen) are dropped synchronously before dispatch
+// AND re-checked on the main queue so late enable calls can never recreate ghost NSStatusItems.
+static atomic_uint_fast64_t gTuckControllerGen = 0;
 
 static atomic_uint gTuckSepWindowNumber = 0;
 static atomic_uint gTuckSpacerWindowNumber = 0;
@@ -842,12 +846,29 @@ void tuck_menubar_set_controller_v2(
         NSString *triggerStr = (trigger ? [NSString stringWithUTF8String:trigger] : nil) ?: @"click";
         if (hover_delay_ms < 100) hover_delay_ms = 250;
         if (hover_delay_ms > 1200) hover_delay_ms = 1200;
+
+        // Enforce monotonic controller generation synchronously BEFORE dispatching to main queue
+        // so an immediate disable/close rejects any stale enable before it can touch NSStatusBar.
+        if (generation > 0) {
+            uint64_t cur = atomic_load(&gTuckControllerGen);
+            while (generation > cur) {
+                if (atomic_compare_exchange_weak(&gTuckControllerGen, &cur, generation)) {
+                    break;
+                }
+            }
+            if (generation < cur) {
+                return;
+            }
+        }
         atomic_store(&gTuckHoverDelayMs, hover_delay_ms);
 
         dispatch_block_t work = ^{
             @autoreleasepool {
                 @try {
                     if (NSApp == nil) {
+                        return;
+                    }
+                    if (generation > 0 && generation < atomic_load(&gTuckControllerGen)) {
                         return;
                     }
                     tuckEnsureMenuBarState();
