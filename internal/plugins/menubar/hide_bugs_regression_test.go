@@ -1179,3 +1179,395 @@ func TestTriggerTuckBarItemAbortsClickWhenUserIdleTimesOut(t *testing.T) {
 		t.Fatalf("BUG REGRESSION (P1-8): ClickAt must NOT be called after waitForUserIdle timeout, got %d clicks", clicks)
 	}
 }
+
+// =========================================================================
+// Round 2 Surgical Closure Regression Tests (P1-1, P1-2, P1-4, P1-5)
+// =========================================================================
+
+// delayedCollapseBackend wraps iceFakeBackend to simulate a slow macOS native collapse (~540ms)
+// that exceeds waitStableGeometry's settleMaxWait budget.
+type delayedCollapseBackend struct {
+	*iceFakeBackend
+	collapseLag time.Duration
+}
+
+func (d *delayedCollapseBackend) SetController(state menubar.ControllerState) error {
+	d.mu.Lock()
+	wasCollapsed := d.snap.SpacerWidth > 100
+	d.mu.Unlock()
+	if state.Enabled && state.HiddenCollapsed && !wasCollapsed && d.collapseLag > 0 {
+		d.mu.Lock()
+		d.ctrlCalls = append(d.ctrlCalls, state)
+		d.mu.Unlock()
+		time.AfterFunc(d.collapseLag, func() {
+			_ = d.iceFakeBackend.SetController(state)
+		})
+		return nil
+	}
+	return d.iceFakeBackend.SetController(state)
+}
+
+// P1-1 (Round 2): When native collapse takes ~540ms (exceeding waitStableGeometry timeout),
+// background repair MUST NOT publish the still-expanded snapshot into lastSnap, and MUST
+// asynchronously refresh lastSnap once the collapse settles.
+func TestBackgroundRepairSlowCollapseTimeoutNeverPublishesExpandedSnapshot(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted:    true,
+		DisplayID:               1,
+		SeparatorFound:          true,
+		SeparatorWindowID:       15246,
+		SeparatorOwnerPID:       84362,
+		SeparatorX:              994,
+		SeparatorWidth:          34,
+		SeparatorOnScreen:       true,
+		SpacerFound:             true,
+		SpacerWindowID:          15247,
+		SpacerOwnerPID:          84362,
+		SpacerX:                 1030, // INVERTED
+		SpacerWidth:             5000,
+		SpacerOrderValid:        false,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        860,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     840,
+		AlwaysHiddenSpacerWidth: 5000,
+		ScreenOriginX:           0,
+		ScreenWidth:             1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "wechat", IdentityKey: "com.tencent.xinWeChat::Item-0::#0", WindowID: 101, OwnerPID: 84362, Owner: "WeChat", X: -4100, Width: 40, OnScreen: false, Zone: "hidden"},
+		},
+	}
+
+	base := newIceFakeBackend(snap)
+	repairedCh := make(chan struct{}, 1)
+	base.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+		if call.srcWID == s.SpacerWindowID && call.targetWID == s.SeparatorWindowID && call.placeLeft {
+			s.SpacerX = s.SeparatorX - 16
+			s.SpacerOrderValid = true
+			select {
+			case repairedCh <- struct{}{}:
+			default:
+			}
+			return nil
+		}
+		return errors.New("unexpected move")
+	}
+	b := &delayedCollapseBackend{
+		iceFakeBackend: base,
+		collapseLag:    540 * time.Millisecond,
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	// settleMaxWait=30ms is intentionally much shorter than the 540ms slow collapse.
+	p.SetTimingForTests(5*time.Millisecond, 30*time.Millisecond, 2*time.Millisecond, 5*time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	p.RefreshLiveItems()
+	select {
+	case <-repairedCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for background repair move")
+	}
+
+	// Wait past settleMaxWait (30ms) while native collapse (540ms) is STILL in flight (~120ms):
+	// lastSnap MUST NOT be polluted with the expanded OnScreen=true snapshot!
+	time.Sleep(120 * time.Millisecond)
+	midSt := p.Status()
+	if len(midSt.LiveItems) == 1 && midSt.LiveItems[0].OnScreen {
+		t.Fatalf("BUG REGRESSION (P1-1): timed-out repair published expanded snapshot (OnScreen=true) while collapse was still pending")
+	}
+
+	// Wait for the 540ms slow collapse + delayed reprobe to settle: lastSnap must converge to
+	// SpacerOrderValid=true and OnScreen=false (collapsed steady state).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if st.SpacerOrderValid && len(st.LiveItems) == 1 && !st.LiveItems[0].OnScreen {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st := p.Status()
+	t.Fatalf("BUG REGRESSION (P1-1): delayed reprobe failed to converge to collapsed steady snapshot; valid=%v items=%+v",
+		st.SpacerOrderValid, st.LiveItems)
+}
+
+// P1-2 (Round 2): Deactivating or disabling right after post-expand reprobe completes MUST
+// perform 0 MoveWindowAnchored calls and leave the native controller disabled.
+func TestDeactivateAfterExpandReprobeDoesZeroMovesAndStaysDisabled(t *testing.T) {
+	runCase := func(t *testing.T, disableFn func(p *menubar.Plugin)) {
+		snap := menubar.LiveSnapshot{
+			AccessibilityTrusted: true,
+			DisplayID:            1,
+			SeparatorFound:       true,
+			SeparatorWindowID:    15246,
+			SeparatorOwnerPID:    84362,
+			SeparatorX:           994,
+			SeparatorWidth:       34,
+			SeparatorOnScreen:    true,
+			SpacerFound:          true,
+			SpacerWindowID:       15247,
+			SpacerOwnerPID:       84362,
+			SpacerX:              1030, // inverted
+			SpacerWidth:          5000,
+			SpacerOrderValid:     false,
+			ScreenOriginX:        0,
+			ScreenWidth:          1728,
+		}
+		b := newIceFakeBackend(snap)
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		// Trigger disable right on the post-expand reprobe (after waitStableGeometry has seen
+		// 2 expanded probes, the 3rd expanded probe is the post-expand reprobe before step 1 move).
+		var expandedProbes atomic.Int32
+		disabledDone := make(chan struct{}, 1)
+		b.mu.Lock()
+		b.onProbe = func() {
+			b.mu.Lock()
+			isExpanded := b.snap.SpacerFound && b.snap.SpacerWidth <= 32
+			b.mu.Unlock()
+			if isExpanded {
+				n := expandedProbes.Add(1)
+				if n == 3 {
+					// Synchronously disable before ProbeGeometry returns so repair hits the exact
+					// post-expand reprobe -> step 1 window!
+					disableFn(p)
+					select {
+					case disabledDone <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+		b.mu.Unlock()
+
+		p.ApplyExternalSnapshotForTest(snap, 999)
+		select {
+		case <-disabledDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for post-expand reprobe hook")
+		}
+		time.Sleep(60 * time.Millisecond)
+
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if len(b.winMoveCalls) != 0 {
+			t.Fatalf("BUG REGRESSION (P1-2): executed %d MoveWindowAnchored calls after disable at post-expand reprobe", len(b.winMoveCalls))
+		}
+		if len(b.ctrlCalls) == 0 || b.ctrlCalls[len(b.ctrlCalls)-1].Enabled {
+			t.Fatalf("BUG REGRESSION (P1-2): native controller did not remain disabled after repair exit; ctrlCalls=%+v", b.ctrlCalls)
+		}
+	}
+
+	t.Run("deactivate_after_expand_reprobe", func(t *testing.T) {
+		runCase(t, func(p *menubar.Plugin) {
+			_ = p.Deactivate()
+		})
+	})
+
+	t.Run("apply_config_disable_after_expand_reprobe", func(t *testing.T) {
+		runCase(t, func(p *menubar.Plugin) {
+			cfg := config.DefaultMenuBarConfig()
+			cfg.Enabled = false
+			raw, _ := json.Marshal(cfg)
+			_ = p.ApplyConfig(raw)
+		})
+	})
+}
+
+// P1-4 (Round 2): Display switch (1->2) or missing display ID (1->0) during Cmd+Drag MUST skip
+// cross-display repair AND never persist config changes (including if display drops after repair).
+func TestSysDragEndDisplaySwitchOrMissingIDSkipsRepairAndSync(t *testing.T) {
+	makeSnap := func() menubar.LiveSnapshot {
+		return menubar.LiveSnapshot{
+			AccessibilityTrusted:       true,
+			DisplayID:                  1,
+			SeparatorFound:             true,
+			SeparatorWindowID:          15246,
+			SeparatorOwnerPID:          84362,
+			SeparatorX:                 994,
+			SeparatorWidth:             34,
+			SeparatorOnScreen:          true,
+			SpacerFound:                true,
+			SpacerWindowID:             15247,
+			SpacerOwnerPID:             84362,
+			SpacerX:                    978,
+			SpacerWidth:                16,
+			SpacerOrderValid:           true,
+			AlwaysHiddenSepFound:       true,
+			AlwaysHiddenSepWindowID:    15248,
+			AlwaysHiddenSepOwnerPID:    84362,
+			AlwaysHiddenSepX:           860,
+			AlwaysHiddenSpacerFound:    true,
+			AlwaysHiddenSpacerWindowID: 15249,
+			AlwaysHiddenSpacerOwnerPID: 84362,
+			AlwaysHiddenSpacerX:        840,
+			AlwaysHiddenSpacerWidth:    16,
+			AlwaysHiddenOrderValid:     true,
+			ScreenOriginX:              0,
+			ScreenWidth:                1728,
+			Items: []menubar.LiveMenuItem{
+				{ID: "tailscale", IdentityKey: "io.tailscale.ipn.macsys::Item-0::#0", WindowID: 301, OwnerPID: 84362, Owner: "Tailscale", BundleID: "io.tailscale.ipn.macsys", Title: "Item-0", X: 780, Width: 36, OnScreen: true, Zone: "always_hidden"},
+				{ID: "wechat", IdentityKey: "com.tencent.xinWeChat::Item-0::#0", WindowID: 302, OwnerPID: 84362, Owner: "WeChat", BundleID: "com.tencent.xinWeChat", Title: "Item-0", X: 900, Width: 36, OnScreen: true, Zone: "hidden"},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		nextDisp  uint32
+		invertAH  bool
+	}{
+		{name: "display_1_to_2_inverted_no_repair_no_sync", nextDisp: 2, invertAH: true},
+		{name: "display_1_to_0_inverted_no_repair_no_sync", nextDisp: 0, invertAH: true},
+		{name: "display_1_to_0_ordered_no_sync", nextDisp: 0, invertAH: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newIceFakeBackend(makeSnap())
+			p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+			p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+
+			var syncCalled atomic.Int32
+			p.SetConfigSyncListener(func(cfg config.MenuBarConfig) {
+				syncCalled.Add(1)
+			})
+			if err := p.Activate(); err != nil {
+				t.Fatalf("Activate failed: %v", err)
+			}
+			defer p.Close()
+
+			cfg := config.DefaultMenuBarConfig()
+			cfg.AlwaysHiddenEnabled = true
+			cfg.AlwaysHiddenItems = []string{"io.tailscale.ipn.macsys::Item-0::#0"}
+			cfg.HiddenItems = []string{"com.tencent.xinWeChat::Item-0::#0"}
+			raw, _ := json.Marshal(cfg)
+			_ = p.ApplyConfig(raw)
+
+			p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag"})
+			b.mu.Lock()
+			b.snap.DisplayID = tc.nextDisp
+			if tc.invertAH {
+				b.snap.AlwaysHiddenSpacerX = 1200
+				b.snap.AlwaysHiddenOrderValid = false
+			}
+			b.snap.Items[1].X = 1120
+			b.snap.Items[1].Zone = "visible"
+			b.mu.Unlock()
+			p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag"})
+
+			time.Sleep(80 * time.Millisecond)
+			b.mu.Lock()
+			moves := len(b.winMoveCalls)
+			b.mu.Unlock()
+			if moves != 0 {
+				t.Fatalf("BUG REGRESSION (P1-4): expected 0 cross-display repair moves on display 1->%d, got %d", tc.nextDisp, moves)
+			}
+			if syncCalled.Load() != 0 {
+				t.Fatalf("BUG REGRESSION (P1-4): expected 0 config sync writes on display 1->%d, got %d", tc.nextDisp, syncCalled.Load())
+			}
+		})
+	}
+}
+
+// P1-5 (Round 2): If UI drag of item B calls ExecuteMoveIntent and returns early on waitForUserIdle
+// timeout (after cancelReconcileTimerLocked ran), pending reconcile for item A MUST still be
+// re-scheduled and execute once the user becomes idle.
+func TestUIDragIdleTimeoutStillReconcilesPendingItemA(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted:    true,
+		DisplayID:               1,
+		SeparatorFound:          true,
+		SeparatorWindowID:       15246,
+		SeparatorOwnerPID:       84362,
+		SeparatorX:              994,
+		SeparatorWidth:          34,
+		SeparatorOnScreen:       true,
+		SpacerFound:             true,
+		SpacerWindowID:          15247,
+		SpacerOwnerPID:          84362,
+		SpacerX:                 978,
+		SpacerWidth:             16,
+		SpacerOrderValid:        true,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        860,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     840,
+		AlwaysHiddenOrderValid:  true,
+		ScreenOriginX:           0,
+		ScreenWidth:             1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "itemA", IdentityKey: "com.example.itemA::Item-0::#0", WindowID: 501, OwnerPID: 84362, Owner: "ItemA", BundleID: "com.example.itemA", Title: "Item-0", X: 1100, Width: 40, OnScreen: true, Zone: "visible"},
+			{ID: "itemB", IdentityKey: "com.example.itemB::Item-0::#0", WindowID: 502, OwnerPID: 84362, Owner: "ItemB", BundleID: "com.example.itemB", Title: "Item-0", X: 1160, Width: 40, OnScreen: true, Zone: "visible"},
+		},
+	}
+
+	b := newIceFakeBackend(snap)
+	movedA := make(chan struct{}, 1)
+	b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+		for i := range s.Items {
+			if s.Items[i].WindowID == call.srcWID {
+				s.Items[i].X = s.SpacerX - 40
+				s.Items[i].Zone = "hidden"
+				if call.srcWID == 501 {
+					select {
+					case movedA <- struct{}{}:
+					default:
+					}
+				}
+				return nil
+			}
+		}
+		return errors.New("not found")
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetIdleTimingForTests(20*time.Millisecond, 60*time.Millisecond, 25*time.Millisecond, 40*time.Millisecond, 45*time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	// Keep user active so item A's reconcile timer is pending and item B's UI move times out waiting for idle.
+	b.mu.Lock()
+	b.userIdleMs = 0
+	b.mu.Unlock()
+
+	cfg := config.DefaultMenuBarConfig()
+	cfg.HiddenItems = []string{"com.example.itemA::Item-0::#0"}
+	raw, _ := json.Marshal(cfg)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+
+	// Execute UI drag move for item B while userIdleMs == 0 -> cancels pending reconcile timer
+	// and hits early return on waitForUserIdle timeout!
+	_, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+		ItemKey:       "com.example.itemB::Item-0::#0",
+		WindowID:      502,
+		TargetSection: menubar.SectionHidden,
+		Source:        "ui_drag",
+	})
+	if err == nil {
+		t.Fatal("expected ExecuteMoveIntent for itemB to time out waiting for user idle")
+	}
+
+	// User now becomes idle — with ZERO additional events, item A MUST still be reconciled!
+	b.mu.Lock()
+	b.userIdleMs = 5000
+	b.mu.Unlock()
+
+	select {
+	case <-movedA:
+	case <-time.After(time.Second):
+		t.Fatal("BUG REGRESSION (P1-5): itemA reconcile timer was lost after itemB ExecuteMoveIntent idle timeout")
+	}
+}

@@ -55,7 +55,7 @@ func waitForSettledLiveMenuBar(t *testing.T, maxWait time.Duration) menubar.Live
 	var snap menubar.LiveSnapshot
 	for {
 		snap = probeLiveSnapshot(t)
-		if snap.SeparatorFound && snap.SeparatorOnScreen &&
+		if snap.SeparatorFound && snap.SeparatorOnScreen && snap.SpacerFound &&
 			menubar.IsSpacerOrderValid(snap) && menubar.IsAlwaysHiddenOrderValid(snap) {
 			return snap
 		}
@@ -270,6 +270,9 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 		if !afterAll.SeparatorFound || !afterAll.SeparatorOnScreen {
 			t.Fatalf("post-restore separator missing or off-screen: found=%v onScreen=%v sepX=%d w=%d notch=[%d..%d]",
 				afterAll.SeparatorFound, afterAll.SeparatorOnScreen, afterAll.SeparatorX, afterAll.SeparatorWidth, afterAll.NotchLeftX, afterAll.NotchRightX)
+		}
+		if !afterAll.SpacerFound {
+			t.Fatalf("post-restore spacer missing: spacerFound=false sepX=%d", afterAll.SeparatorX)
 		}
 		if !menubar.IsSpacerOrderValid(afterAll) || !menubar.IsAlwaysHiddenOrderValid(afterAll) {
 			t.Fatalf("post-restore control order invalid: spacerValid=%v ahValid=%v sepX=%d spacerX=%d ahSepX=%d ahSpacerX=%d",

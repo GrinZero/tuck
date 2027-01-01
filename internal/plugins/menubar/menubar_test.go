@@ -107,6 +107,13 @@ func (m *fakeBackend) SetController(state menubar.ControllerState) error {
 			m.snap.SpacerX = m.snap.SeparatorX - 16
 		}
 	}
+	if m.snap.AlwaysHiddenSpacerFound {
+		if state.AlwaysHiddenCollapsed {
+			m.snap.AlwaysHiddenSpacerWidth = 5000
+		} else {
+			m.snap.AlwaysHiddenSpacerWidth = 16
+		}
+	}
 	return nil
 }
 
