@@ -1020,20 +1020,35 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 							if len(items) == 0 {
 								return ""
 							}
-							names := make([]string, 0, min(len(items), 4))
-							for i := 0; i < len(items) && i < 4; i++ {
-								u := items[i]
-								tag := "未运行"
+							var notRunning []string
+							var unstable []string
+							for _, u := range items {
 								if u.Reason == "unstable_positional_key" {
-									tag = "易变占位键"
+									unstable = append(unstable, u.Key)
+								} else {
+									notRunning = append(notRunning, u.Key)
 								}
-								names = append(names, fmt.Sprintf("%s(%s)", u.Key, tag))
 							}
-							suffix := ""
-							if len(items) > 4 {
-								suffix = fmt.Sprintf(" 等 %d 项", len(items))
+							var parts []string
+							if len(notRunning) > 0 {
+								shown := notRunning
+								suffix := ""
+								if len(shown) > 4 {
+									shown = shown[:4]
+									suffix = fmt.Sprintf(" 等 %d 项", len(notRunning))
+								}
+								parts = append(parts, fmt.Sprintf("有 %d 项暂未在顶栏出现：%s%s（应用启动后将自动恢复）", len(notRunning), strings.Join(shown, "、"), suffix))
 							}
-							return fmt.Sprintf("已保存配置中有 %d 项暂未在当前顶栏匹配到：%s%s（应用启动后将自动恢复）", len(items), strings.Join(names, "、"), suffix)
+							if len(unstable) > 0 {
+								shown := unstable
+								suffix := ""
+								if len(shown) > 3 {
+									shown = shown[:3]
+									suffix = fmt.Sprintf(" 等 %d 项", len(unstable))
+								}
+								parts = append(parts, fmt.Sprintf("有 %d 项易变系统占位键已跳过：%s%s（不会自动恢复，请重新拖动确认）", len(unstable), strings.Join(shown, "、"), suffix))
+							}
+							return "已保存配置中" + strings.Join(parts, "；")
 						},
 						StyleFunc: func() core.Style {
 							return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1}

@@ -201,12 +201,16 @@ func TestLiveDylibNativePhantomFilterRules(t *testing.T) {
 		SameSlotBothOnWIDs     []uint32        `json:"same_slot_both_on_wids"`
 		SameSlotMixedWIDs      []uint32        `json:"same_slot_mixed_wids"`
 		PositionSanitizeChecks struct {
-			MissingTrayResetDividers   bool     `json:"missing_tray_reset_dividers"`
-			MissingTrayRemoveCount     int      `json:"missing_tray_remove_count"`
-			BadTrayOnlyResetDividers   bool     `json:"bad_tray_only_reset_dividers"`
-			BadTrayOnlyRemoveKeys      []string `json:"bad_tray_only_remove_keys"`
-			InvertedDividerReset       bool     `json:"inverted_divider_reset_dividers"`
-			InvertedDividerRemoveCount int      `json:"inverted_divider_remove_count"`
+			MissingTrayResetDividers         bool     `json:"missing_tray_reset_dividers"`
+			MissingTrayRemoveCount           int      `json:"missing_tray_remove_count"`
+			BadTrayOnlyResetDividers         bool     `json:"bad_tray_only_reset_dividers"`
+			BadTrayOnlyRemoveKeys            []string `json:"bad_tray_only_remove_keys"`
+			InvertedDividerReset             bool     `json:"inverted_divider_reset_dividers"`
+			InvertedDividerRemoveCount       int      `json:"inverted_divider_remove_count"`
+			NonNumericStringResetDividers    bool     `json:"non_numeric_string_reset_dividers"`
+			TrailingGarbageStringResetDivs   bool     `json:"trailing_garbage_string_reset_dividers"`
+			BoolNumberResetDividers          bool     `json:"bool_number_reset_dividers"`
+			ValidNumericStringResetDividers  bool     `json:"valid_numeric_string_reset_dividers"`
 		} `json:"position_sanitize_checks"`
 		OrderVerifyChecks struct {
 			FirstAnomalyDefers    bool `json:"first_anomaly_defers"`
@@ -274,6 +278,12 @@ func TestLiveDylibNativePhantomFilterRules(t *testing.T) {
 	}
 	if !ps.InvertedDividerReset || ps.InvertedDividerRemoveCount != 4 {
 		t.Fatalf("inverted divider order must reset all 4 divider keys, got %+v", ps)
+	}
+	if !ps.NonNumericStringResetDividers || !ps.TrailingGarbageStringResetDivs || !ps.BoolNumberResetDividers {
+		t.Fatalf("corrupt non-numeric/trailing-garbage/bool divider prefs must trigger reset, got %+v", ps)
+	}
+	if ps.ValidNumericStringResetDividers {
+		t.Fatalf("valid numeric string divider prefs must be accepted without reset, got %+v", ps)
 	}
 
 	// 5. Deferred order anomaly confirmation + cooldown state machine.

@@ -28,15 +28,19 @@ type smartMoveBackend struct {
 	onMoveWindow func(attempt int, srcWID uint32, targetWID uint32, placeLeft bool, s *menubar.LiveSnapshot) error
 
 	moveCalls     int
+	dragCalls     int
 	overrideCalls int
+	probeErr      error
+	eventCh       chan menubar.NativeEvent
 	wakeCh        chan struct{}
 }
 
 func newSmartMoveBackend(snap menubar.LiveSnapshot) *smartMoveBackend {
 	return &smartMoveBackend{
-		snap:   snap,
-		axMap:  make(map[uint32]menubar.AXIdentity),
-		wakeCh: make(chan struct{}, 16),
+		snap:    snap,
+		axMap:   make(map[uint32]menubar.AXIdentity),
+		eventCh: make(chan menubar.NativeEvent, 32),
+		wakeCh:  make(chan struct{}, 16),
 	}
 }
 
@@ -66,6 +70,9 @@ func (b *smartMoveBackend) SetController(st menubar.ControllerState) error {
 func (b *smartMoveBackend) ProbeGeometry() (menubar.LiveSnapshot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.probeErr != nil {
+		return menubar.LiveSnapshot{}, b.probeErr
+	}
 	cp := b.snap
 	cp.Items = slices.Clone(b.snap.Items)
 	slices.SortFunc(cp.Items, func(a, b menubar.LiveMenuItem) int {
@@ -94,6 +101,9 @@ func (b *smartMoveBackend) CaptureIcons([]uint32) (menubar.IconCaptureResult, er
 func (b *smartMoveBackend) ClearIconCache() {}
 
 func (b *smartMoveBackend) CmdDrag(fromX, fromY, toX, toY, steps int) error {
+	b.mu.Lock()
+	b.dragCalls++
+	b.mu.Unlock()
 	return fmt.Errorf("unexpected fallback CmdDrag")
 }
 
@@ -112,6 +122,8 @@ func (b *smartMoveBackend) UserIdleMs() int {
 
 func (b *smartMoveBackend) WaitEvent(timeoutMs int) (menubar.NativeEvent, bool) {
 	select {
+	case ev := <-b.eventCh:
+		return ev, true
 	case <-b.wakeCh:
 		return menubar.NativeEvent{}, false
 	case <-time.After(time.Duration(min(timeoutMs, 20)) * time.Millisecond):
@@ -648,14 +660,16 @@ func TestSystemCmdDragPersistenceAndFullRestartReplayFlow(t *testing.T) {
 		},
 	}
 
-	// Session 1: User directly Cmd-drags Docker into Hidden and WeChat back to Visible,
-	// while an unresolved Control Center::Item-0::#2 also shifts across the boundary.
+	// Session 1: User performs two separate single-target direct Cmd+Drag gestures:
+	// (a) drags Docker(802) from Visible -> Hidden
+	// (b) drags WeChat(801) from Hidden -> Visible
+	// (c) drags volatile Control Center::Item-0::#2 (803) across -> MUST NOT persist!
 	fb1 := newSmartMoveBackend(baseSnap)
 	p1 := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb1)
 	p1.SetTimingForTests(time.Millisecond, 20*time.Millisecond, time.Millisecond, time.Millisecond)
 
 	var persistedCfg config.MenuBarConfig
-	var persistedCh = make(chan config.MenuBarConfig, 4)
+	var persistedCh = make(chan config.MenuBarConfig, 8)
 	p1.SetConfigSyncListener(func(c config.MenuBarConfig) {
 		persistedCfg = c.Clone()
 		select {
@@ -670,19 +684,40 @@ func TestSystemCmdDragPersistenceAndFullRestartReplayFlow(t *testing.T) {
 	_ = p1.ApplyConfig(rawInit)
 	_ = p1.Activate()
 
-	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag"})
-	// Simulate physical positions after direct macOS Cmd+Drag.
+	// Gesture (a): real Cmd+Drag of Docker (802) Visible -> Hidden.
+	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 802})
 	fb1.mu.Lock()
-	fb1.snap.Items[0].X = 1090 // WeChat dragged Hidden -> Visible
-	fb1.snap.Items[1].X = 910  // Docker dragged Visible -> Hidden
-	fb1.snap.Items[2].X = 870  // Unstable Control Center::Item-0::#2 crossed -> MUST NOT persist!
+	fb1.snap.Items[1].X = 910
 	fb1.mu.Unlock()
-	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag"})
-
+	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 802, DragMoved: true})
 	select {
 	case persistedCfg = <-persistedCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for direct Cmd+Drag config persistence")
+		t.Fatal("timed out waiting for Docker Cmd+Drag config persistence")
+	}
+
+	// Gesture (b): real Cmd+Drag of WeChat (801) Hidden -> Visible.
+	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 2, WindowID: 801})
+	fb1.mu.Lock()
+	fb1.snap.Items[0].X = 1090
+	fb1.mu.Unlock()
+	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 2, WindowID: 801, DragMoved: true})
+	select {
+	case persistedCfg = <-persistedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WeChat Cmd+Drag config persistence")
+	}
+
+	// Gesture (c): real Cmd+Drag of volatile Control Center::Item-0::#2 (803) -> MUST NOT persist!
+	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 3, WindowID: 803})
+	fb1.mu.Lock()
+	fb1.snap.Items[2].X = 870
+	fb1.mu.Unlock()
+	p1.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 3, WindowID: 803, DragMoved: true})
+	select {
+	case bad := <-persistedCh:
+		t.Fatalf("volatile Control Center placeholder drag must NOT persist config, got %+v", bad)
+	case <-time.After(60 * time.Millisecond):
 	}
 	_ = p1.Close()
 
@@ -745,5 +780,525 @@ func TestSystemCmdDragPersistenceAndFullRestartReplayFlow(t *testing.T) {
 	}
 	if restartCfgWrites.Load() != 0 {
 		t.Fatalf("restart auto-replay must NOT overwrite persisted config, got %d writes", restartCfgWrites.Load())
+	}
+}
+
+// =========================================================================
+// Round 1 Blind Review Regression Tests (5 P1 + 3 P2)
+// =========================================================================
+
+// P1-1: Cmd+Click without real drag, divider rebuild/windowID change, bulk boundary shift,
+// or failed probe on sys_drag_end MUST NEVER overwrite or wipe saved hidden items.
+func TestP1_1_SysDragCmdClickAndBoundaryRebuildNeverWipeConfig(t *testing.T) {
+	items := make([]menubar.LiveMenuItem, 0, 16)
+	hiddenKeys := make([]string, 0, 16)
+	for i := 0; i < 16; i++ {
+		key := fmt.Sprintf("com.app.item%02d::Item-0::#0", i)
+		hiddenKeys = append(hiddenKeys, key)
+		items = append(items, menubar.LiveMenuItem{
+			ID:          fmt.Sprintf("item%02d", i),
+			IdentityKey: key,
+			WindowID:    uint32(1000 + i),
+			OwnerPID:    100,
+			BundleID:    fmt.Sprintf("com.app.item%02d", i),
+			Owner:       fmt.Sprintf("App%02d", i),
+			X:           400 + i*30, // all left of SpacerX=984 (Hidden)
+			Y:           0,
+			Width:       26,
+			Height:      33,
+			OnScreen:    true,
+		})
+	}
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorWindowID:    9001,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerWindowID:       9002,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items:                items,
+	}
+
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 20*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	var cfgWrites atomic.Int32
+	p.SetConfigSyncListener(func(config.MenuBarConfig) {
+		cfgWrites.Add(1)
+	})
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = slices.Clone(hiddenKeys)
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	// Case A: Divider rebuild moves spacer/sep from 984/1000 -> 300/316 (all 16 items now right of sep),
+	// followed by a mere Cmd+Click (DragMoved=false, WindowID=0). Must write 0 config changes!
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 0})
+	fb.mu.Lock()
+	fb.snap.SeparatorWindowID = 9101
+	fb.snap.SpacerWindowID = 9102
+	fb.snap.SpacerX = 300
+	fb.snap.SeparatorX = 316
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 0, DragMoved: false})
+	time.Sleep(50 * time.Millisecond)
+
+	// Case B: Even with DragMoved=true & a target WindowID, a divider rebuild (window ID change
+	// or >=2 unrelated items crossing sections) MUST be rejected with 0 config writes!
+	fb.mu.Lock()
+	fb.snap.SeparatorWindowID = 9201
+	fb.snap.SpacerWindowID = 9202
+	fb.snap.SpacerX = 984
+	fb.snap.SeparatorX = 1000
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 2, WindowID: 1000})
+	fb.mu.Lock()
+	fb.snap.SeparatorWindowID = 9301
+	fb.snap.SpacerWindowID = 9302
+	fb.snap.SpacerX = 300
+	fb.snap.SeparatorX = 316
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 2, WindowID: 1000, DragMoved: true})
+	time.Sleep(50 * time.Millisecond)
+
+	// Case C: ProbeGeometry failure on sys_drag_end MUST NOT write back config.
+	fb.mu.Lock()
+	fb.snap.SpacerX = 984
+	fb.snap.SeparatorX = 1000
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 3, WindowID: 1000})
+	fb.mu.Lock()
+	fb.probeErr = fmt.Errorf("transient probe failure")
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 3, WindowID: 1000, DragMoved: true})
+	time.Sleep(50 * time.Millisecond)
+	fb.mu.Lock()
+	fb.probeErr = nil
+	fb.mu.Unlock()
+
+	if cfgWrites.Load() != 0 {
+		t.Fatalf("P1-1: Cmd+Click / divider rebuild / failed probe must NEVER overwrite config, got %d writes", cfgWrites.Load())
+	}
+	if len(p.Status().HiddenItems) != 16 {
+		t.Fatalf("P1-1: expected all 16 saved HiddenItems intact, got %d", len(p.Status().HiddenItems))
+	}
+}
+
+// P1-2: Slow initial AppKit mount (>105ms) where SeparatorFound=false initially and only appears
+// when native emits "applied" must still discover the anchor, refresh AX, and auto-restore all items.
+func TestP1_2_SlowInitialMountRestoresAfterAppliedEvent(t *testing.T) {
+	items := []menubar.LiveMenuItem{
+		{ID: "a", IdentityKey: "com.test.a::Item-0::#0", WindowID: 2001, OwnerPID: 100, BundleID: "com.test.a", Owner: "AppA", X: 1060, Y: 0, Width: 28, Height: 33, OnScreen: true},
+		{ID: "b", IdentityKey: "com.test.b::Item-0::#0", WindowID: 2002, OwnerPID: 100, BundleID: "com.test.b", Owner: "AppB", X: 1100, Y: 0, Width: 28, Height: 33, OnScreen: true},
+	}
+	// Initial snapshot has NO separator yet (AppKit slow mount).
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       false,
+		ScreenWidth:          1512,
+		Items:                items,
+	}
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetDeferNativeStart(true)
+	p.SetTimingForTests(5*time.Millisecond, 30*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"com.test.a::Item-0::#0", "com.test.b::Item-0::#0"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+	p.StartNativeController()
+
+	// Wait beyond startup-refresh (settleInterval*3 = 15ms) while separator is still missing.
+	time.Sleep(45 * time.Millisecond)
+	if p.Status().SeparatorFound {
+		t.Fatal("expected SeparatorFound=false before delayed native mount")
+	}
+
+	// Now simulate slow AppKit mount completing and emitting "applied" with enabled=true.
+	fb.mu.Lock()
+	fb.snap.SeparatorFound = true
+	fb.snap.SeparatorWindowID = 9001
+	fb.snap.SeparatorX = 1000
+	fb.snap.SeparatorWidth = 26
+	fb.snap.SeparatorHeight = 33
+	fb.snap.SeparatorOnScreen = true
+	fb.snap.SpacerFound = true
+	fb.snap.SpacerWindowID = 9002
+	fb.snap.SpacerX = 984
+	fb.snap.SpacerWidth = 16
+	fb.snap.SpacerOrderValid = true
+	fb.mu.Unlock()
+	fb.eventCh <- menubar.NativeEvent{Type: "applied", Enabled: true, Generation: 1}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if st.SeparatorFound && len(st.HiddenLiveItems()) == 2 && st.PendingReconcileCount == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := p.Status()
+	if !st.SeparatorFound || len(st.HiddenLiveItems()) != 2 || st.PendingReconcileCount != 0 {
+		t.Fatalf("P1-2: slow mount failed to recover after applied event: sep=%v hidden=%d pending=%d diag=%v",
+			st.SeparatorFound, len(st.HiddenLiveItems()), st.PendingReconcileCount, st.ReconcileDiagnostics)
+	}
+}
+
+// P1-3: Using NON-ZERO debounce & cooldown, a sys_drag_start/end that cancels the startup reconcile
+// timer must automatically reschedule and finish restoring remaining items once cooldown expires.
+func TestP1_3_SystemDragCancelsReconcileAndResumesAfterNonZeroCooldown(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorWindowID:    9001,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerWindowID:       9002,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "a", IdentityKey: "com.test.a::Item-0::#0", WindowID: 3001, OwnerPID: 100, BundleID: "com.test.a", Owner: "AppA", X: 1060, Y: 0, Width: 28, Height: 33, OnScreen: true},
+			{ID: "b", IdentityKey: "com.test.b::Item-0::#0", WindowID: 3002, OwnerPID: 100, BundleID: "com.test.b", Owner: "AppB", X: 1100, Y: 0, Width: 28, Height: 33, OnScreen: true},
+			{ID: "c", IdentityKey: "com.test.c::Item-0::#0", WindowID: 3003, OwnerPID: 100, BundleID: "com.test.c", Owner: "AppC", X: 1140, Y: 0, Width: 28, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	// Explicitly keep NON-ZERO debounce (80ms) and NON-ZERO userMoveCooldown (120ms)!
+	p.SetTimingForTests(time.Millisecond, 25*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetIdleTimingForTests(100*time.Millisecond, 80*time.Millisecond, 20*time.Millisecond, 0, 10*time.Millisecond)
+	p.SetUserMoveCooldownForTests(120 * time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"com.test.a::Item-0::#0", "com.test.b::Item-0::#0", "com.test.c::Item-0::#0"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	// Interrupt during the 80ms startup debounce window with a sys_drag_start/end!
+	time.Sleep(20 * time.Millisecond)
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 0})
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 0, DragMoved: false})
+
+	// During the 120ms cooldown, reconcile MUST stay paused (0 moves).
+	time.Sleep(45 * time.Millisecond)
+	fb.mu.Lock()
+	movesDuringCooldown := fb.moveCalls
+	fb.mu.Unlock()
+	if movesDuringCooldown != 0 {
+		t.Fatalf("P1-3: expected 0 reconcile moves during active cooldown, got %d", movesDuringCooldown)
+	}
+
+	// Once cooldown + debounce expire, cooldown resume callback MUST automatically restore all 3 items!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if len(st.HiddenLiveItems()) == 3 && st.PendingReconcileCount == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st := p.Status()
+	if len(st.HiddenLiveItems()) != 3 || st.PendingReconcileCount != 0 {
+		t.Fatalf("P1-3: expected all 3 items restored after cooldown expiry without manual trigger, got hidden=%d pending=%d diag=%v",
+			len(st.HiddenLiveItems()), st.PendingReconcileCount, st.ReconcileDiagnostics)
+	}
+}
+
+// P1-4: A hosted app launching AFTER Tuck starts (registering its status item shortly after
+// app_launch as Control Center::Item-0::#0) must be automatically resolved via AX and restored
+// WITHOUT any manual RefreshLiveItems() call.
+func TestP1_4_LateLaunchingHostedAppAutoResolvesAXAndRestores(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorWindowID:    9001,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerWindowID:       9002,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items:                []menubar.LiveMenuItem{},
+	}
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 25*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetAppLaunchProbeDelaysForTests([]time.Duration{25 * time.Millisecond, 50 * time.Millisecond})
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"com.electron.lark::Item-0::#0"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	if len(p.Status().UnmatchedConfigItems) != 1 {
+		t.Fatalf("expected 1 unmatched item before late app launches, got %+v", p.Status().UnmatchedConfigItems)
+	}
+
+	// App launches now, emitting layout_changed(app_launch); its menu bar item registers 12ms later
+	// as a Control Center placeholder while AX already knows its BundleID.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "layout_changed", Source: "app_launch"})
+	time.Sleep(12 * time.Millisecond)
+	fb.mu.Lock()
+	fb.snap.Items = []menubar.LiveMenuItem{
+		{
+			ID:            "Control Center::Item-0::w4001",
+			IdentityKey:   "Control Center::Item-0::#0",
+			Disambiguator: "#0",
+			WindowID:      4001,
+			OwnerPID:      100,
+			Owner:         "Control Center",
+			Title:         "Item-0",
+			X:             1080,
+			Y:             0,
+			Width:         30,
+			Height:        33,
+			OnScreen:      true,
+		},
+	}
+	fb.axMap[4001] = menubar.AXIdentity{PID: 401, AppName: "飞书", BundleID: "com.electron.lark"}
+	fb.mu.Unlock()
+
+	// Do NOT call RefreshLiveItems()! Wait for automatic app_launch follow-up to resolve AX & restore.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if len(st.HiddenLiveItems()) == 1 && st.PendingReconcileCount == 0 && len(st.UnmatchedConfigItems) == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := p.Status()
+	if len(st.HiddenLiveItems()) != 1 || st.HiddenLiveItems()[0].IdentityKey != "com.electron.lark::Item-0::#0" {
+		t.Fatalf("P1-4: late launching hosted app was not auto-resolved and restored without RefreshLiveItems: hidden=%+v all=%+v unmatched=%+v diag=%v",
+			st.HiddenLiveItems(), st.LiveItems, st.UnmatchedConfigItems, st.ReconcileDiagnostics)
+	}
+}
+
+// P1-5: Inverted third-section boundary (SpacerX=984, SepX=1000, AlwaysHiddenSpacerX=1040) must
+// fail closed across the ENTIRE ExecuteMoveIntent & ReconcileSavedZones path with ZERO physical input.
+func TestP1_5_InvertedThirdSectionOrderFailsClosedWithZeroPhysicalInput(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:                  1,
+		ScreenCaptureAccess:        true,
+		AccessibilityTrusted:       true,
+		SeparatorFound:             true,
+		SeparatorWindowID:          9001,
+		SeparatorX:                 1000,
+		SeparatorY:                 0,
+		SeparatorWidth:             26,
+		SeparatorHeight:            33,
+		SeparatorOnScreen:          true,
+		SpacerFound:                true,
+		SpacerWindowID:             9002,
+		SpacerX:                    984,
+		SpacerWidth:                16,
+		SpacerOrderValid:           true,
+		AlwaysHiddenSepFound:       true,
+		AlwaysHiddenSepWindowID:    9003,
+		AlwaysHiddenSepX:           1030, // ILLEGAL: right of main separator!
+		AlwaysHiddenSepWidth:       14,
+		AlwaysHiddenSpacerFound:    true,
+		AlwaysHiddenSpacerWindowID: 9004,
+		AlwaysHiddenSpacerX:        1040, // ILLEGAL: right of main separator!
+		AlwaysHiddenSpacerWidth:    16,
+		ScreenWidth:                1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 5001, OwnerPID: 100, BundleID: "com.docker.docker", Owner: "Docker", X: 1090, Y: 0, Width: 30, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newSmartMoveBackend(snap)
+	// Remediation override does NOT heal the inverted 3rd section in this failure test.
+	fb.onOverride = func(bool, bool, bool, bool, *menubar.LiveSnapshot) {}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 15*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	mc := config.DefaultMenuBarConfig()
+	mc.AlwaysHiddenEnabled = true
+	mc.HiddenItems = []string{"com.docker.docker::Item-0::#0"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	_, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+		ItemKey:       "com.docker.docker::Item-0::#0",
+		WindowID:      5001,
+		TargetSection: menubar.SectionHidden,
+		Source:        "drag",
+	})
+	if err == nil {
+		t.Fatal("P1-5: expected ExecuteMoveIntent to reject inverted 3rd-section boundary, got nil")
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	fb.mu.Lock()
+	moves := fb.moveCalls
+	drags := fb.dragCalls
+	curX := fb.snap.Items[0].X
+	fb.mu.Unlock()
+	if moves != 0 || drags != 0 {
+		t.Fatalf("P1-5: MUST emit ZERO physical input when 3rd-section order is inverted, got moveCalls=%d dragCalls=%d", moves, drags)
+	}
+	if curX != 1090 {
+		t.Fatalf("P1-5: target item X should remain untouched at 1090, got %d", curX)
+	}
+}
+
+// P2-1: Direct macOS same-section Cmd+Drag reorder (Hidden [A, B] -> [B, A]) must persist the new
+// order so the next reconciliation pass produces 0 reverse intents.
+func TestP2_1_SameSectionSystemCmdDragPersistsOrderWithoutRevert(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       true,
+		SeparatorWindowID:    9001,
+		SeparatorX:           1000,
+		SeparatorY:           0,
+		SeparatorWidth:       26,
+		SeparatorHeight:      33,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerWindowID:       9002,
+		SpacerX:              984,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenWidth:          1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "a", IdentityKey: "com.test.a::Item-0::#0", WindowID: 6001, OwnerPID: 100, BundleID: "com.test.a", Owner: "AppA", X: 860, Y: 0, Width: 28, Height: 33, OnScreen: true},
+			{ID: "b", IdentityKey: "com.test.b::Item-0::#0", WindowID: 6002, OwnerPID: 100, BundleID: "com.test.b", Owner: "AppB", X: 920, Y: 0, Width: 28, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetTimingForTests(time.Millisecond, 25*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	persistedCh := make(chan config.MenuBarConfig, 4)
+	p.SetConfigSyncListener(func(c config.MenuBarConfig) {
+		persistedCh <- c.Clone()
+	})
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = []string{"com.test.a::Item-0::#0", "com.test.b::Item-0::#0"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	// User Cmd-drags AppB (6002) to the LEFT of AppA (6001) within Hidden section.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 6002})
+	fb.mu.Lock()
+	fb.snap.Items[1].X = 820 // AppB now left of AppA(860)
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 6002, DragMoved: true})
+
+	select {
+	case gotCfg := <-persistedCh:
+		want := []string{"com.test.b::Item-0::#0", "com.test.a::Item-0::#0"}
+		if !slices.Equal(gotCfg.HiddenItems, want) {
+			t.Fatalf("P2-1: expected HiddenItems reordered to %v, got %v", want, gotCfg.HiddenItems)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("P2-1: timed out waiting for same-section Cmd+Drag reorder persistence")
+	}
+
+	if pending := p.Status().PendingReconcileCount; pending != 0 {
+		t.Fatalf("P2-1: expected 0 pending reconciles after persisting same-section reorder (must not revert), got %d (%v)",
+			pending, p.Status().PendingReconcileItems)
+	}
+}
+
+// P2-2: Localized Control Center ("控制中心" + com.apple.controlcenter + Item-0) is rejected as
+// unstable placeholder, and late AX resolution recomputes the ENTIRE same-(bundle+title) group
+// left-to-right (#0, #1) matching native tuck_menubar.m while skipping indistinguishable duplicates on drag.
+func TestP2_2_LocalizedControlCenterAndWholeGroupAXRecompute(t *testing.T) {
+	localizedPlaceholder := menubar.LiveMenuItem{
+		ID:          "控制中心::Item-0::w7001",
+		IdentityKey: "控制中心::Item-0::#0",
+		WindowID:    7001,
+		BundleID:    "com.apple.controlcenter",
+		AppName:     "控制中心",
+		Owner:       "控制中心",
+		Title:       "Item-0",
+		X:           1060,
+		Width:       28,
+		Height:      33,
+		OnScreen:    true,
+	}
+	if menubar.HasStableConfigIdentity(localizedPlaceholder) {
+		t.Fatal("P2-2: localized Control Center (控制中心 + com.apple.controlcenter + Item-0) must NOT be treated as stable identity")
+	}
+	if !menubar.IsUnstablePositionalKey("控制中心::Item-0::#0") {
+		t.Fatal("P2-2: IsUnstablePositionalKey must reject localized 控制中心::Item-0::#0")
+	}
+
+	// Same bundle+title group: right item already had #0, left item resolves AX later ->
+	// whole group must be renumbered left-to-right: left=#0, right=#1!
+	items := []menubar.LiveMenuItem{
+		{ID: "Control Center::Item-0::w7101", IdentityKey: "Control Center::Item-0::#0", WindowID: 7101, BundleID: "com.foo.multi", AppName: "MultiApp", Owner: "MultiApp", Title: "Item-0", X: 1060, Width: 28, Height: 33, OnScreen: true},
+		{ID: "com.foo.multi::Item-0::w7102", IdentityKey: "com.foo.multi::Item-0::#0", Disambiguator: "#0", WindowID: 7102, BundleID: "com.foo.multi", AppName: "MultiApp", Owner: "MultiApp", Title: "Item-0", X: 1120, Width: 28, Height: 33, OnScreen: true},
+	}
+	menubar.RecomputeIdentityKeysAfterAX(items, []int{0})
+	if items[0].IdentityKey != "com.foo.multi::Item-0::#0" || items[1].IdentityKey != "com.foo.multi::Item-0::#1" {
+		t.Fatalf("P2-2: expected whole group renumbered left-to-right [#0, #1], got [%s, %s]",
+			items[0].IdentityKey, items[1].IdentityKey)
+	}
+
+	// Indistinguishable duplicate items (two com.foo.multi::Item-0 windows) must skip persistence on Cmd+Drag.
+	beforeSnap := menubar.LiveSnapshot{
+		DisplayID: 1, SeparatorFound: true, SeparatorWindowID: 9001, SeparatorX: 1000,
+		SpacerFound: true, SpacerWindowID: 9002, SpacerX: 984, SpacerWidth: 16, SpacerOrderValid: true,
+		Items: items,
+	}
+	afterItems := slices.Clone(items)
+	afterItems[0].X = 900 // dragged across into Hidden
+	afterSnap := beforeSnap
+	afterSnap.Items = afterItems
+
+	cfg := config.DefaultMenuBarConfig()
+	nextCfg, changes, skipped := menubar.SyncSystemDragTargetToConfig(cfg, beforeSnap, afterSnap, 7101)
+	if len(changes) != 0 || len(nextCfg.HiddenItems) != 0 || len(skipped) == 0 {
+		t.Fatalf("P2-2: indistinguishable duplicate group must skip Cmd+Drag persistence, got changes=%+v hidden=%v skipped=%v",
+			changes, nextCfg.HiddenItems, skipped)
 	}
 }

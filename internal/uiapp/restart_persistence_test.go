@@ -107,8 +107,11 @@ func TestMenuBarUnmatchedBannerAndExpandedActivityLogCapacity(t *testing.T) {
 		t.Fatalf("expected menubar-unmatched-banner to render when unmatched config items exist; status=%+v",
 			ctrl.MenuBarStatus.Get())
 	}
-	if !strings.Contains(banner.Text, "OfflineUnmatchedApp") || !strings.Contains(banner.Text, "易变占位键") {
-		t.Fatalf("expected unmatched banner to mention OfflineUnmatchedApp and unstable placeholder key, got %q", banner.Text)
+	if !strings.Contains(banner.Text, "OfflineUnmatchedApp") || !strings.Contains(banner.Text, "应用启动后将自动恢复") {
+		t.Fatalf("expected unmatched banner to mention OfflineUnmatchedApp auto-restore on launch, got %q", banner.Text)
+	}
+	if !strings.Contains(banner.Text, "Control Center::Item-0::#2") || !strings.Contains(banner.Text, "不会自动恢复") {
+		t.Fatalf("expected unmatched banner to separately state unstable positional keys will NOT auto-restore, got %q", banner.Text)
 	}
 
 	// Verify ActivityLog retains > 14 entries (up to 60) so restart diagnostics are not immediately evicted.

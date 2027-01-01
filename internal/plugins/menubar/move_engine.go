@@ -10,15 +10,52 @@ import (
 	"github.com/pocketlake/tuck/internal/config"
 )
 
+// ValidateDividerGeometry performs unified 3-zone divider ordering validation across
+// separator, hidden spacer, always-hidden separator, and always-hidden spacer.
+func ValidateDividerGeometry(snap LiveSnapshot) (bool, string) {
+	if !snap.SeparatorFound {
+		return false, "未定位到顶栏分隔符"
+	}
+	if snap.SpacerFound && (!snap.SpacerOrderValid || snap.SpacerX > snap.SeparatorX+2) {
+		return false, "顶栏分隔符与隐藏区撑开条顺序异常"
+	}
+	if snap.AlwaysHiddenSpacerFound {
+		if snap.AlwaysHiddenSpacerX > snap.SeparatorX+2 {
+			return false, "始终隐藏撑开条位于主分隔符右侧，顺序异常"
+		}
+		if snap.SpacerFound && snap.AlwaysHiddenSpacerX > snap.SpacerX+2 {
+			return false, "始终隐藏撑开条位于隐藏区撑开条右侧，顺序异常"
+		}
+	}
+	if snap.AlwaysHiddenSepFound {
+		if snap.AlwaysHiddenSepX > snap.SeparatorX+2 {
+			return false, "始终隐藏分隔符位于主分隔符右侧，顺序异常"
+		}
+		if snap.SpacerFound && snap.AlwaysHiddenSepX > snap.SpacerX+2 {
+			return false, "始终隐藏分隔符位于隐藏区撑开条右侧，顺序异常"
+		}
+		if snap.AlwaysHiddenSpacerFound && snap.AlwaysHiddenSpacerX > snap.AlwaysHiddenSepX+2 {
+			return false, "始终隐藏撑开条位于始终隐藏分隔符右侧，顺序异常"
+		}
+	}
+	return true, ""
+}
+
 // ClassifyZone determines the true zone ("always_hidden", "hidden", or "visible") of an item
 // from its real horizontal center relative to Tuck's spacers/separators.
-// When strict verification is required, callers must also confirm snap.SeparatorFound is true
-// (never trusting an onScreen fallback to declare a move successful).
+// Third-section boundaries are honored only when they sit validly to the left of the primary boundary.
+// When strict verification is required, callers must also confirm ValidateDividerGeometry(snap) is true.
 func ClassifyZone(itemCenterX int, snap LiveSnapshot, onScreen bool) string {
-	if snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSpacerX {
+	ahSpacerOrderOK := snap.AlwaysHiddenSpacerFound &&
+		(!snap.SeparatorFound || snap.AlwaysHiddenSpacerX <= snap.SeparatorX+2) &&
+		(!snap.SpacerFound || !snap.SpacerOrderValid || snap.AlwaysHiddenSpacerX <= snap.SpacerX+2)
+	if ahSpacerOrderOK && itemCenterX < snap.AlwaysHiddenSpacerX {
 		return string(SectionAlwaysHidden)
 	}
-	if snap.AlwaysHiddenSepFound && !snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSepX {
+	ahSepOrderOK := snap.AlwaysHiddenSepFound &&
+		(!snap.SeparatorFound || snap.AlwaysHiddenSepX <= snap.SeparatorX+2) &&
+		(!snap.SpacerFound || !snap.SpacerOrderValid || snap.AlwaysHiddenSepX <= snap.SpacerX+2)
+	if ahSepOrderOK && !snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSepX {
 		return string(SectionAlwaysHidden)
 	}
 	if snap.SpacerFound && snap.SpacerOrderValid {
@@ -115,122 +152,162 @@ func ComputeDragPlan(item LiveMenuItem, snap LiveSnapshot, toHidden bool, retry 
 	}, snap, retry)
 }
 
+func isGenericItemTitle(title string) bool {
+	t := strings.ToLower(strings.TrimSpace(title))
+	return t == "" || t == "item" || strings.HasPrefix(t, "item-")
+}
+
+func isControlCenterBundle(bundleID string) bool {
+	return strings.EqualFold(strings.TrimSpace(bundleID), "com.apple.controlcenter")
+}
+
+func isControlCenterName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "control center" || low == "控制中心"
+}
+
 // IsUnstablePositionalKey reports whether a preference key is a volatile macOS 26
-// Control Center placeholder (e.g. "Control Center::Item-0::#3") whose trailing #N
-// changes whenever any status bar item moves, launches, or exits. Such keys MUST NEVER
-// drive background auto-reconciliation or be persisted as cross-session preferences.
+// Control Center placeholder (e.g. "Control Center::Item-0::#3" or localized "控制中心::Item-0::#3")
+// whose trailing #N changes whenever any status bar item moves, launches, or exits.
+// Such keys MUST NEVER drive background auto-reconciliation or be persisted as cross-session preferences.
 func IsUnstablePositionalKey(key string) bool {
 	low := strings.ToLower(strings.TrimSpace(key))
 	if low == "" {
 		return false
 	}
 	return strings.HasPrefix(low, "control center::item") ||
-		strings.HasPrefix(low, "com.apple.controlcenter::item")
+		strings.HasPrefix(low, "com.apple.controlcenter::item") ||
+		strings.HasPrefix(low, "控制中心::item")
 }
 
 // HasStableConfigIdentity reports whether a live item has a real application or system
 // widget identity rather than an unresolved macOS 26 Control Center generic "Item-0" slot.
+// System BundleID (com.apple.controlcenter) + generic title is rejected first regardless of
+// localized AppName/Owner (such as Chinese "控制中心").
 func HasStableConfigIdentity(it LiveMenuItem) bool {
 	bundle := strings.ToLower(strings.TrimSpace(it.BundleID))
-	owner := strings.ToLower(strings.TrimSpace(it.Owner))
-	appName := strings.ToLower(strings.TrimSpace(it.AppName))
-	title := strings.ToLower(strings.TrimSpace(it.Title))
+	owner := strings.TrimSpace(it.Owner)
+	appName := strings.TrimSpace(it.AppName)
+	title := strings.TrimSpace(it.Title)
+
+	// Reject Control Center generic placeholder slots first, regardless of localization.
+	if isControlCenterBundle(bundle) {
+		return !isGenericItemTitle(title)
+	}
+	if bundle == "" && (isControlCenterName(appName) || isControlCenterName(owner)) && isGenericItemTitle(title) {
+		return false
+	}
 
 	// Resolved non-Control-Center bundle or app name is always stable.
-	if bundle != "" && bundle != "com.apple.controlcenter" {
+	if bundle != "" {
 		return true
 	}
-	if appName != "" && appName != "control center" {
+	if appName != "" && !isControlCenterName(appName) {
 		return true
 	}
-	if owner != "" && owner != "control center" {
+	if owner != "" && !isControlCenterName(owner) {
 		return true
 	}
 	// Known Control Center built-in widgets (Clock, Battery, WiFi, BentoBox-0, etc.) have specific titles.
-	if title != "" && !strings.HasPrefix(title, "item") {
+	if !isGenericItemTitle(title) {
 		return true
 	}
 	return false
 }
 
+func itemNativeBaseKey(it LiveMenuItem) string {
+	prefix := ""
+	if b := strings.TrimSpace(it.BundleID); b != "" {
+		prefix = b
+	} else if a := strings.TrimSpace(it.AppName); a != "" && !isControlCenterName(a) {
+		prefix = a
+	} else if o := strings.TrimSpace(it.Owner); o != "" {
+		prefix = o
+	}
+	if prefix == "" {
+		return ""
+	}
+	titlePart := strings.TrimSpace(it.Title)
+	if titlePart == "" {
+		titlePart = "item"
+	}
+	return prefix + "::" + titlePart
+}
+
+// HasIndistinguishableDuplicate reports whether another live item in items shares the exact same
+// native baseKey (BundleID/Owner + Title) as target, meaning they are only differentiated by
+// positional #0/#1 suffixes that renumber on move/restart.
+func HasIndistinguishableDuplicate(items []LiveMenuItem, target LiveMenuItem) bool {
+	base := itemNativeBaseKey(target)
+	if base == "" {
+		return false
+	}
+	matches := 0
+	for _, it := range items {
+		if itemNativeBaseKey(it) == base {
+			matches++
+			if matches >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // RecomputeIdentityKeysAfterAX synchronously recomputes IdentityKey and Disambiguator
-// for items whose AX metadata (BundleID/AppName/Owner) just resolved or upgraded from a
-// generic Control Center positional placeholder, keeping parity with native tuck_menubar.m
-// so composite keys (e.g. "com.electron.lark::Item-0::#0") match on the very first pass.
+// across every affected (bundle/owner + title) group in strict left-to-right (X, WindowID)
+// order, matching native tuck_menubar.m so late AX resolution never produces inverted #1/#0
+// numbering and composite keys match on the very first pass.
 func RecomputeIdentityKeysAfterAX(items []LiveMenuItem, updatedIndices []int) {
 	if len(items) == 0 || len(updatedIndices) == 0 {
 		return
 	}
-	needSet := make(map[int]bool, len(updatedIndices))
+	affectedBases := make(map[string]bool, len(updatedIndices))
+	updatedSet := make(map[int]bool, len(updatedIndices))
 	for _, idx := range updatedIndices {
-		if idx >= 0 && idx < len(items) {
-			needSet[idx] = true
+		if idx < 0 || idx >= len(items) {
+			continue
+		}
+		updatedSet[idx] = true
+		if bk := itemNativeBaseKey(items[idx]); bk != "" {
+			affectedBases[bk] = true
 		}
 	}
-	if len(needSet) == 0 {
+	if len(updatedSet) == 0 {
 		return
 	}
 
-	usedKeys := make(map[string]bool, len(items))
+	// Group every item belonging to an affected baseKey so the entire group is numbered
+	// consistently left-to-right (#0, #1, ...) in parity with tuck_menubar.m.
+	groups := make(map[string][]int, len(affectedBases))
 	for i := range items {
-		if needSet[i] {
+		bk := itemNativeBaseKey(items[i])
+		if bk == "" {
 			continue
 		}
-		if k := strings.TrimSpace(items[i].IdentityKey); k != "" {
-			usedKeys[k] = true
+		if affectedBases[bk] || updatedSet[i] {
+			groups[bk] = append(groups[bk], i)
 		}
 	}
 
-	order := make([]int, 0, len(needSet))
-	for idx := range needSet {
-		order = append(order, idx)
-	}
-	slices.SortFunc(order, func(a, b int) int {
-		if c := cmp.Compare(items[a].X, items[b].X); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(items[a].WindowID, items[b].WindowID); c != 0 {
-			return c
-		}
-		return cmp.Compare(a, b)
-	})
-
-	for _, idx := range order {
-		it := &items[idx]
-		prefix := ""
-		if b := strings.TrimSpace(it.BundleID); b != "" && !strings.EqualFold(b, "com.apple.controlcenter") {
-			prefix = b
-		} else if a := strings.TrimSpace(it.AppName); a != "" && !strings.EqualFold(a, "Control Center") {
-			prefix = a
-		} else if b := strings.TrimSpace(it.BundleID); b != "" {
-			prefix = b
-		} else if o := strings.TrimSpace(it.Owner); o != "" {
-			prefix = o
-		}
-		if prefix == "" {
-			continue
-		}
-		titlePart := strings.TrimSpace(it.Title)
-		if titlePart == "" {
-			titlePart = "item"
-		}
-		baseKey := prefix + "::" + titlePart
-
-		seq := 0
-		var newKey string
-		for {
-			cand := baseKey + "::#" + strconv.Itoa(seq)
-			if !usedKeys[cand] {
-				newKey = cand
-				break
+	for baseKey, idxs := range groups {
+		slices.SortFunc(idxs, func(a, b int) int {
+			if c := cmp.Compare(items[a].X, items[b].X); c != 0 {
+				return c
 			}
-			seq++
-		}
-		usedKeys[newKey] = true
-		it.IdentityKey = newKey
-		it.Disambiguator = "#" + strconv.Itoa(seq)
-		if it.WindowID != 0 && (strings.TrimSpace(it.ID) == "" || IsUnstablePositionalKey(it.ID)) {
-			it.ID = fmt.Sprintf("%s::w%d", baseKey, it.WindowID)
+			if c := cmp.Compare(items[a].WindowID, items[b].WindowID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		for seq, idx := range idxs {
+			it := &items[idx]
+			disambig := "#" + strconv.Itoa(seq)
+			it.IdentityKey = baseKey + "::" + disambig
+			it.Disambiguator = disambig
+			if it.WindowID != 0 && (strings.TrimSpace(it.ID) == "" || IsUnstablePositionalKey(it.ID)) {
+				it.ID = fmt.Sprintf("%s::w%d", baseKey, it.WindowID)
+			}
 		}
 	}
 }
@@ -898,8 +975,8 @@ func VerifyMoveResult(orig LiveMenuItem, intent MoveIntent, beforeSnap, afterSna
 	if !afterSnap.SeparatorFound {
 		return LiveMenuItem{}, false, "回读快照缺失分隔符边界，拒绝按在屏状态猜测结果"
 	}
-	if afterSnap.SpacerFound && !afterSnap.SpacerOrderValid {
-		return LiveMenuItem{}, false, "回读快照检测到分隔符与撑开条顺序异常"
+	if ok, reason := ValidateDividerGeometry(afterSnap); !ok {
+		return LiveMenuItem{}, false, "回读快照检测到边界异常：" + reason
 	}
 	if beforeSnap.DisplayID != 0 && afterSnap.DisplayID != 0 && beforeSnap.DisplayID != afterSnap.DisplayID {
 		return LiveMenuItem{}, false, "拖拽期间活跃显示器发生变化，已中止校验"
@@ -1397,72 +1474,163 @@ func FindConfigAnchorForItem(cfg config.MenuBarConfig, snap LiveSnapshot, item L
 	return "", false
 }
 
-// SyncSystemDragChangesToConfig reconciles direct macOS top-bar Cmd+Drag movements into
-// config.MenuBarConfig using only verified stable identities (never persisting volatile
-// "Control Center::Item-0::#N" positional placeholders or guessing on ambiguous items).
-func SyncSystemDragChangesToConfig(cfg config.MenuBarConfig, beforeSnap, afterSnap LiveSnapshot) (config.MenuBarConfig, []SystemDragChange, []string) {
-	if !beforeSnap.SeparatorFound || !afterSnap.SeparatorFound {
-		return cfg, nil, nil
+// ValidateSystemDragBoundaryContinuity ensures beforeSnap and afterSnap share valid,
+// unbroken divider boundaries on the same display and did not suffer an anchor rebuild or
+// multi-item bulk boundary shift (which must NEVER be misinterpreted as user drags).
+func ValidateSystemDragBoundaryContinuity(beforeSnap, afterSnap LiveSnapshot, targetWID uint32) (bool, string) {
+	if ok, reason := ValidateDividerGeometry(beforeSnap); !ok {
+		return false, "拖动前分界几何异常（" + reason + "），已跳过配置写回"
 	}
-	if (beforeSnap.SpacerFound && !beforeSnap.SpacerOrderValid) ||
-		(afterSnap.SpacerFound && !afterSnap.SpacerOrderValid) {
-		return cfg, nil, nil
+	if ok, reason := ValidateDividerGeometry(afterSnap); !ok {
+		return false, "拖动后分界几何异常（" + reason + "），已跳过配置写回"
 	}
 	if beforeSnap.DisplayID != 0 && afterSnap.DisplayID != 0 && beforeSnap.DisplayID != afterSnap.DisplayID {
-		return cfg, nil, nil
+		return false, "系统拖动期间活跃显示器变化，已跳过配置写回"
+	}
+	if beforeSnap.SeparatorWindowID != 0 && afterSnap.SeparatorWindowID != 0 && beforeSnap.SeparatorWindowID != afterSnap.SeparatorWindowID {
+		return false, "系统拖动期间分隔符已重建，已跳过配置写回"
+	}
+	if beforeSnap.SpacerWindowID != 0 && afterSnap.SpacerWindowID != 0 && beforeSnap.SpacerWindowID != afterSnap.SpacerWindowID {
+		return false, "系统拖动期间撑开条已重建，已跳过配置写回"
+	}
+	if beforeSnap.AlwaysHiddenSepWindowID != 0 && afterSnap.AlwaysHiddenSepWindowID != 0 && beforeSnap.AlwaysHiddenSepWindowID != afterSnap.AlwaysHiddenSepWindowID {
+		return false, "系统拖动期间始终隐藏分隔符已重建，已跳过配置写回"
+	}
+	if beforeSnap.AlwaysHiddenSpacerWindowID != 0 && afterSnap.AlwaysHiddenSpacerWindowID != 0 && beforeSnap.AlwaysHiddenSpacerWindowID != afterSnap.AlwaysHiddenSpacerWindowID {
+		return false, "系统拖动期间始终隐藏撑开条已重建，已跳过配置写回"
 	}
 
-	next := cfg.Clone()
-	var changes []SystemDragChange
-	var skipped []string
+	// Guard against silent divider shift/rebuild (even when window IDs are omitted or reused):
+	// a single-icon user Cmd+Drag must NEVER cause >= 2 unrelated items to jump sections.
+	unrelatedCross := 0
+	for _, afterIt := range afterSnap.Items {
+		if afterIt.WindowID == 0 || afterIt.WindowID == targetWID || afterIt.Immovable {
+			continue
+		}
+		beforeIt, found, ambig := ResolveTargetIdentity(beforeSnap.Items, "", afterIt.WindowID, "", "", "")
+		if !found || ambig {
+			continue
+		}
+		bz := Section(ClassifyZone(beforeIt.X+beforeIt.Width/2, beforeSnap, beforeIt.OnScreen))
+		az := Section(ClassifyZone(afterIt.X+afterIt.Width/2, afterSnap, afterIt.OnScreen))
+		if bz != az {
+			unrelatedCross++
+			if unrelatedCross >= 2 {
+				return false, "检测到多个非目标图标同时跨区（疑似分界偏移或重建），已拒绝写回配置"
+			}
+		}
+	}
+	return true, ""
+}
 
-	afterSorted := cloneLiveItems(afterSnap.Items)
-	slices.SortFunc(afterSorted, func(a, b LiveMenuItem) int {
+func configuredItemsInSectionOrder(cfg config.MenuBarConfig, snap LiveSnapshot, sec Section) []uint32 {
+	var list []string
+	switch sec {
+	case SectionAlwaysHidden:
+		list = cfg.AlwaysHiddenItems
+	case SectionHidden:
+		list = cfg.HiddenItems
+	default:
+		list = cfg.AlwaysVisible
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	sorted := cloneLiveItems(snap.Items)
+	slices.SortFunc(sorted, func(a, b LiveMenuItem) int {
 		if c := cmp.Compare(a.X, b.X); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.WindowID, b.WindowID)
 	})
+	out := make([]uint32, 0, len(sorted))
+	for _, it := range sorted {
+		if it.WindowID == 0 || !HasStableConfigIdentity(it) {
+			continue
+		}
+		if Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen)) != sec {
+			continue
+		}
+		for _, entry := range list {
+			if !IsUnstablePositionalKey(entry) && MatchConfiguredItem(entry, it) {
+				out = append(out, it.WindowID)
+				break
+			}
+		}
+	}
+	return out
+}
 
-	for _, afterIt := range afterSorted {
-		if afterIt.Immovable {
-			continue
-		}
-		beforeIt, found, ambig := ResolveTargetIdentity(
-			beforeSnap.Items,
-			afterIt.StableKey(),
-			afterIt.WindowID,
-			afterIt.BundleID,
-			afterIt.Title,
-			afterIt.Disambiguator,
-		)
-		if !found || ambig {
-			continue
-		}
-		beforeZone := Section(ClassifyZone(beforeIt.X+beforeIt.Width/2, beforeSnap, beforeIt.OnScreen))
-		afterZone := Section(ClassifyZone(afterIt.X+afterIt.Width/2, afterSnap, afterIt.OnScreen))
-		if beforeZone == afterZone {
-			continue
-		}
-		key := itemConfigKey(afterIt)
-		if !HasStableConfigIdentity(afterIt) || !HasStableConfigIdentity(beforeIt) || key == "" || IsUnstablePositionalKey(key) {
-			skipped = append(skipped, fmt.Sprintf("系统拖动跳过不稳定占位项（%s），未覆盖配置", afterIt.StableKey()))
-			continue
-		}
+// SyncSystemDragTargetToConfig persists ONLY the single verified target window (targetWID)
+// moved by a real macOS top-bar Cmd+Drag into config.MenuBarConfig, supporting both cross-zone
+// moves and intra-section reordering while rejecting boundary rebuilds, bulk shifts, volatile
+// Control Center placeholders, and indistinguishable duplicate items.
+func SyncSystemDragTargetToConfig(cfg config.MenuBarConfig, beforeSnap, afterSnap LiveSnapshot, targetWID uint32) (config.MenuBarConfig, []SystemDragChange, []string) {
+	if targetWID == 0 {
+		return cfg, nil, []string{"系统拖动未命中有效图标窗口，已跳过配置写回"}
+	}
+	if ok, reason := ValidateSystemDragBoundaryContinuity(beforeSnap, afterSnap, targetWID); !ok {
+		return cfg, nil, []string{reason}
+	}
+
+	beforeIt, foundBefore, ambigBefore := ResolveTargetIdentity(beforeSnap.Items, "", targetWID, "", "", "")
+	afterIt, foundAfter, ambigAfter := ResolveTargetIdentity(afterSnap.Items, "", targetWID, "", "", "")
+	if !foundBefore || ambigBefore || !foundAfter || ambigAfter {
+		return cfg, nil, []string{"系统拖动目标窗口在前后快照中无法唯一匹配，已跳过配置写回"}
+	}
+	if afterIt.Immovable {
+		return cfg, nil, nil
+	}
+
+	key := itemConfigKey(afterIt)
+	if !HasStableConfigIdentity(afterIt) || !HasStableConfigIdentity(beforeIt) || key == "" || IsUnstablePositionalKey(key) {
+		return cfg, nil, []string{fmt.Sprintf("系统拖动跳过不稳定占位项（%s），未覆盖配置", afterIt.StableKey())}
+	}
+	if HasIndistinguishableDuplicate(afterSnap.Items, afterIt) {
+		return cfg, nil, []string{fmt.Sprintf("系统拖动跳过不可辨别同名重复项（%s），未覆盖配置", afterIt.StableKey())}
+	}
+
+	beforeZone := Section(ClassifyZone(beforeIt.X+beforeIt.Width/2, beforeSnap, beforeIt.OnScreen))
+	afterZone := Section(ClassifyZone(afterIt.X+afterIt.Width/2, afterSnap, afterIt.OnScreen))
+	owner := strings.TrimSpace(afterIt.Owner)
+	if owner == "" {
+		owner = key
+	}
+
+	next := cfg.Clone()
+	if beforeZone != afterZone {
 		anchor, insertBefore := FindConfigAnchorForItem(next, afterSnap, afterIt, afterZone)
 		next = MoveLiveItemInConfig(next, afterIt, key, afterZone, anchor, insertBefore)
-		owner := strings.TrimSpace(afterIt.Owner)
-		if owner == "" {
-			owner = key
-		}
-		changes = append(changes, SystemDragChange{
+		return next, []SystemDragChange{{
 			ItemKey:     key,
 			Owner:       owner,
 			FromSection: beforeZone,
 			ToSection:   afterZone,
-		})
+		}}, nil
 	}
-	return next, changes, skipped
+
+	// Same-section Cmd+Drag reorder (P2-1): persist only if this target item's relative order
+	// among configured stable items in the same section actually changed.
+	beforeOrder := configuredItemsInSectionOrder(next, beforeSnap, afterZone)
+	afterOrder := configuredItemsInSectionOrder(next, afterSnap, afterZone)
+	if slices.Contains(beforeOrder, targetWID) && slices.Contains(afterOrder, targetWID) && !slices.Equal(beforeOrder, afterOrder) {
+		anchor, insertBefore := FindConfigAnchorForItem(next, afterSnap, afterIt, afterZone)
+		if anchor != "" {
+			next = MoveLiveItemInConfig(next, afterIt, key, afterZone, anchor, insertBefore)
+			return next, []SystemDragChange{{
+				ItemKey:     key,
+				Owner:       owner,
+				FromSection: beforeZone,
+				ToSection:   afterZone,
+			}}, nil
+		}
+	}
+	return cfg, nil, nil
+}
+
+// SyncSystemDragChangesToConfig preserves legacy compatibility by refusing un-targeted bulk writes.
+func SyncSystemDragChangesToConfig(cfg config.MenuBarConfig, beforeSnap, afterSnap LiveSnapshot) (config.MenuBarConfig, []SystemDragChange, []string) {
+	return SyncSystemDragTargetToConfig(cfg, beforeSnap, afterSnap, 0)
 }
 
 func absInt(v int) int {

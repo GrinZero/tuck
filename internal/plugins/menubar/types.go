@@ -173,6 +173,9 @@ type NativeEvent struct {
 	AnchorY    int    `json:"anchor_y,omitempty"`
 	DisplayID  uint32 `json:"display_id,omitempty"`
 	Enabled    bool   `json:"enabled,omitempty"`
+	WindowID   uint32 `json:"window_id,omitempty"`
+	DragSeq    uint64 `json:"drag_seq,omitempty"`
+	DragMoved  bool   `json:"drag_moved,omitempty"`
 }
 
 // AXIdentity holds asynchronously resolved source app identity under macOS 26 Control Center hosting.

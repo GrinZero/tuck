@@ -178,6 +178,10 @@ static BOOL gTuckWorkspaceObserversInstalled = NO;
 static BOOL gTuckLeaveBarMonitorActive = NO;
 static BOOL gTuckMouseWasInBar = NO;
 static BOOL gTuckSysCmdDragInProgress = NO;
+static uint64_t gTuckSysDragSeq = 0;
+static CGPoint gTuckSysDragStartCocoaPt = {0, 0};
+static BOOL gTuckSysDragMoved = NO;
+static uint32_t gTuckSysDragHitWID = 0;
 static uint64_t gTuckHoverToken = 0;
 static BOOL gTuckHoverArmed = YES;
 static CFAbsoluteTime gTuckLastScrollEventAt = 0;
@@ -215,8 +219,27 @@ static char *tuck_mb_strdup_nsstring(NSString *str, const char *fallback) {
 static BOOL tuckReadDoubleFromDict(NSDictionary<NSString *, id> *dict, NSString *key, double *outVal) {
     if (!dict || !key) return NO;
     id obj = dict[key];
-    if (!obj || ![obj respondsToSelector:@selector(doubleValue)]) return NO;
-    double v = [obj doubleValue];
+    if (!obj) return NO;
+    double v = 0.0;
+    if ([obj isKindOfClass:[NSNumber class]]) {
+        if (CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID()) {
+            return NO;
+        }
+        v = [obj doubleValue];
+    } else if ([obj isKindOfClass:[NSString class]]) {
+        NSString *trimmed = [(NSString *)obj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length == 0) return NO;
+        const char *cstr = [trimmed UTF8String];
+        if (!cstr || cstr[0] == '\0') return NO;
+        char *endptr = NULL;
+        errno = 0;
+        v = strtod(cstr, &endptr);
+        if (errno != 0 || endptr == cstr || (endptr && *endptr != '\0')) {
+            return NO;
+        }
+    } else {
+        return NO;
+    }
     if (!isfinite(v)) return NO;
     if (outVal) *outVal = v;
     return YES;
@@ -771,6 +794,61 @@ static void tuckHandleScrollEvent(NSEvent *ev) {
     });
 }
 
+static uint32_t tuckHitTestMenuBarWindowAtCocoaPoint(NSPoint cocoaPt) {
+    CGRect mainBounds = CGDisplayBounds(CGMainDisplayID());
+    CGFloat cgX = cocoaPt.x;
+    CGFloat cgY = mainBounds.size.height - cocoaPt.y;
+
+    CFArrayRef winList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!winList) return 0;
+
+    pid_t myPID = getpid();
+    uint32_t sepWinNum = atomic_load(&gTuckSepWindowNumber);
+    uint32_t spacerWinNum = atomic_load(&gTuckSpacerWindowNumber);
+    uint32_t ahSepWinNum = atomic_load(&gTuckAHSepWindowNumber);
+    uint32_t ahSpacerWinNum = atomic_load(&gTuckAHSpacerWindowNumber);
+
+    uint32_t bestWID = 0;
+    CGFloat bestArea = CGFLOAT_MAX;
+
+    CFIndex count = CFArrayGetCount(winList);
+    for (CFIndex i = 0; i < count; i++) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
+        if (![info isKindOfClass:[NSDictionary class]]) continue;
+        if ([info[(id)kCGWindowLayer] intValue] != 25) continue;
+        if ([info[(id)kCGWindowAlpha] doubleValue] <= 0.01) continue;
+
+        pid_t ownerPID = (pid_t)[info[(id)kCGWindowOwnerPID] intValue];
+        if (ownerPID == myPID) continue;
+
+        uint32_t wid = [info[(id)kCGWindowNumber] unsignedIntValue];
+        if (wid == 0 || wid == sepWinNum || wid == spacerWinNum || wid == ahSepWinNum || wid == ahSpacerWinNum) {
+            continue;
+        }
+        CGRect bounds = CGRectZero;
+        NSDictionary *bDict = info[(id)kCGWindowBounds];
+        if (!bDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bDict, &bounds)) {
+            continue;
+        }
+        if (bounds.size.width < 12.0 || bounds.size.width > 460.0 || bounds.size.height < 10.0) {
+            continue;
+        }
+        if (cgX >= CGRectGetMinX(bounds) - 2.0 && cgX <= CGRectGetMaxX(bounds) + 2.0 &&
+            cgY >= CGRectGetMinY(bounds) - 2.0 && cgY <= CGRectGetMaxY(bounds) + 2.0) {
+            CGFloat area = bounds.size.width * bounds.size.height;
+            if (area < bestArea) {
+                bestArea = area;
+                bestWID = wid;
+            }
+        }
+    }
+    CFRelease(winList);
+    return bestWID;
+}
+
 static void tuckHandleSysDragEvent(NSEvent *ev) {
     if (!ev || !atomic_load(&gTuckMenuBarEnabled)) return;
     if (atomic_load(&gTuckSyntheticDragActive)) return;
@@ -778,21 +856,62 @@ static void tuckHandleSysDragEvent(NSEvent *ev) {
     NSEventType t = ev.type;
     if (t == NSEventTypeLeftMouseDown) {
         BOOL cmdHeld = (ev.modifierFlags & NSEventModifierFlagCommand) != 0;
-        if (cmdHeld && tuckIsPointInAnyMenuBarBand([NSEvent mouseLocation])) {
+        NSPoint loc = [NSEvent mouseLocation];
+        if (cmdHeld && tuckIsPointInAnyMenuBarBand(loc)) {
             if (!gTuckSysCmdDragInProgress) {
                 gTuckSysCmdDragInProgress = YES;
-                tuckPushMenuBarEvent(@{@"type": @"sys_drag_start", @"source": @"cmd_drag"});
+                gTuckSysDragSeq++;
+                gTuckSysDragStartCocoaPt = CGPointMake(loc.x, loc.y);
+                gTuckSysDragMoved = NO;
+                gTuckSysDragHitWID = tuckHitTestMenuBarWindowAtCocoaPoint(loc);
+                tuckPushMenuBarEvent(@{
+                    @"type": @"sys_drag_start",
+                    @"source": @"cmd_drag",
+                    @"drag_seq": @(gTuckSysDragSeq),
+                    @"window_id": @(gTuckSysDragHitWID),
+                });
+            }
+        }
+    } else if (t == NSEventTypeLeftMouseDragged) {
+        if (gTuckSysCmdDragInProgress && !gTuckSysDragMoved) {
+            NSPoint loc = [NSEvent mouseLocation];
+            double dx = (double)loc.x - (double)gTuckSysDragStartCocoaPt.x;
+            double dy = (double)loc.y - (double)gTuckSysDragStartCocoaPt.y;
+            if (hypot(dx, dy) >= 4.0) {
+                gTuckSysDragMoved = YES;
             }
         }
     } else if (t == NSEventTypeLeftMouseUp) {
         if (gTuckSysCmdDragInProgress) {
+            uint64_t seq = gTuckSysDragSeq;
+            uint32_t hitWID = gTuckSysDragHitWID;
+            BOOL moved = gTuckSysDragMoved;
             gTuckSysCmdDragInProgress = NO;
-            tuckPushMenuBarEvent(@{@"type": @"sys_drag_end", @"source": @"cmd_drag"});
+            gTuckSysDragMoved = NO;
+            gTuckSysDragHitWID = 0;
+            tuckPushMenuBarEvent(@{
+                @"type": @"sys_drag_end",
+                @"source": @"cmd_drag",
+                @"drag_seq": @(seq),
+                @"window_id": @(hitWID),
+                @"drag_moved": tuckJSONBool(moved),
+            });
         }
     } else if (t == NSEventTypeFlagsChanged) {
         if (gTuckSysCmdDragInProgress && (ev.modifierFlags & NSEventModifierFlagCommand) == 0) {
+            uint64_t seq = gTuckSysDragSeq;
+            uint32_t hitWID = gTuckSysDragHitWID;
+            BOOL moved = gTuckSysDragMoved;
             gTuckSysCmdDragInProgress = NO;
-            tuckPushMenuBarEvent(@{@"type": @"sys_drag_end", @"source": @"cmd_drag"});
+            gTuckSysDragMoved = NO;
+            gTuckSysDragHitWID = 0;
+            tuckPushMenuBarEvent(@{
+                @"type": @"sys_drag_end",
+                @"source": @"cmd_drag",
+                @"drag_seq": @(seq),
+                @"window_id": @(hitWID),
+                @"drag_moved": tuckJSONBool(moved),
+            });
         }
     }
 }
@@ -865,7 +984,7 @@ static void tuckInstallTriggerMonitorsIfChanged(NSString *trigger) {
 
 static void tuckInstallAuxMonitorsOnce(void) {
     if (gTuckSysDragGlobalMonitor == nil) {
-        NSEventMask dragMask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskFlagsChanged;
+        NSEventMask dragMask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskFlagsChanged;
         gTuckSysDragGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:dragMask handler:^(NSEvent *ev) {
             @try { tuckHandleSysDragEvent(ev); } @catch (NSException *ex) { (void)ex; }
         }];
@@ -3423,6 +3542,24 @@ char *tuck_menubar_verify_phantom_rules_json(void) {
                 @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @(400.0),
                 @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(300.0),
             });
+            NSDictionary *nonNumericStringEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @"corrupt",
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(340.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep": @(360.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer": @(380.0),
+            });
+            NSDictionary *trailingGarbageStringEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @"320px",
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(340.0),
+            });
+            NSDictionary *boolNumberEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @YES,
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(340.0),
+            });
+            NSDictionary *validNumericStringEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @"320.5",
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @"340.0",
+            });
 
             // 5. Deferred order anomaly decision state machine + cooldown + 4-item target size recovery.
             NSInteger streak = 0;
@@ -3458,6 +3595,10 @@ char *tuck_menubar_verify_phantom_rules_json(void) {
                     @"bad_tray_only_remove_keys": badTrayOnlyEval[@"remove_keys"],
                     @"inverted_divider_reset_dividers": invertedDividerEval[@"reset_dividers"],
                     @"inverted_divider_remove_count": @([(NSArray *)invertedDividerEval[@"remove_keys"] count]),
+                    @"non_numeric_string_reset_dividers": nonNumericStringEval[@"reset_dividers"],
+                    @"trailing_garbage_string_reset_dividers": trailingGarbageStringEval[@"reset_dividers"],
+                    @"bool_number_reset_dividers": boolNumberEval[@"reset_dividers"],
+                    @"valid_numeric_string_reset_dividers": validNumericStringEval[@"reset_dividers"],
                 },
                 @"order_verify_checks": @{
                     @"first_anomaly_defers": tuckJSONBool(dec1 == TuckOrderDecisionDeferRecheck),
