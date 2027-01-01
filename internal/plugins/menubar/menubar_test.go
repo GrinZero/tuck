@@ -75,6 +75,12 @@ func (m *fakeBackend) SetController(state menubar.ControllerState) error {
 					m.snap.Items[i].OnScreen = false
 				}
 			}
+			if m.snap.AlwaysHiddenSepFound && m.snap.AlwaysHiddenSepX <= prevSpacerX+2 {
+				m.snap.AlwaysHiddenSepX -= 5000
+			}
+			if m.snap.AlwaysHiddenSpacerFound && m.snap.AlwaysHiddenSpacerX <= prevSpacerX+2 {
+				m.snap.AlwaysHiddenSpacerX -= 5000
+			}
 		}
 		m.snap.SpacerWidth = 5000
 		if m.snap.SeparatorFound {
@@ -88,6 +94,12 @@ func (m *fakeBackend) SetController(state menubar.ControllerState) error {
 					m.snap.Items[i].X += 5000
 					m.snap.Items[i].OnScreen = true
 				}
+			}
+			if m.snap.AlwaysHiddenSepFound && m.snap.AlwaysHiddenSepX <= prevSpacerX+2 {
+				m.snap.AlwaysHiddenSepX += 5000
+			}
+			if m.snap.AlwaysHiddenSpacerFound && m.snap.AlwaysHiddenSpacerX <= prevSpacerX+2 {
+				m.snap.AlwaysHiddenSpacerX += 5000
 			}
 		}
 		m.snap.SpacerWidth = 16

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/desktop"
 	"github.com/nsgo-dev/nsgo/nativeext"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 
@@ -84,6 +85,92 @@ func TestMenuBarAlwaysHiddenToggleButtonWorksInBothModes(t *testing.T) {
 	app.Settle()
 	if st := readMenuBarStatus(app, rootScope, ctrl); !st.AlwaysHiddenCollapsed {
 		t.Fatalf("expected second inline toggle to re-collapse Always-Hidden")
+	}
+}
+
+// P1-7 UI regression test: bind a real HideOnBlur floating panel via BindTuckBarPanel and verify
+// that blur-hiding right before clicking id:menubar-always-hidden-sep keeps the panel closed instead
+// of flashing back open, while clicking after the guard window expires opens cleanly.
+func TestTuckBarAlwaysHiddenUIEyeHonorsRealHideOnBlurRace(t *testing.T) {
+	if !nativeext.Supported {
+		t.Skip("desktop nativeext required")
+	}
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	snap := makeAcceptanceThreeZoneSnapshot(true)
+	fb := &uiFakeMenuBarBackend{snap: snap}
+
+	var ctrl *uiapp.Controller
+	var rootScope *core.Scope
+	var tbPanel *core.Window
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		rootScope = cx
+		ctrl = uiapp.NewController(cx, uiapp.LaunchOptions{
+			ConfigPath:        cfgPath,
+			PluginDirs:        []string{pluginsDir},
+			SkipTray:          true,
+			InitialAppearance: core.AppearanceDark,
+			InitialPage:       uiapp.PageMenuBar,
+			MenuBarBackend:    fb,
+		})
+		ctrl.SetTuckBarBlurGuardForTests(800 * time.Millisecond)
+		tbPanel = desktop.OpenPanel(cx, desktop.PanelOptions{
+			Width:       420,
+			Height:      56,
+			Transparent: true,
+			HideOnBlur:  true,
+		}, func(pcx *core.Scope) core.Node {
+			return uiapp.TuckBarView(pcx, ctrl)
+		})
+		ctrl.BindTuckBarPanel(cx, tbPanel)
+		return uiapp.SettingsRootView(cx, ctrl)
+	}, nsgotest.Size(1040, 660), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.Settle()
+
+	// 1. Click UI Always-Hidden eye -> opens Tuck Bar on Always-Hidden and shows real panel.
+	app.Press("id:menubar-always-hidden-sep")
+	app.Settle()
+	if st := readMenuBarStatus(app, rootScope, ctrl); !st.TuckBar.Open || !st.TuckBar.ShowAlwaysHidden {
+		t.Fatalf("expected Tuck Bar open on Always-Hidden tab, got open=%v showAH=%v", st.TuckBar.Open, st.TuckBar.ShowAlwaysHidden)
+	}
+
+	// 2. Simulate macOS HideOnBlur hiding the floating panel immediately before the UI eye click lands.
+	rootScope.Post(func() {
+		tbPanel.Hide()
+	})
+	app.Settle()
+	if st := readMenuBarStatus(app, rootScope, ctrl); st.TuckBar.Open {
+		t.Fatalf("expected BindTuckBarPanel HideOnBlur effect to sync TuckBar.Open=false")
+	}
+
+	// 3. Immediate UI eye click within guard window MUST stay closed (no race reopen).
+	app.Press("id:menubar-always-hidden-sep")
+	app.Settle()
+	if st := readMenuBarStatus(app, rootScope, ctrl); st.TuckBar.Open {
+		t.Fatalf("BUG REGRESSION (P1-7): UI eye click immediately after real HideOnBlur reopened Tuck Bar")
+	}
+
+	// 4. After guard window expires, clicking UI eye opens cleanly on the first press.
+	time.Sleep(900 * time.Millisecond)
+	app.Press("id:menubar-always-hidden-sep")
+	app.Settle()
+	if st := readMenuBarStatus(app, rootScope, ctrl); !st.TuckBar.Open || !st.TuckBar.ShowAlwaysHidden {
+		t.Fatalf("expected UI eye click after blur guard expiry to open Always-Hidden, got open=%v showAH=%v", st.TuckBar.Open, st.TuckBar.ShowAlwaysHidden)
+	}
+
+	// 5. Same-tick race: panel hides via HideOnBlur BEFORE BindTuckBarPanel's reactive effect runs,
+	// and UI eye click handler runs immediately -> MUST still recognize blur and stay closed!
+	rootScope.Post(func() {
+		tbPanel.Hide()
+		ctrl.ToggleMenuBarAlwaysHiddenCollapsed()
+	})
+	app.Settle()
+	if st := readMenuBarStatus(app, rootScope, ctrl); st.TuckBar.Open {
+		t.Fatalf("BUG REGRESSION (P1-7): same-tick HideOnBlur + UI eye click reopened Tuck Bar")
 	}
 }
 

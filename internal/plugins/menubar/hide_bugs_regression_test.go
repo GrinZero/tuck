@@ -3,6 +3,8 @@ package menubar_test
 import (
 	"encoding/json"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,13 +217,17 @@ func TestManualSysDragZoneChangeSyncsConfigWithoutRevert(t *testing.T) {
 		SeparatorX:           994,
 		SeparatorWidth:       34,
 		SeparatorOnScreen:    true,
-		SpacerFound:          true,
-		SpacerWindowID:       15247,
-		SpacerX:              978,
-		SpacerWidth:          16,
-		SpacerOrderValid:     true,
-		ScreenOriginX:        0,
-		ScreenWidth:          1728,
+		SpacerFound:             true,
+		SpacerWindowID:          15247,
+		SpacerX:                 978,
+		SpacerWidth:             16,
+		SpacerOrderValid:        true,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        860,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     840,
+		ScreenOriginX:           0,
+		ScreenWidth:             1728,
 		Items: []menubar.LiveMenuItem{
 			{ID: "wechat", IdentityKey: "com.tencent.xinWeChat::Item-0::#0", WindowID: 101, OwnerPID: 84362, Owner: "WeChat", BundleID: "com.tencent.xinWeChat", Title: "Item-0", X: 900, Width: 40, OnScreen: true, Zone: "hidden"},
 		},
@@ -410,5 +416,766 @@ func TestTriggerTuckBarItemKeepsMenuOpenWhenAutoCollapseOffAndRelievesNotch(t *t
 	// (NOT instantly collapsed at 0ms, which would dismiss the user's popup menu!).
 	if len(ctrls) == 0 || ctrls[len(ctrls)-1].HiddenCollapsed {
 		t.Fatalf("TriggerTuckBarItem must not instantly re-collapse at 0ms while menu opens; ctrlCalls=%+v", ctrls)
+	}
+}
+
+// =========================================================================
+// Round 1 Blind Review Regression Tests (P1-1 through P1-8)
+// =========================================================================
+
+// P1-1: Background control-order repair must ALWAYS restore native spacer widths on every exit
+// path (user_intervened, move error, already-ordered after expand with repaired=false, or success)
+// and must re-probe settled geometry instead of writing back the expanded repair snapshot.
+func TestBackgroundControlOrderRepairRestoresNativeWidthsOnAllExitPaths(t *testing.T) {
+	baseInvertedSnap := func() menubar.LiveSnapshot {
+		return menubar.LiveSnapshot{
+			AccessibilityTrusted:    true,
+			DisplayID:               1,
+			SeparatorFound:          true,
+			SeparatorWindowID:       15246,
+			SeparatorOwnerPID:       84362,
+			SeparatorX:              994,
+			SeparatorWidth:          34,
+			SeparatorOnScreen:       true,
+			SpacerFound:             true,
+			SpacerWindowID:          15247,
+			SpacerOwnerPID:          84362,
+			SpacerX:                 1030, // INVERTED
+			SpacerWidth:             5000,
+			SpacerOrderValid:        false,
+			AlwaysHiddenSepFound:    true,
+			AlwaysHiddenSepX:        960,
+			AlwaysHiddenSpacerFound: true,
+			AlwaysHiddenSpacerX:     944,
+			AlwaysHiddenSpacerWidth: 5000,
+			ScreenOriginX:           0,
+			ScreenWidth:             1728,
+		}
+	}
+
+	t.Run("user_intervened_restores_collapsed_widths", func(t *testing.T) {
+		b := newIceFakeBackend(baseInvertedSnap())
+		moveHit := make(chan struct{}, 1)
+		b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+			select {
+			case moveHit <- struct{}{}:
+			default:
+			}
+			return errors.New("user_intervened")
+		}
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		// Trigger snapshot with inverted spacer so async background repair runs.
+		p.RefreshLiveItems()
+		select {
+		case <-moveHit:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for background repair MoveWindowAnchored")
+		}
+		// Wait for defer cleanup to restore native widths and clear override.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			var lastCtrl menubar.ControllerState
+			if len(b.ctrlCalls) > 0 {
+				lastCtrl = b.ctrlCalls[len(b.ctrlCalls)-1]
+			}
+			var lastOvr moveOverrideCall
+			if len(b.overrideCalls) > 0 {
+				lastOvr = b.overrideCalls[len(b.overrideCalls)-1]
+			}
+			b.mu.Unlock()
+			if lastCtrl.Enabled && lastCtrl.HiddenCollapsed && lastCtrl.AlwaysHiddenCollapsed && !lastOvr.active {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		t.Fatalf("background repair failed to restore collapsed widths after user_intervened; ctrlCalls=%+v ovr=%+v", b.ctrlCalls, b.overrideCalls)
+	})
+
+	t.Run("order_recovers_after_expand_repaired_false_still_restores_widths", func(t *testing.T) {
+		b := newIceFakeBackend(baseInvertedSnap())
+		expandedSeen := atomic.Bool{}
+		b.onProbe = func() {
+			b.mu.Lock()
+			// Once expanded (SpacerWidth <= 32), simulate macOS self-healing order so repaired=false.
+			if b.snap.SpacerWidth <= 32 {
+				expandedSeen.Store(true)
+				b.snap.SpacerX = 978
+				b.snap.SpacerOrderValid = true
+			}
+			b.mu.Unlock()
+		}
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		p.RefreshLiveItems()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			var lastCtrl menubar.ControllerState
+			if len(b.ctrlCalls) > 0 {
+				lastCtrl = b.ctrlCalls[len(b.ctrlCalls)-1]
+			}
+			winMoves := len(b.winMoveCalls)
+			b.mu.Unlock()
+			if expandedSeen.Load() && winMoves == 0 && lastCtrl.Enabled && lastCtrl.HiddenCollapsed && lastCtrl.AlwaysHiddenCollapsed {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		t.Fatalf("expected repaired=false exit path to restore collapsed widths; expandedSeen=%v winMoves=%d ctrlCalls=%+v",
+			expandedSeen.Load(), len(b.winMoveCalls), b.ctrlCalls)
+	})
+
+	t.Run("repair_success_reprobes_collapsed_steady_snapshot", func(t *testing.T) {
+		snap := baseInvertedSnap()
+		snap.Items = []menubar.LiveMenuItem{
+			{ID: "wechat", IdentityKey: "com.tencent.xinWeChat::Item-0::#0", WindowID: 101, OwnerPID: 84362, Owner: "WeChat", X: -4100, Width: 40, OnScreen: false, Zone: "hidden"},
+		}
+		b := newIceFakeBackend(snap)
+		b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+			if call.srcWID == s.SpacerWindowID && call.targetWID == s.SeparatorWindowID && call.placeLeft {
+				s.SpacerX = s.SeparatorX - 16
+				s.SpacerOrderValid = true
+				return nil
+			}
+			return errors.New("unexpected move")
+		}
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		p.RefreshLiveItems()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			st := p.Status()
+			b.mu.Lock()
+			spacerW := b.snap.SpacerWidth
+			b.mu.Unlock()
+			if st.SpacerOrderValid && spacerW > 100 && len(st.LiveItems) == 1 && !st.LiveItems[0].OnScreen {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		st := p.Status()
+		t.Fatalf("expected post-repair steady snapshot to reflect collapsed state (not expanded repair snapshot); valid=%v items=%+v",
+			st.SpacerOrderValid, st.LiveItems)
+	})
+}
+
+// P1-2: Deactivating during async probe inside background repair must cancel repair and NEVER
+// re-enable native status items or perform any window moves after Deactivate.
+func TestDeactivateDuringAsyncRepairProbeNeverReenablesController(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted: true,
+		DisplayID:            1,
+		SeparatorFound:       true,
+		SeparatorWindowID:    15246,
+		SeparatorOwnerPID:    84362,
+		SeparatorX:           994,
+		SeparatorWidth:       34,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerWindowID:       15247,
+		SpacerOwnerPID:       84362,
+		SpacerX:              1030, // inverted
+		SpacerWidth:          5000,
+		SpacerOrderValid:     false,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+	}
+	b := newIceFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+
+	// Block the repair goroutine's probe until we Deactivate().
+	probeEntered := make(chan struct{}, 1)
+	probeRelease := make(chan struct{})
+	var blockOnce sync.Once
+	b.mu.Lock()
+	b.onProbe = func() {
+		// Only block on the repair probe (after RefreshLiveItems's initial probe).
+		// Triggered right after RefreshLiveItems returns by blocking the 2nd probe from now.
+		blockOnce.Do(func() {
+			select {
+			case probeEntered <- struct{}{}:
+			default:
+			}
+			<-probeRelease
+		})
+	}
+	b.mu.Unlock()
+
+	// Trigger background repair via ApplyExternalSnapshotForTest so our probe block hits the repair goroutine's ProbeGeometry.
+	p.ApplyExternalSnapshotForTest(snap, 999)
+
+	select {
+	case <-probeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for background repair to enter ProbeGeometry")
+	}
+
+	// Deactivate while repair goroutine is paused inside ProbeGeometry.
+	if err := p.Deactivate(); err != nil {
+		t.Fatalf("Deactivate failed: %v", err)
+	}
+	b.mu.Lock()
+	ctrlCountAtDeactivate := len(b.ctrlCalls)
+	b.mu.Unlock()
+
+	// Release the in-flight probe returning an inverted snapshot.
+	close(probeRelease)
+	time.Sleep(60 * time.Millisecond)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := ctrlCountAtDeactivate; i < len(b.ctrlCalls); i++ {
+		if b.ctrlCalls[i].Enabled {
+			t.Fatalf("BUG REGRESSION (P1-2): background repair re-enabled native controller after Deactivate: %+v", b.ctrlCalls[i])
+		}
+	}
+	if len(b.winMoveCalls) != 0 {
+		t.Fatalf("BUG REGRESSION (P1-2): background repair executed MoveWindowAnchored after Deactivate: %+v", b.winMoveCalls)
+	}
+}
+
+// P1-3: Persistent first-item failure (frame_unchanged + notch-blocked fallback) must NOT reset
+// retry counters or starve remaining items, and must stop retrying the stuck item after cap.
+func TestReconcilePersistentFirstItemFailureDoesNotStarveOrLoopForever(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted: true,
+		DisplayID:            1,
+		SeparatorFound:       true,
+		SeparatorWindowID:    15246,
+		SeparatorOwnerPID:    84362,
+		SeparatorX:           950,
+		SeparatorWidth:       34,
+		SeparatorOnScreen:    false, // inside notch -> CmdDrag fallback fails with notch error
+		SpacerFound:          true,
+		SpacerWindowID:       15247,
+		SpacerOwnerPID:       84362,
+		SpacerX:              930,
+		SpacerWidth:          16,
+		SpacerOrderValid:     true,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+		NotchLeftX:           771,
+		NotchRightX:          956,
+		Items: []menubar.LiveMenuItem{
+			{ID: "stuck", IdentityKey: "com.example.stuck::Item-0::#0", WindowID: 201, OwnerPID: 84362, Owner: "StuckApp", BundleID: "com.example.stuck", Title: "Item-0", X: 1100, Width: 40, OnScreen: true, Zone: "visible"},
+			{ID: "feishu", IdentityKey: "com.electron.lark::Item-0::#0", WindowID: 202, OwnerPID: 84362, Owner: "Feishu", BundleID: "com.electron.lark", Title: "Item-0", X: 1150, Width: 40, OnScreen: true, Zone: "visible"},
+		},
+	}
+
+	b := newIceFakeBackend(snap)
+	var stuckAttempts atomic.Int32
+	var feishuAttempts atomic.Int32
+	b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+		if call.srcWID == 201 {
+			stuckAttempts.Add(1)
+			return errors.New("frame_unchanged")
+		}
+		if call.srcWID == 202 {
+			feishuAttempts.Add(1)
+			for i := range s.Items {
+				if s.Items[i].WindowID == 202 {
+					s.Items[i].X = s.SpacerX - 40
+					s.Items[i].Zone = "hidden"
+					return nil
+				}
+			}
+		}
+		return errors.New("unexpected")
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetIdleTimingForTests(0, 10*time.Second, 15*time.Millisecond, 0, 50*time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	cfg := config.DefaultMenuBarConfig()
+	cfg.HiddenItems = []string{"com.example.stuck::Item-0::#0", "com.electron.lark::Item-0::#0"}
+	raw, _ := json.Marshal(cfg)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+
+	// Pass 1: StuckApp fails with frame_unchanged, Feishu MUST NOT be starved and must move immediately!
+	moved := p.ReconcileSavedZones("pass1")
+	if moved != 1 || feishuAttempts.Load() != 1 {
+		t.Fatalf("BUG REGRESSION (P1-3): pass1 moved=%d feishuAttempts=%d, want 1 (second item must not be starved)", moved, feishuAttempts.Load())
+	}
+
+	// Wait for deferred retries of StuckApp to hit the per-item cap (3) and stop permanently.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if stuckAttempts.Load() >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := stuckAttempts.Load(); got != 3 {
+		t.Fatalf("BUG REGRESSION (P1-3): stuck item attempts = %d, want exactly 3 (bounded per-item retries)", got)
+	}
+	// Further ReconcileSavedZones calls must skip StuckApp cleanly.
+	if extra := p.ReconcileSavedZones("after_cap"); extra != 0 || stuckAttempts.Load() != 3 {
+		t.Fatalf("expected stuck item skipped after cap; extra=%d attempts=%d", extra, stuckAttempts.Load())
+	}
+}
+
+// P1-4: sys_drag_end must NEVER corrupt AlwaysHiddenItems when Always-Hidden boundaries are
+// inverted or on display mismatch, and must repair order + re-probe before persisting.
+func TestSysDragEndRefusesStaleOrInvertedAlwaysHiddenSyncAndRepairsFirst(t *testing.T) {
+	makeSnap := func() menubar.LiveSnapshot {
+		return menubar.LiveSnapshot{
+			AccessibilityTrusted:       true,
+			DisplayID:                  1,
+			SeparatorFound:             true,
+			SeparatorWindowID:          15246,
+			SeparatorOwnerPID:          84362,
+			SeparatorX:                 994,
+			SeparatorWidth:             34,
+			SeparatorOnScreen:          true,
+			SpacerFound:                true,
+			SpacerWindowID:             15247,
+			SpacerOwnerPID:             84362,
+			SpacerX:                    978,
+			SpacerWidth:                16,
+			SpacerOrderValid:           true,
+			AlwaysHiddenSepFound:       true,
+			AlwaysHiddenSepWindowID:    15248,
+			AlwaysHiddenSepOwnerPID:    84362,
+			AlwaysHiddenSepX:           860,
+			AlwaysHiddenSpacerFound:    true,
+			AlwaysHiddenSpacerWindowID: 15249,
+			AlwaysHiddenSpacerOwnerPID: 84362,
+			AlwaysHiddenSpacerX:        840,
+			AlwaysHiddenSpacerWidth:    16,
+			AlwaysHiddenOrderValid:     true,
+			ScreenOriginX:              0,
+			ScreenWidth:                1728,
+			Items: []menubar.LiveMenuItem{
+				{ID: "tailscale", IdentityKey: "io.tailscale.ipn.macsys::Item-0::#0", WindowID: 301, OwnerPID: 84362, Owner: "Tailscale", BundleID: "io.tailscale.ipn.macsys", Title: "Item-0", X: 780, Width: 36, OnScreen: true, Zone: "always_hidden"},
+				{ID: "wechat", IdentityKey: "com.tencent.xinWeChat::Item-0::#0", WindowID: 302, OwnerPID: 84362, Owner: "WeChat", BundleID: "com.tencent.xinWeChat", Title: "Item-0", X: 900, Width: 36, OnScreen: true, Zone: "hidden"},
+			},
+		}
+	}
+
+	t.Run("inverted_ah_without_repair_never_corrupts_always_hidden", func(t *testing.T) {
+		b := newIceFakeBackend(makeSnap())
+		b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+			return errors.New("user_intervened")
+		}
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+
+		var syncCalled atomic.Int32
+		p.SetConfigSyncListener(func(cfg config.MenuBarConfig) {
+			syncCalled.Add(1)
+		})
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		cfg := config.DefaultMenuBarConfig()
+		cfg.AlwaysHiddenEnabled = true
+		cfg.AlwaysHiddenItems = []string{"io.tailscale.ipn.macsys::Item-0::#0"}
+		cfg.HiddenItems = []string{"com.tencent.xinWeChat::Item-0::#0"}
+		raw, _ := json.Marshal(cfg)
+		_ = p.ApplyConfig(raw)
+
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag"})
+		// Simulate Cmd+Drag inverting ahSpacer to the RIGHT of separator, which causes ClassifyZone
+		// to temporarily degrade Tailscale (x=900) into "hidden"!
+		b.mu.Lock()
+		b.snap.AlwaysHiddenSpacerX = 1200
+		b.snap.AlwaysHiddenOrderValid = false
+		b.mu.Unlock()
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag"})
+
+		time.Sleep(80 * time.Millisecond)
+		if syncCalled.Load() != 0 {
+			t.Fatalf("BUG REGRESSION (P1-4): inverted Always-Hidden boundary must NEVER persist degraded config (syncCalled=%d)", syncCalled.Load())
+		}
+		if ah := p.Status().AlwaysHiddenItems; len(ah) != 1 || ah[0] != "io.tailscale.ipn.macsys::Item-0::#0" {
+			t.Fatalf("BUG REGRESSION (P1-4): AlwaysHiddenItems corrupted: %v", ah)
+		}
+	})
+
+	t.Run("inverted_ah_repairs_then_syncs_cleanly", func(t *testing.T) {
+		b := newIceFakeBackend(makeSnap())
+		b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+			if call.srcWID == s.AlwaysHiddenSpacerWindowID && call.placeLeft {
+				s.AlwaysHiddenSpacerX = s.AlwaysHiddenSepX - 20
+				s.AlwaysHiddenOrderValid = true
+				return nil
+			}
+			return errors.New("unexpected move")
+		}
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+
+		syncedCh := make(chan config.MenuBarConfig, 2)
+		p.SetConfigSyncListener(func(cfg config.MenuBarConfig) {
+			syncedCh <- cfg
+		})
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		cfg := config.DefaultMenuBarConfig()
+		cfg.AlwaysHiddenEnabled = true
+		cfg.AlwaysHiddenItems = []string{"io.tailscale.ipn.macsys::Item-0::#0"}
+		cfg.HiddenItems = []string{"com.tencent.xinWeChat::Item-0::#0"}
+		raw, _ := json.Marshal(cfg)
+		_ = p.ApplyConfig(raw)
+
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag"})
+		b.mu.Lock()
+		// ahSpacer temporarily inverted AND user dragged WeChat to Visible.
+		b.snap.AlwaysHiddenSpacerX = 1200
+		b.snap.AlwaysHiddenOrderValid = false
+		b.snap.Items[1].X = 1120
+		b.snap.Items[1].Zone = "visible"
+		b.mu.Unlock()
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag"})
+
+		select {
+		case updated := <-syncedCh:
+			if len(updated.AlwaysHiddenItems) != 1 || updated.AlwaysHiddenItems[0] != "io.tailscale.ipn.macsys::Item-0::#0" {
+				t.Fatalf("Tailscale must remain in AlwaysHiddenItems after repair+reprobe, got %v", updated.AlwaysHiddenItems)
+			}
+			if len(updated.HiddenItems) != 0 {
+				t.Fatalf("WeChat should be removed from HiddenItems after manual move to Visible, got %v", updated.HiddenItems)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for post-repair manual Cmd+Drag sync")
+		}
+	})
+
+	t.Run("display_change_refuses_sync", func(t *testing.T) {
+		b := newIceFakeBackend(makeSnap())
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+
+		var syncCalled atomic.Int32
+		p.SetConfigSyncListener(func(cfg config.MenuBarConfig) {
+			syncCalled.Add(1)
+		})
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		cfg := config.DefaultMenuBarConfig()
+		cfg.AlwaysHiddenEnabled = true
+		cfg.HiddenItems = []string{"com.tencent.xinWeChat::Item-0::#0"}
+		raw, _ := json.Marshal(cfg)
+		_ = p.ApplyConfig(raw)
+
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag"})
+		b.mu.Lock()
+		b.snap.DisplayID = 2 // Switched display!
+		b.snap.Items[1].X = 1120
+		b.mu.Unlock()
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag"})
+
+		time.Sleep(60 * time.Millisecond)
+		if syncCalled.Load() != 0 {
+			t.Fatalf("BUG REGRESSION (P1-4): cross-display snapshot must not persist manual drag config")
+		}
+	})
+}
+
+// P1-5: Pending reconcile timer firing during manual Cmd+Drag or within a REAL non-zero cooldown
+// must NOT be swallowed; item A must automatically reconcile right after cooldown expires.
+func TestPendingReconcileSurvivesManualDragAndRealCooldown(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted:    true,
+		DisplayID:               1,
+		SeparatorFound:          true,
+		SeparatorWindowID:       15246,
+		SeparatorOwnerPID:       84362,
+		SeparatorX:              994,
+		SeparatorWidth:          34,
+		SeparatorOnScreen:       true,
+		SpacerFound:             true,
+		SpacerWindowID:          15247,
+		SpacerOwnerPID:          84362,
+		SpacerX:                 978,
+		SpacerWidth:             16,
+		SpacerOrderValid:        true,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        962,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     946,
+		AlwaysHiddenOrderValid:  true,
+		ScreenOriginX:           0,
+		ScreenWidth:             1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "itemA", IdentityKey: "com.example.itemA::Item-0::#0", WindowID: 401, OwnerPID: 84362, Owner: "ItemA", BundleID: "com.example.itemA", Title: "Item-0", X: 1100, Width: 40, OnScreen: true, Zone: "visible"},
+			{ID: "itemB", IdentityKey: "com.example.itemB::Item-0::#0", WindowID: 402, OwnerPID: 84362, Owner: "ItemB", BundleID: "com.example.itemB", Title: "Item-0", X: 1160, Width: 40, OnScreen: true, Zone: "visible"},
+		},
+	}
+
+	b := newIceFakeBackend(snap)
+	movedATime := make(chan time.Time, 1)
+	b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+		for i := range s.Items {
+			if s.Items[i].WindowID == call.srcWID {
+				s.Items[i].X = s.SpacerX - 40
+				s.Items[i].Zone = "hidden"
+				if call.srcWID == 401 {
+					select {
+					case movedATime <- time.Now():
+					default:
+					}
+				}
+				return nil
+			}
+		}
+		return errors.New("not found")
+	}
+
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	// CRITICAL: Use a REAL non-zero cooldown (120ms) — do NOT zero out cooldown!
+	const realCooldown = 120 * time.Millisecond
+	p.SetUserMoveCooldownForTests(realCooldown)
+	p.SetIdleTimingForTests(0, 25*time.Millisecond, 25*time.Millisecond, 0, 50*time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	// Configure item A to be Hidden -> schedules 25ms reconcile debounce timer.
+	cfg := config.DefaultMenuBarConfig()
+	cfg.HiddenItems = []string{"com.example.itemA::Item-0::#0"}
+	raw, _ := json.Marshal(cfg)
+	if err := p.ApplyConfig(raw); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+
+	// Start manual Cmd+Drag of item B BEFORE item A's 25ms timer fires, and hold past 25ms
+	// so item A's original timer fires during systemDragActive!
+	time.Sleep(5 * time.Millisecond)
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag"})
+	time.Sleep(35 * time.Millisecond)
+	dragEndAt := time.Now()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag"})
+
+	// Wait WITHOUT sending any extra events: item A must NOT move before cooldown expires,
+	// and MUST automatically move shortly after the 120ms cooldown expires!
+	select {
+	case at := <-movedATime:
+		elapsed := at.Sub(dragEndAt)
+		if elapsed < realCooldown-15*time.Millisecond {
+			t.Fatalf("itemA moved too early during cooldown: elapsed=%v < cooldown=%v", elapsed, realCooldown)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("BUG REGRESSION (P1-5): pending reconcile for itemA was swallowed by manual drag / real cooldown")
+	}
+}
+
+// P1-6: Inline mode Option-click reveal -> normal-click collapse must reset alwaysHiddenCollapsed,
+// and leaving inline mode must also reset alwaysHiddenCollapsed.
+func TestInlineOptionClickThenNormalCollapseResetsAlwaysHidden(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted:    true,
+		SeparatorFound:          true,
+		SeparatorX:              994,
+		SeparatorOnScreen:       true,
+		SpacerFound:             true,
+		SpacerX:                 978,
+		SpacerOrderValid:        true,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        962,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     946,
+	}
+	b := newIceFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	cfg := config.DefaultMenuBarConfig()
+	cfg.ExpandMode = "inline"
+	cfg.AlwaysHiddenEnabled = true
+	cfg.Collapsed = true
+	raw, _ := json.Marshal(cfg)
+	_ = p.ApplyConfig(raw)
+
+	// 1. Option-click expands both Hidden and Always-Hidden.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle_always_hidden", Source: "option_click"})
+	st := p.Status()
+	if st.Collapsed || st.AlwaysHiddenCollapsed {
+		t.Fatalf("expected both expanded after option-click, got collapsed=%v ahCollapsed=%v", st.Collapsed, st.AlwaysHiddenCollapsed)
+	}
+
+	// 2. Normal click collapses main zone -> MUST ALSO reset AlwaysHiddenCollapsed=true!
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click"})
+	st = p.Status()
+	if !st.Collapsed || !st.AlwaysHiddenCollapsed {
+		t.Fatalf("BUG REGRESSION (P1-6): normal collapse must reset AlwaysHiddenCollapsed=true, got collapsed=%v ahCollapsed=%v", st.Collapsed, st.AlwaysHiddenCollapsed)
+	}
+
+	// 3. Next normal click must expand ONLY Hidden (AlwaysHiddenCollapsed must stay true!).
+	b.mu.Lock()
+	b.ctrlCalls = nil
+	b.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click"})
+	st = p.Status()
+	if st.Collapsed || !st.AlwaysHiddenCollapsed {
+		t.Fatalf("BUG REGRESSION (P1-6): normal expand exposed Always-Hidden; collapsed=%v ahCollapsed=%v", st.Collapsed, st.AlwaysHiddenCollapsed)
+	}
+	b.mu.Lock()
+	lastCtrl := b.ctrlCalls[len(b.ctrlCalls)-1]
+	b.mu.Unlock()
+	if lastCtrl.HiddenCollapsed || !lastCtrl.AlwaysHiddenCollapsed {
+		t.Fatalf("BUG REGRESSION (P1-6): native controller exposed Always-Hidden on normal click: %+v", lastCtrl)
+	}
+
+	// 4. Collapse again, then FIRST Option-click must immediately expand Always-Hidden!
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle", Source: "click"})
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle_always_hidden", Source: "option_click"})
+	if p.Status().AlwaysHiddenCollapsed {
+		t.Fatal("BUG REGRESSION (P1-6): first Option-click after normal collapse failed to expand Always-Hidden")
+	}
+
+	// 5. Switching away from inline mode (inline -> tuck_bar) must also reset AlwaysHiddenCollapsed=true.
+	cfg.ExpandMode = "tuck_bar"
+	raw, _ = json.Marshal(cfg)
+	_ = p.ApplyConfig(raw)
+	if !p.Status().AlwaysHiddenCollapsed {
+		t.Fatal("BUG REGRESSION (P1-6): switching away from inline mode must reset AlwaysHiddenCollapsed=true")
+	}
+}
+
+// P1-7: Both native Option-click and UI eye click share the same-section HideOnBlur debounce guard,
+// while cross-section clicks (Hidden -> Always-Hidden) still open cleanly.
+func TestTuckBarAlwaysHiddenBlurGuardSharesSectionAcrossOptionClickAndUI(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted:    true,
+		SeparatorFound:          true,
+		SeparatorX:              994,
+		SeparatorOnScreen:       true,
+		SpacerFound:             true,
+		SpacerX:                 978,
+		SpacerOrderValid:        true,
+		AlwaysHiddenSepFound:    true,
+		AlwaysHiddenSepX:        962,
+		AlwaysHiddenSpacerFound: true,
+		AlwaysHiddenSpacerX:     946,
+	}
+	b := newIceFakeBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetTuckBarBlurGuardForTests(80 * time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	// 1. Open Always-Hidden via Option-click -> HideOnBlur fires -> immediate Option-click stays closed.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle_always_hidden", Source: "option_click", AnchorX: 994, AnchorY: 32})
+	if !p.Status().TuckBar.Open || !p.Status().TuckBar.ShowAlwaysHidden {
+		t.Fatal("expected Always-Hidden Tuck Bar open")
+	}
+	p.NotifyTuckBarHiddenByBlur()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle_always_hidden", Source: "option_click", AnchorX: 994, AnchorY: 32})
+	if p.Status().TuckBar.Open {
+		t.Fatal("BUG REGRESSION (P1-7): second Option-click immediately after HideOnBlur reopened Always-Hidden panel")
+	}
+
+	// 2. Open Always-Hidden via UI eye -> HideOnBlur fires -> immediate UI eye click stays closed.
+	p.ToggleTuckBarSection(994, 32, 0, true, true)
+	if !p.Status().TuckBar.Open || !p.Status().TuckBar.ShowAlwaysHidden {
+		t.Fatal("expected Always-Hidden Tuck Bar open via UI eye")
+	}
+	p.NotifyTuckBarHiddenByBlur()
+	p.ToggleTuckBarSection(994, 32, 0, true, true)
+	if p.Status().TuckBar.Open {
+		t.Fatal("BUG REGRESSION (P1-7): UI eye click immediately after HideOnBlur reopened Always-Hidden panel")
+	}
+
+	// 3. Open normal Hidden -> HideOnBlur fires -> immediate Option-click (DIFFERENT section) MUST open Always-Hidden!
+	p.OpenTuckBar(994, 32, 0)
+	p.NotifyTuckBarHiddenByBlur()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "toggle_always_hidden", Source: "option_click", AnchorX: 994, AnchorY: 32})
+	if st := p.Status().TuckBar; !st.Open || !st.ShowAlwaysHidden {
+		t.Fatalf("expected cross-section Option-click after Hidden blur to open Always-Hidden, got open=%v showAH=%v", st.Open, st.ShowAlwaysHidden)
+	}
+}
+
+// P1-8: TriggerTuckBarItem must abort and NOT send ClickAt when waitForUserIdle times out.
+func TestTriggerTuckBarItemAbortsClickWhenUserIdleTimesOut(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		AccessibilityTrusted: true,
+		DisplayID:            1,
+		SeparatorFound:       true,
+		SeparatorWindowID:    15246,
+		SeparatorX:           994,
+		SeparatorWidth:       34,
+		SeparatorOnScreen:    true,
+		SpacerFound:          true,
+		SpacerWindowID:       15247,
+		SpacerX:              -4000,
+		SpacerWidth:          5000,
+		SpacerOrderValid:     true,
+		ScreenOriginX:        0,
+		ScreenWidth:          1728,
+		Items: []menubar.LiveMenuItem{
+			{ID: "tailscale", IdentityKey: "io.tailscale.ipn.macsys::Item-0::#0", WindowID: 174, OwnerPID: 84362, Owner: "Tailscale", X: -4100, Width: 38, Height: 33, OnScreen: false, Zone: "hidden"},
+		},
+	}
+
+	b := newIceFakeBackend(snap)
+	b.userIdleMs = 0 // User continuously active (never idle!)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+	p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetIdleTimingForTests(0, 0, 0, 50*time.Millisecond, 60*time.Millisecond)
+	if err := p.Activate(); err != nil {
+		t.Fatalf("Activate failed: %v", err)
+	}
+	defer p.Close()
+
+	err := p.TriggerTuckBarItem("io.tailscale.ipn.macsys::Item-0::#0")
+	if err == nil {
+		t.Fatal("BUG REGRESSION (P1-8): TriggerTuckBarItem must return error when waitForUserIdle times out")
+	}
+	b.mu.Lock()
+	clicks := len(b.clickCalls)
+	b.mu.Unlock()
+	if clicks != 0 {
+		t.Fatalf("BUG REGRESSION (P1-8): ClickAt must NOT be called after waitForUserIdle timeout, got %d clicks", clicks)
 	}
 }

@@ -3582,7 +3582,7 @@ int32_t tuck_menubar_cmd_drag_ex(int32_t from_x, int32_t from_y, int32_t to_x, i
             }
             usleep(8000);
         }
-        if (hasOrig) {
+        if (hasOrig && result != -10) {
             // Silently warp back before showing cursor so zero jump or spurious MouseMoved occurs.
             CGWarpMouseCursorPosition(origPt);
         }
@@ -4127,7 +4127,7 @@ int32_t tuck_menubar_move_window_anchored(
             }
         }
 
-        if (hasOrig) {
+        if (hasOrig && result != -10) {
             CGWarpMouseCursorPosition(origPt);
         }
         if (cursorHidden) {
@@ -4143,6 +4143,9 @@ int32_t tuck_menubar_move_window_anchored(
 int32_t tuck_menubar_click_at(int32_t x, int32_t y) {
     if (!AXIsProcessTrusted()) {
         return -1;
+    }
+    if (tuckAnyUserMouseButtonOrModifierActive()) {
+        return -10;
     }
     @autoreleasepool {
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
@@ -4169,6 +4172,13 @@ int32_t tuck_menubar_click_at(int32_t x, int32_t y) {
         CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
         CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
 
+        if (tuckAnyUserMouseButtonOrModifierActive()) {
+            CFRelease(down);
+            CFRelease(up);
+            result = -10;
+            goto cleanup;
+        }
+
         if (CGDisplayHideCursor(CGMainDisplayID()) == kCGErrorSuccess) {
             cursorHidden = YES;
         }
@@ -4186,7 +4196,7 @@ int32_t tuck_menubar_click_at(int32_t x, int32_t y) {
         CFRelease(up);
 
     cleanup:
-        if (hasOrig) {
+        if (hasOrig && result != -10) {
             CGWarpMouseCursorPosition(origPt);
         }
         if (mouseDissociated) {

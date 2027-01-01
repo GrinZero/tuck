@@ -537,6 +537,9 @@ func MenuBarClickAt(x, y int) error {
 		return fmt.Errorf("tuck_menubar_click_at symbol unavailable")
 	}
 	rc := fnMenuBarClickAt(int32(x), int32(y))
+	if rc == -10 {
+		return fmt.Errorf("user_intervened")
+	}
 	if rc != 0 {
 		return fmt.Errorf("click-at returned %d", rc)
 	}

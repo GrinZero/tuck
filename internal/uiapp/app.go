@@ -1335,19 +1335,22 @@ func (c *Controller) ToggleMenuBarCollapsed() {
 }
 
 // ToggleMenuBarAlwaysHiddenCollapsed toggles viewing the Always-Hidden 3rd section:
-// opens/closes the floating Tuck Bar on the Always-Hidden tab in tuck_bar mode, or
-// expands/collapses the native always_hidden_spacer in inline mode.
+// opens/closes the floating Tuck Bar on the Always-Hidden tab in tuck_bar mode (sharing the
+// same-section HideOnBlur debounce guard), or expands/collapses the native always_hidden_spacer
+// in inline mode.
 func (c *Controller) ToggleMenuBarAlwaysHiddenCollapsed() {
 	if c.menuBarPlugin == nil || !c.MenuBarConfig.Get().AlwaysHiddenEnabled {
 		return
 	}
 	st := c.menuBarPlugin.Status()
 	if c.MenuBarConfig.Get().ExpandMode == "tuck_bar" {
-		if st.TuckBar.Open && st.TuckBar.ShowAlwaysHidden {
-			c.CloseTuckBar()
-			return
+		c.mu.Lock()
+		tbPanel := c.tuckBarPanel
+		c.mu.Unlock()
+		if st.TuckBar.Open && tbPanel != nil && !tbPanel.Visible() {
+			c.menuBarPlugin.NotifyTuckBarHiddenByBlur()
 		}
-		c.menuBarPlugin.OpenTuckBarSection(st.SeparatorX, 32, 0, true)
+		c.menuBarPlugin.ToggleTuckBarSection(st.SeparatorX, 32, 0, true, true)
 		c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 		c.syncTuckBarPanel(c.MenuBarStatus.Get())
 		return
@@ -1392,9 +1395,9 @@ func (c *Controller) ToggleTuckBar() {
 	tbPanel := c.tuckBarPanel
 	c.mu.Unlock()
 	if st.TuckBar.Open && tbPanel != nil && !tbPanel.Visible() {
-		c.menuBarPlugin.CloseTuckBar()
+		c.menuBarPlugin.NotifyTuckBarHiddenByBlur()
 	}
-	c.menuBarPlugin.ToggleTuckBar(st.SeparatorX, 32, 0)
+	c.menuBarPlugin.ToggleTuckBarSection(st.SeparatorX, 32, 0, false, true)
 	c.MenuBarStatus.Set(c.menuBarPlugin.Status())
 	c.syncTuckBarPanel(c.MenuBarStatus.Get())
 }

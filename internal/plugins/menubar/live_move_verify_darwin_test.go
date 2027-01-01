@@ -5,9 +5,11 @@ package menubar_test
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +47,23 @@ func probeLiveSnapshot(t *testing.T) menubar.LiveSnapshot {
 		t.Fatalf("unmarshal live snapshot failed: %v", err)
 	}
 	return snap
+}
+
+func waitForSettledLiveMenuBar(t *testing.T, maxWait time.Duration) menubar.LiveSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(maxWait)
+	var snap menubar.LiveSnapshot
+	for {
+		snap = probeLiveSnapshot(t)
+		if snap.SeparatorFound && snap.SeparatorOnScreen &&
+			menubar.IsSpacerOrderValid(snap) && menubar.IsAlwaysHiddenOrderValid(snap) {
+			return snap
+		}
+		if time.Now().After(deadline) {
+			return snap
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 // TestLiveMacOS26ProbeDump prints the real menu bar geometry snapshot when TUCK_LIVE_PROBE_DUMP=1.
@@ -132,7 +151,7 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 		t.Skip("set TUCK_LIVE_MOVE_VERIFY=1 to execute live interactive menu bar move round-trip")
 	}
 	_, _ = sysbridge.MenuBarResolveAXJSON(800)
-	before := probeLiveSnapshot(t)
+	before := waitForSettledLiveMenuBar(t, 4*time.Second)
 	if !before.AccessibilityTrusted {
 		t.Fatal("Accessibility permission is required for live move test")
 	}
@@ -143,6 +162,15 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 		before.SeparatorWindowID, before.SeparatorOwnerPID, before.SeparatorX, before.SeparatorWidth, before.SeparatorOnScreen,
 		before.SpacerWindowID, before.SpacerOwnerPID, before.SpacerX, before.SpacerWidth, before.SpacerOnScreen, before.SpacerOrderValid,
 		before.AlwaysHiddenOrderValid, before.NotchLeftX, before.NotchRightX)
+	if !before.SeparatorOnScreen {
+		t.Fatalf("initial separator must be on-screen before round-trip: sepX=%d w=%d notch=[%d..%d]",
+			before.SeparatorX, before.SeparatorWidth, before.NotchLeftX, before.NotchRightX)
+	}
+	if !menubar.IsSpacerOrderValid(before) || !menubar.IsAlwaysHiddenOrderValid(before) {
+		t.Fatalf("initial control order must be valid before round-trip: spacerValid=%v ahValid=%v sepX=%d spacerX=%d ahSepX=%d ahSpacerX=%d",
+			menubar.IsSpacerOrderValid(before), menubar.IsAlwaysHiddenOrderValid(before),
+			before.SeparatorX, before.SpacerX, before.AlwaysHiddenSepX, before.AlwaysHiddenSpacerX)
+	}
 	if before.SeparatorOwnerPID <= 0 || before.SpacerOwnerPID <= 0 {
 		t.Fatalf("expected non-zero control owner PIDs: sepPID=%d spacerPID=%d", before.SeparatorOwnerPID, before.SpacerOwnerPID)
 	}
@@ -178,15 +206,17 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 		t.Fatal("no movable third-party visible menu bar item found for live round-trip")
 	}
 
-	// Track items we moved so defer ALWAYS restores them back to their original Visible positions.
+	// Track items we moved so defer ALWAYS restores them back to their original Visible positions
+	// and hard-fails the test if any item fails to restore or control anchors remain off-screen/inverted.
 	moved := make([]candidate, 0, len(cands))
 	defer func() {
+		var restoreErrs []string
 		for i := len(moved) - 1; i >= 0; i-- {
 			c := moved[i]
 			cur := probeLiveSnapshot(t)
 			curItem, ok, _ := menubar.ResolveTargetIdentity(cur.Items, c.item.StableKey(), c.item.WindowID, c.item.BundleID, c.item.Title, c.item.Disambiguator)
 			if !ok {
-				t.Logf("RESTORE skip: item %q (wid=%d) not found", c.item.Owner, c.item.WindowID)
+				restoreErrs = append(restoreErrs, fmt.Sprintf("restore target %q (wid=%d) not found", c.item.Owner, c.item.WindowID))
 				continue
 			}
 			restoreIntent := menubar.MoveIntent{
@@ -200,7 +230,7 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 			}
 			plan, err := menubar.ComputeWindowMovePlan(curItem, restoreIntent, cur)
 			if err != nil {
-				t.Errorf("RESTORE plan for %q failed: %v", curItem.Owner, err)
+				restoreErrs = append(restoreErrs, fmt.Sprintf("restore plan for %q failed: %v", curItem.Owner, err))
 				continue
 			}
 			var moveErr error
@@ -212,7 +242,7 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 				time.Sleep(250 * time.Millisecond)
 			}
 			if moveErr != nil {
-				t.Errorf("RESTORE move for %q failed: %v", curItem.Owner, moveErr)
+				restoreErrs = append(restoreErrs, fmt.Sprintf("restore move for %q failed: %v", curItem.Owner, moveErr))
 				continue
 			}
 			time.Sleep(150 * time.Millisecond)
@@ -220,8 +250,41 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 			restoredItem, verified, msg := menubar.VerifyMoveResult(curItem, restoreIntent, cur, afterRestore)
 			t.Logf("RESTORE %q (wid=%d): verified=%v msg=%q newX=%d zone=%s",
 				curItem.Owner, curItem.WindowID, verified, msg, restoredItem.X, restoredItem.Zone)
+			if !verified {
+				restoreErrs = append(restoreErrs, fmt.Sprintf("restore verify for %q failed: %s", curItem.Owner, msg))
+			}
 		}
+
+		// Wait for macOS 26's transient purple screencapture privacy pill (~48pt) to clear
+		// before asserting final settled separator visibility & capturing 04-menubar-restored.png.
+		afterAll := waitForSettledLiveMenuBar(t, 15*time.Second)
+		t.Logf("AFTER_RESTORE: sep(wid=%d x=%d w=%d on=%v) spacer(wid=%d x=%d w=%d valid=%v) ahValid=%v notch=[%d..%d]",
+			afterAll.SeparatorWindowID, afterAll.SeparatorX, afterAll.SeparatorWidth, afterAll.SeparatorOnScreen,
+			afterAll.SpacerWindowID, afterAll.SpacerX, afterAll.SpacerWidth, menubar.IsSpacerOrderValid(afterAll),
+			menubar.IsAlwaysHiddenOrderValid(afterAll), afterAll.NotchLeftX, afterAll.NotchRightX)
 		maybeCaptureMenuBar(t, "04-menubar-restored.png")
+
+		if len(restoreErrs) > 0 {
+			t.Fatalf("live restore failed: %s", strings.Join(restoreErrs, "; "))
+		}
+		if !afterAll.SeparatorFound || !afterAll.SeparatorOnScreen {
+			t.Fatalf("post-restore separator missing or off-screen: found=%v onScreen=%v sepX=%d w=%d notch=[%d..%d]",
+				afterAll.SeparatorFound, afterAll.SeparatorOnScreen, afterAll.SeparatorX, afterAll.SeparatorWidth, afterAll.NotchLeftX, afterAll.NotchRightX)
+		}
+		if !menubar.IsSpacerOrderValid(afterAll) || !menubar.IsAlwaysHiddenOrderValid(afterAll) {
+			t.Fatalf("post-restore control order invalid: spacerValid=%v ahValid=%v sepX=%d spacerX=%d ahSepX=%d ahSpacerX=%d",
+				menubar.IsSpacerOrderValid(afterAll), menubar.IsAlwaysHiddenOrderValid(afterAll),
+				afterAll.SeparatorX, afterAll.SpacerX, afterAll.AlwaysHiddenSepX, afterAll.AlwaysHiddenSpacerX)
+		}
+		for _, c := range moved {
+			it, ok, _ := menubar.ResolveTargetIdentity(afterAll.Items, c.item.StableKey(), c.item.WindowID, c.item.BundleID, c.item.Title, c.item.Disambiguator)
+			if !ok {
+				t.Fatalf("post-restore item %q (wid=%d) missing from final snapshot", c.item.Owner, c.item.WindowID)
+			}
+			if it.Zone != string(menubar.SectionVisible) {
+				t.Fatalf("post-restore item %q expected zone=visible, got %q (x=%d)", c.item.Owner, it.Zone, it.X)
+			}
+		}
 	}()
 
 	// Execute consecutive moves from Visible -> Hidden!
