@@ -21,6 +21,20 @@ import (
 // can deterministically reject stale enable calls without blocking newly created plugins.
 var globalControllerGen atomic.Uint64
 
+const (
+	maxReconcileItemFailures = 3
+	maxReconcileIdleDefers   = 12
+	maxReconcileDiagEntries  = 40
+)
+
+type reconcileItemState struct {
+	targetSection Section
+	completed     bool
+	failures      int
+	lastError     string
+	dividerIssue  bool
+}
+
 // Plugin implements Tuck's single-coordinator, three-zone macOS top menu bar organizer
 // with conflict read-only protection, Tuck Bar floating reveal, and verified physical reordering.
 type Plugin struct {
@@ -90,11 +104,16 @@ type Plugin struct {
 	tuckBarBlurGuard      time.Duration
 
 	// Single-flight async coordination & saved-config auto-reconciliation.
-	geomInFlight       bool
-	axInFlight         bool
-	iconInFlight       bool
-	reconcileInFlight  bool
-	reconcileAttempted map[string]Section
+	geomInFlight        bool
+	axInFlight          bool
+	axPendingGen        uint64
+	iconInFlight        bool
+	reconcileInFlight   bool
+	reconcileItems      map[string]reconcileItemState
+	reconcileDiag       []string
+	lastUnmatchedLogSig string
+	sysDragBeforeSnap   LiveSnapshot
+	hasSysDragBefore    bool
 
 	onStatusChange func(Status)
 	onConfigChange func(config.MenuBarConfig)
@@ -155,7 +174,38 @@ func NewWithBackend(callbacks plugin.HostCallbacks, enableNativeItems bool, back
 		alwaysHiddenCollapsed: true,
 		trayVisible:           true,
 		tuckBarBlurGuard:      180 * time.Millisecond,
-		reconcileAttempted:    make(map[string]Section),
+		reconcileItems:        make(map[string]reconcileItemState),
+	}
+}
+
+func (p *Plugin) recordDiagLocked(level, msg string) func() {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return nil
+	}
+	entry := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg)
+	next := make([]string, 0, min(len(p.reconcileDiag)+1, maxReconcileDiagEntries))
+	next = append(next, entry)
+	for i := 0; i < len(p.reconcileDiag) && len(next) < maxReconcileDiagEntries; i++ {
+		next = append(next, p.reconcileDiag[i])
+	}
+	p.reconcileDiag = next
+	cb := p.callbacks.OnLog
+	if cb == nil {
+		return nil
+	}
+	lvl := level
+	if lvl == "" {
+		lvl = "info"
+	}
+	return func() {
+		cb(brand.MenuBarPluginID, lvl, msg)
+	}
+}
+
+func (p *Plugin) emitDiag(emit func()) {
+	if emit != nil {
+		emit()
 	}
 }
 
@@ -336,6 +386,9 @@ func (p *Plugin) Activate() error {
 	if stillValid && !readOnly && !cfg.Collapsed && cfg.AutoCollapse && cfg.ExpandMode == "inline" {
 		p.scheduleAutoCollapse(cfg.AutoCollapseSec)
 	}
+	if stillValid && !readOnly && enableNative {
+		p.maybeScheduleReconcile("activate")
+	}
 	p.resolveAXAsync(gen)
 	p.maybeCaptureIconsAsync(gen)
 	return nil
@@ -514,10 +567,13 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	prev := p.cfg.Clone()
 	p.cfg = next.Clone()
 	settleInterval := p.settleInterval
-	if !slices.Equal(prev.HiddenItems, next.HiddenItems) ||
+	if !slices.Equal(prev.AlwaysVisible, next.AlwaysVisible) ||
+		!slices.Equal(prev.HiddenItems, next.HiddenItems) ||
 		!slices.Equal(prev.AlwaysHiddenItems, next.AlwaysHiddenItems) ||
 		prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
-		p.reconcileAttempted = make(map[string]Section)
+		p.reconcileItems = make(map[string]reconcileItemState)
+		p.reconcileDefers = 0
+		p.lastUnmatchedLogSig = ""
 	}
 	active := p.state == plugin.StateActive && next.Enabled
 	enableNative := p.enableNativeItems && !p.deferNativeStart
@@ -579,7 +635,8 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 		p.scheduleAutoCollapse(next.AutoCollapseSec)
 	}
 	if active && !readOnly && enableNative &&
-		(!slices.Equal(prev.HiddenItems, next.HiddenItems) ||
+		(!slices.Equal(prev.AlwaysVisible, next.AlwaysVisible) ||
+			!slices.Equal(prev.HiddenItems, next.HiddenItems) ||
 			!slices.Equal(prev.AlwaysHiddenItems, next.AlwaysHiddenItems) ||
 			prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled) {
 		p.maybeScheduleReconcile("config_update")
@@ -878,6 +935,15 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		p.systemDragActive = true
 		p.tuckBar.Open = false
 		p.cancelAutoCollapseLocked()
+		p.cancelReconcileTimerLocked()
+		if p.hasGeometry && p.lastSnap.SeparatorFound {
+			beforeSnap := cloneLiveSnapshot(p.lastSnap)
+			beforeSnap.Items = cloneLiveItems(p.liveItems)
+			p.sysDragBeforeSnap = beforeSnap
+			p.hasSysDragBefore = true
+		} else {
+			p.hasSysDragBefore = false
+		}
 		p.generation++
 		nextGen := p.generation
 		listener := p.onStatusChange
@@ -887,6 +953,13 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 	case "sys_drag_end":
 		p.mu.Lock()
 		p.systemDragActive = false
+		beforeSnap := cloneLiveSnapshot(p.sysDragBeforeSnap)
+		hasBefore := p.hasSysDragBefore
+		p.hasSysDragBefore = false
+		p.sysDragBeforeSnap = LiveSnapshot{}
+		if p.userMoveCooldown > 0 {
+			p.userMoveCooldownUntil = time.Now().Add(p.userMoveCooldown)
+		}
 		p.generation++
 		nextGen := p.generation
 		settleInterval := p.settleInterval
@@ -898,11 +971,83 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 				time.Sleep(settleInterval * 2)
 			}
 			p.RefreshGeometry(nextGen)
+			if hasBefore {
+				p.persistSystemDragChanges(beforeSnap)
+			}
 		})
 		p.notifyStatus(listener)
 	case "layout_changed":
 		p.RefreshGeometry(gen)
+		p.mu.Lock()
+		if p.hasGeometry && (!p.lastSnap.SpacerFound || p.lastSnap.SpacerOrderValid) {
+			for k, st := range p.reconcileItems {
+				if st.dividerIssue {
+					st.failures = 0
+					st.dividerIssue = false
+					p.reconcileItems[k] = st
+				}
+			}
+		}
+		p.reconcileDefers = 0
+		shouldRetry := p.hasPendingReconcileWorkLocked()
+		p.mu.Unlock()
+		if shouldRetry {
+			p.maybeScheduleReconcile("layout_changed")
+		}
 	}
+}
+
+func (p *Plugin) persistSystemDragChanges(beforeSnap LiveSnapshot) {
+	p.mu.Lock()
+	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict || !p.hasGeometry {
+		p.mu.Unlock()
+		return
+	}
+	afterSnap := cloneLiveSnapshot(p.lastSnap)
+	afterSnap.Items = cloneLiveItems(p.liveItems)
+	nextCfg, changes, skipped := SyncSystemDragChangesToConfig(p.cfg, beforeSnap, afterSnap)
+	var emits []func()
+	for _, msg := range skipped {
+		if fn := p.recordDiagLocked("warn", msg); fn != nil {
+			emits = append(emits, fn)
+		}
+	}
+	if len(changes) == 0 {
+		statusListener := p.onStatusChange
+		p.mu.Unlock()
+		for _, fn := range emits {
+			p.emitDiag(fn)
+		}
+		if len(skipped) > 0 {
+			p.notifyStatus(statusListener)
+		}
+		return
+	}
+	p.cfg = nextCfg.Clone()
+	for _, ch := range changes {
+		p.reconcileItems[ch.ItemKey] = reconcileItemState{
+			targetSection: ch.ToSection,
+			completed:     true,
+		}
+		if fn := p.recordDiagLocked("info", fmt.Sprintf("系统拖动已保存：「%s」%s → %s", ch.Owner, SectionLabel(ch.FromSection), SectionLabel(ch.ToSection))); fn != nil {
+			emits = append(emits, fn)
+		}
+	}
+	if len(changes) == 1 {
+		p.lastActionNote = fmt.Sprintf("已保存系统拖动：「%s」移至%s", changes[0].Owner, SectionLabel(changes[0].ToSection))
+	} else {
+		p.lastActionNote = fmt.Sprintf("已保存 %d 个顶栏图标的系统拖动分区变更", len(changes))
+	}
+	cfgCopy := p.cfg.Clone()
+	cfgListener := p.onConfigChange
+	statusListener := p.onStatusChange
+	p.mu.Unlock()
+
+	for _, fn := range emits {
+		p.emitDiag(fn)
+	}
+	p.notifyConfig(cfgListener, cfgCopy)
+	p.notifyStatus(statusListener)
 }
 
 // =========================================================================
@@ -961,7 +1106,9 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	axJustGranted := !prevAXTrusted && snap.AccessibilityTrusted
 	screenJustGranted := !prevScreenCap && snap.ScreenCaptureAccess
 	if axJustGranted {
-		p.reconcileAttempted = make(map[string]Section)
+		p.reconcileItems = make(map[string]reconcileItemState)
+		p.reconcileDefers = 0
+		p.lastUnmatchedLogSig = ""
 		if strings.Contains(p.lastError, "辅助功能") {
 			p.lastError = ""
 		}
@@ -979,9 +1126,13 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	}
 
 	// Merge cached AX identities and cached icons onto freshly discovered items.
+	var axUpdatedIndices []int
 	for i := range snap.Items {
 		wid := snap.Items[i].WindowID
 		if ax, ok := p.axCache[wid]; ok {
+			prevBundle := snap.Items[i].BundleID
+			prevApp := snap.Items[i].AppName
+			prevOwner := snap.Items[i].Owner
 			if snap.Items[i].BundleID == "" {
 				snap.Items[i].BundleID = ax.BundleID
 			}
@@ -994,6 +1145,10 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 			if ax.AppName != "" && ax.AppName != "Control Center" && (snap.Items[i].Owner == "" || snap.Items[i].Owner == "Control Center") {
 				snap.Items[i].Owner = ax.AppName
 			}
+			if snap.Items[i].BundleID != prevBundle || snap.Items[i].AppName != prevApp || snap.Items[i].Owner != prevOwner ||
+				(IsUnstablePositionalKey(snap.Items[i].IdentityKey) && HasStableConfigIdentity(snap.Items[i])) {
+				axUpdatedIndices = append(axUpdatedIndices, i)
+			}
 		}
 		if len(snap.Items[i].PNGData) == 0 {
 			if ic, ok := p.iconCache[wid]; ok && len(ic.PNGData) > 0 {
@@ -1002,6 +1157,9 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 				snap.Items[i].PixelSource = ic.Source
 			}
 		}
+	}
+	if len(axUpdatedIndices) > 0 {
+		RecomputeIdentityKeysAfterAX(snap.Items, axUpdatedIndices)
 	}
 
 	p.rawItems = cloneLiveItems(snap.Items)
@@ -1019,7 +1177,7 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	}
 
 	listener := p.onStatusChange
-	shouldReconcile := axJustGranted || (snap.AccessibilityTrusted && p.hasPendingUnattemptedReconcileLocked())
+	shouldReconcile := axJustGranted || (snap.AccessibilityTrusted && p.hasPendingReconcileWorkLocked())
 	curGen := p.generation
 	p.mu.Unlock()
 
@@ -1088,11 +1246,19 @@ func (p *Plugin) RefreshLiveItems() []LiveMenuItem {
 
 func (p *Plugin) resolveAXAsync(gen uint64) {
 	p.mu.Lock()
-	if p.axInFlight || p.state == plugin.StateDeactivated {
+	if p.closed || p.state == plugin.StateDeactivated {
+		p.mu.Unlock()
+		return
+	}
+	if p.axInFlight {
+		if gen >= p.axPendingGen {
+			p.axPendingGen = gen
+		}
 		p.mu.Unlock()
 		return
 	}
 	p.axInFlight = true
+	p.axPendingGen = 0
 	timeoutMs := p.axTimeoutMs
 	p.mu.Unlock()
 
@@ -1100,7 +1266,16 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		defer func() {
 			p.mu.Lock()
 			p.axInFlight = false
+			nextGen := p.axPendingGen
+			p.axPendingGen = 0
+			shouldRerun := !p.closed && p.state != plugin.StateDeactivated && nextGen != 0
+			if shouldRerun && p.generation > nextGen {
+				nextGen = p.generation
+			}
 			p.mu.Unlock()
+			if shouldRerun {
+				p.resolveAXAsync(nextGen)
+			}
 		}()
 		t0 := time.Now()
 		identities, err := p.backend.ResolveAXIdentities(timeoutMs)
@@ -1120,11 +1295,13 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		if len(p.rawItems) == 0 && len(p.liveItems) > 0 {
 			p.rawItems = cloneLiveItems(p.liveItems)
 		}
+		var axUpdatedIndices []int
 		for i := range p.rawItems {
 			wid := p.rawItems[i].WindowID
 			if ax, ok := identities[wid]; ok {
 				prevBundle := p.rawItems[i].BundleID
 				prevApp := p.rawItems[i].AppName
+				prevOwner := p.rawItems[i].Owner
 				if ax.BundleID != "" {
 					p.rawItems[i].BundleID = ax.BundleID
 				}
@@ -1137,6 +1314,10 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 				if strings.TrimSpace(ax.Title) != "" {
 					p.rawItems[i].Badge = strings.TrimSpace(ax.Title)
 				}
+				if p.rawItems[i].BundleID != prevBundle || p.rawItems[i].AppName != prevApp || p.rawItems[i].Owner != prevOwner ||
+					(IsUnstablePositionalKey(p.rawItems[i].IdentityKey) && HasStableConfigIdentity(p.rawItems[i])) {
+					axUpdatedIndices = append(axUpdatedIndices, i)
+				}
 				identityImproved := (prevBundle == "" || strings.EqualFold(prevBundle, "com.apple.controlcenter")) &&
 					ax.BundleID != "" && !strings.EqualFold(ax.BundleID, "com.apple.controlcenter") ||
 					(prevApp == "" || strings.EqualFold(prevApp, "Control Center")) &&
@@ -1148,13 +1329,16 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 				}
 			}
 		}
+		if len(axUpdatedIndices) > 0 {
+			RecomputeIdentityKeysAfterAX(p.rawItems, axUpdatedIndices)
+		}
 		p.liveItems = FilterPhantomMenuItems(p.rawItems, p.lastSnap, p.emptyOnScreenWIDs)
 		p.lastSnap.Items = cloneLiveItems(p.liveItems)
 		if p.tuckBar.Open {
 			p.tuckBar.Items = p.collectTuckBarItemsLocked()
 		}
 		p.metrics.LastAXResolveMs = time.Since(t0).Milliseconds()
-		shouldReconcile := p.hasPendingUnattemptedReconcileLocked()
+		shouldReconcile := p.hasPendingReconcileWorkLocked()
 		listener := p.onStatusChange
 		p.mu.Unlock()
 		if needIconRefresh {
@@ -1403,7 +1587,9 @@ func (p *Plugin) NotifyAccessibilityGranted() {
 		p.mu.Unlock()
 		return
 	}
-	p.reconcileAttempted = make(map[string]Section)
+	p.reconcileItems = make(map[string]reconcileItemState)
+	p.reconcileDefers = 0
+	p.lastUnmatchedLogSig = ""
 	if strings.Contains(p.lastError, "辅助功能") {
 		p.lastError = ""
 	}
@@ -1444,16 +1630,28 @@ func (p *Plugin) cancelReconcileTimerLocked() {
 	}
 }
 
-func (p *Plugin) pendingReconcileIntentsLocked() []MoveIntent {
-	if !p.hasGeometry || len(p.liveItems) == 0 {
-		return nil
+func (p *Plugin) pendingReconcilePlanLocked() ReconcilePlan {
+	if !p.hasGeometry {
+		return ReconcilePlan{}
 	}
 	snap := p.lastSnap
 	snap.Items = p.liveItems
-	return PlanConfigReconciliation(p.cfg, snap)
+	return AnalyzeConfigReconciliation(p.cfg, snap)
 }
 
-func (p *Plugin) hasPendingUnattemptedReconcileLocked() bool {
+func (p *Plugin) pendingReconcileIntentsLocked() []MoveIntent {
+	return p.pendingReconcilePlanLocked().Intents
+}
+
+func (p *Plugin) canAttemptReconcileItemLocked(intent MoveIntent) bool {
+	st, ok := p.reconcileItems[intent.ItemKey]
+	if !ok || st.targetSection != intent.TargetSection {
+		return true
+	}
+	return st.failures < maxReconcileItemFailures
+}
+
+func (p *Plugin) hasPendingReconcileWorkLocked() bool {
 	if p.state != plugin.StateActive || !p.cfg.Enabled || !p.enableNativeItems || !p.nativeActive ||
 		p.readOnlyConflict || p.systemDragActive || p.uiDragActive || p.moveInFlight {
 		return false
@@ -1465,10 +1663,12 @@ func (p *Plugin) hasPendingUnattemptedReconcileLocked() bool {
 		return false
 	}
 	if p.lastSnap.SpacerFound && !p.lastSnap.SpacerOrderValid {
-		return false
+		if _, hasOvr := p.backend.(MoveOverrideBackend); !hasOvr {
+			return false
+		}
 	}
 	for _, intent := range p.pendingReconcileIntentsLocked() {
-		if prev, tried := p.reconcileAttempted[intent.ItemKey]; !tried || prev != intent.TargetSection {
+		if p.canAttemptReconcileItemLocked(intent) {
 			return true
 		}
 	}
@@ -1477,12 +1677,11 @@ func (p *Plugin) hasPendingUnattemptedReconcileLocked() bool {
 
 func (p *Plugin) maybeScheduleReconcile(reason string) {
 	p.mu.Lock()
-	if p.reconcileInFlight || !p.hasPendingUnattemptedReconcileLocked() {
+	if p.reconcileInFlight || !p.hasPendingReconcileWorkLocked() {
 		p.mu.Unlock()
 		return
 	}
 	delay := p.reconcileDebounce
-	p.reconcileDefers = 0
 	p.cancelReconcileTimerLocked()
 	rGen := p.reconcileGen
 	if delay <= 0 {
@@ -1511,14 +1710,16 @@ func (p *Plugin) maybeScheduleReconcile(reason string) {
 	p.mu.Unlock()
 }
 
-func (p *Plugin) scheduleDeferredReconcileLocked(reason string) {
-	if p.reconcileDefer <= 0 || p.reconcileDefers >= 3 {
-		return
+func (p *Plugin) scheduleDeferredReconcileLocked(reason string) bool {
+	if p.reconcileDefer <= 0 || p.reconcileDefers >= maxReconcileIdleDefers {
+		return false
 	}
 	p.reconcileDefers++
+	attempt := p.reconcileDefers
 	p.cancelReconcileTimerLocked()
 	rGen := p.reconcileGen
-	delay := p.reconcileDefer
+	mult := min(attempt, 4)
+	delay := p.reconcileDefer * time.Duration(mult)
 	p.reconcileTimer = time.AfterFunc(delay, func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1535,15 +1736,67 @@ func (p *Plugin) scheduleDeferredReconcileLocked(reason string) {
 			p.ReconcileSavedZones(reason + "_deferred")
 		}
 	})
+	return true
 }
 
-// ReconcileSavedZones physically moves live icons that match saved HiddenItems / AlwaysHiddenItems
-// preferences into their configured zones ONLY when Accessibility & native control are ready,
-// the user is NOT dragging in UI or menu bar, and hardware input has been idle for >= reconcileIdleMin.
-// Returns the number of items successfully moved and verified.
+func isTransientUserInterruptErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "手动移动了鼠标") ||
+		strings.Contains(msg, "正在操作鼠标") ||
+		strings.Contains(msg, "正在拖拽顶栏图标")
+}
+
+func isDividerOrTransientLayoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "顺序异常") ||
+		strings.Contains(msg, "稳定超时") ||
+		strings.Contains(msg, "尚未就绪") ||
+		strings.Contains(msg, "未找到隐藏区控制锚点") ||
+		strings.Contains(msg, "未找到始终隐藏区控制锚点")
+}
+
+func (p *Plugin) logUnmatchedLocked(unmatched []UnmatchedConfigItem) func() {
+	if len(unmatched) == 0 {
+		p.lastUnmatchedLogSig = ""
+		return nil
+	}
+	parts := make([]string, 0, len(unmatched))
+	for _, u := range unmatched {
+		reasonLabel := "当前未运行或未在顶栏出现"
+		if u.Reason == "unstable_positional_key" {
+			reasonLabel = "易变系统占位键（已跳过）"
+		}
+		parts = append(parts, fmt.Sprintf("%s(%s:%s)", u.Key, SectionLabel(u.Section), reasonLabel))
+	}
+	sig := strings.Join(parts, "; ")
+	if sig == p.lastUnmatchedLogSig {
+		return nil
+	}
+	p.lastUnmatchedLogSig = sig
+	return p.recordDiagLocked("warn", fmt.Sprintf("重启恢复未匹配项（%d 个）：%s", len(unmatched), sig))
+}
+
+// ReconcileSavedZones physically moves live icons that match saved AlwaysVisible / HiddenItems /
+// AlwaysHiddenItems preferences into their configured zones and target order ONLY when Accessibility
+// & native control are ready, the user is NOT dragging, and hardware input has been idle for >= reconcileIdleMin.
+// Items are marked completed ONLY after verified physical movement; transient failures use bounded retries
+// and NEVER mutate or overwrite the user's saved config.json ordering.
 func (p *Plugin) ReconcileSavedZones(reason string) int {
 	p.mu.Lock()
-	if p.reconcileInFlight || !p.hasPendingUnattemptedReconcileLocked() {
+	if p.reconcileInFlight || !p.hasPendingReconcileWorkLocked() {
+		if p.hasGeometry && p.state == plugin.StateActive && p.cfg.Enabled {
+			plan := p.pendingReconcilePlanLocked()
+			emit := p.logUnmatchedLocked(plan.Unmatched)
+			p.mu.Unlock()
+			p.emitDiag(emit)
+			return 0
+		}
 		p.mu.Unlock()
 		return 0
 	}
@@ -1554,30 +1807,29 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 	// scrolling, clicking, holding a modifier key, or typing!
 	if idleMin > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < idleMin {
 		p.mu.Lock()
-		if p.hasPendingUnattemptedReconcileLocked() && !p.reconcileInFlight {
-			p.scheduleDeferredReconcileLocked(reason)
+		var emit func()
+		if p.hasPendingReconcileWorkLocked() && !p.reconcileInFlight {
+			if p.scheduleDeferredReconcileLocked(reason) {
+				emit = p.recordDiagLocked("info", fmt.Sprintf("暂缓自动恢复（%s）：用户正在操作鼠标/键盘，第 %d/%d 次延后重试", reason, p.reconcileDefers, maxReconcileIdleDefers))
+			}
 		}
 		p.mu.Unlock()
+		p.emitDiag(emit)
 		return 0
 	}
 
 	p.mu.Lock()
-	if p.reconcileInFlight || !p.hasPendingUnattemptedReconcileLocked() {
+	if p.reconcileInFlight || !p.hasPendingReconcileWorkLocked() {
 		p.mu.Unlock()
 		return 0
 	}
 	p.reconcileInFlight = true
-	p.reconcileDefers = 0
-	intents := p.pendingReconcileIntentsLocked()
-	toRun := make([]MoveIntent, 0, len(intents))
-	for _, intent := range intents {
-		if prev, tried := p.reconcileAttempted[intent.ItemKey]; tried && prev == intent.TargetSection {
-			continue
-		}
-		p.reconcileAttempted[intent.ItemKey] = intent.TargetSection
-		toRun = append(toRun, intent)
-	}
+	initialPlan := p.pendingReconcilePlanLocked()
+	emitUnmatched := p.logUnmatchedLocked(initialPlan.Unmatched)
+	emitStart := p.recordDiagLocked("info", fmt.Sprintf("开始自动恢复（%s）：待恢复 %d 项，未匹配 %d 项", reason, len(initialPlan.Intents), len(initialPlan.Unmatched)))
 	p.mu.Unlock()
+	p.emitDiag(emitUnmatched)
+	p.emitDiag(emitStart)
 
 	defer func() {
 		p.mu.Lock()
@@ -1585,48 +1837,124 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 		p.mu.Unlock()
 	}()
 
-	if len(toRun) == 0 {
+	if len(initialPlan.Intents) == 0 {
 		return 0
 	}
 
 	moved := 0
-	for idx, intent := range toRun {
+	maxSteps := max(len(initialPlan.Intents)*2, 12)
+	needBoundedRetry := false
+	userDeferred := false
+	attemptedInPass := make(map[string]bool, len(initialPlan.Intents))
+
+	for step := 0; step < maxSteps; step++ {
 		p.mu.Lock()
 		stillReady := p.state == plugin.StateActive && p.cfg.Enabled && p.enableNativeItems && p.nativeActive &&
 			!p.readOnlyConflict && !p.systemDragActive && !p.uiDragActive && p.lastSnap.AccessibilityTrusted
 		idleMinNow := p.reconcileIdleMin
-		p.mu.Unlock()
-		if !stillReady {
-			break
-		}
-		// Re-verify user idle before EVERY item so we yield immediately if user touches mouse/keyboard!
-		if idleMinNow > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < idleMinNow {
-			p.mu.Lock()
-			for _, rem := range toRun[idx:] {
-				delete(p.reconcileAttempted, rem.ItemKey)
-			}
-			p.scheduleDeferredReconcileLocked(reason)
-			p.mu.Unlock()
-			break
-		}
-		_, err := p.ExecuteMoveIntent(intent)
-		if err != nil {
-			if strings.Contains(err.Error(), "手动移动了鼠标") ||
-				strings.Contains(err.Error(), "正在操作鼠标") ||
-				strings.Contains(err.Error(), "辅助功能") ||
-				strings.Contains(err.Error(), "只读保护") {
+		var nextIntent MoveIntent
+		hasNext := false
+		var ownerName string
+		if stillReady {
+			plan := p.pendingReconcilePlanLocked()
+			for _, intent := range plan.Intents {
+				if attemptedInPass[intent.ItemKey] {
+					continue
+				}
+				if !p.canAttemptReconcileItemLocked(intent) {
+					continue
+				}
+				nextIntent = intent
+				hasNext = true
+				if it, ok, _ := ResolveTargetIdentity(p.liveItems, intent.ItemKey, intent.WindowID, "", "", ""); ok && it.Owner != "" {
+					ownerName = it.Owner
+				} else {
+					ownerName = intent.ItemKey
+				}
 				break
 			}
+		}
+		p.mu.Unlock()
+		if !stillReady || !hasNext {
+			break
+		}
+
+		// Re-verify user idle before EVERY item so we yield immediately if user touches mouse/keyboard!
+		if idleMinNow > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < idleMinNow {
+			userDeferred = true
+			break
+		}
+
+		attemptedInPass[nextIntent.ItemKey] = true
+		_, err := p.ExecuteMoveIntent(nextIntent)
+		if err != nil {
+			if isTransientUserInterruptErr(err) {
+				userDeferred = true
+				p.mu.Lock()
+				emit := p.recordDiagLocked("info", fmt.Sprintf("自动恢复让位：「%s」因用户正在操作鼠标暂缓", ownerName))
+				p.mu.Unlock()
+				p.emitDiag(emit)
+				break
+			}
+			if strings.Contains(err.Error(), "辅助功能") || strings.Contains(err.Error(), "只读保护") {
+				p.mu.Lock()
+				emit := p.recordDiagLocked("warn", fmt.Sprintf("自动恢复中止：%s", err.Error()))
+				p.mu.Unlock()
+				p.emitDiag(emit)
+				break
+			}
+			p.mu.Lock()
+			st := p.reconcileItems[nextIntent.ItemKey]
+			if st.targetSection != nextIntent.TargetSection {
+				st = reconcileItemState{targetSection: nextIntent.TargetSection}
+			}
+			st.completed = false
+			st.failures++
+			st.lastError = err.Error()
+			st.dividerIssue = isDividerOrTransientLayoutErr(err)
+			p.reconcileItems[nextIntent.ItemKey] = st
+			if st.failures < maxReconcileItemFailures {
+				needBoundedRetry = true
+			}
+			emit := p.recordDiagLocked("warn", fmt.Sprintf("恢复失败（第 %d/%d 次）：「%s」→ %s：%s", st.failures, maxReconcileItemFailures, ownerName, SectionLabel(nextIntent.TargetSection), err.Error()))
+			p.mu.Unlock()
+			p.emitDiag(emit)
 			continue
 		}
+
 		moved++
+		p.mu.Lock()
+		p.reconcileItems[nextIntent.ItemKey] = reconcileItemState{
+			targetSection: nextIntent.TargetSection,
+			completed:     true,
+			failures:      0,
+			lastError:     "",
+			dividerIssue:  false,
+		}
+		p.reconcileDefers = 0
+		emit := p.recordDiagLocked("info", fmt.Sprintf("恢复成功：「%s」→ %s", ownerName, SectionLabel(nextIntent.TargetSection)))
+		p.mu.Unlock()
+		p.emitDiag(emit)
 	}
 
+	p.mu.Lock()
+	var emitSummary func()
+	if userDeferred || needBoundedRetry {
+		if p.hasPendingReconcileWorkLocked() {
+			if p.scheduleDeferredReconcileLocked(reason) {
+				emitSummary = p.recordDiagLocked("info", fmt.Sprintf("尚有未完成恢复项，已安排第 %d/%d 次有界延迟重试", p.reconcileDefers, maxReconcileIdleDefers))
+			}
+		}
+	} else if moved > 0 {
+		p.reconcileDefers = 0
+	}
 	if moved > 0 {
-		p.mu.Lock()
-		p.lastActionNote = fmt.Sprintf("已按保存配置自动收纳 %d 个顶栏图标", moved)
-		listener := p.onStatusChange
-		p.mu.Unlock()
+		p.lastActionNote = fmt.Sprintf("已按保存配置自动恢复 %d 个顶栏图标", moved)
+	}
+	listener := p.onStatusChange
+	p.mu.Unlock()
+	p.emitDiag(emitSummary)
+	if moved > 0 || userDeferred || needBoundedRetry {
 		p.notifyStatus(listener)
 	}
 	return moved
@@ -1745,7 +2073,7 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	}
 
 	// 2. Wait for stable geometry confirming the target item is physically on-screen.
-	snap, err := p.waitStableGeometry(ctx, true)
+	snap, err := p.waitStableGeometry(ctx, true, needAHExpand)
 	if err != nil {
 		// Roll back collapsed state immediately on abort/error.
 		p.syncNativeController(gen, false)
@@ -1886,7 +2214,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	// if item is already in target section & exact requested neighbor order, do nothing!
 	if hasGeom && cachedSnap.SeparatorFound && IsMoveIntentAlreadySatisfied(it, intent, cachedSnap) {
 		note := fmt.Sprintf("「%s」已在%s目标位置", it.Owner, SectionLabel(intent.TargetSection))
-		p.recordVerifiedMove(it, intent, note, time.Since(tStart).Milliseconds())
+		p.recordVerifiedMove(it, intent, cachedSnap, note, time.Since(tStart).Milliseconds())
 		return note, nil
 	}
 
@@ -1995,6 +2323,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	}
 	p.mu.Unlock()
 
+	var expandWaitErr error
 	if needExpand {
 		expandedTemporarily = true
 		if err := p.applyNativeController(ControllerState{
@@ -2010,8 +2339,11 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		}); err != nil {
 			return fail("展开顶栏失败："+err.Error(), false)
 		}
-		if _, err := p.waitStableGeometry(ctx, true); err != nil {
-			return fail("等待顶栏展开稳定失败："+err.Error(), false)
+		if _, err := p.waitStableGeometry(ctx, true, needAHExpand); err != nil {
+			if ctx.Err() != nil {
+				return fail("等待顶栏展开稳定失败："+err.Error(), false)
+			}
+			expandWaitErr = err
 		}
 	}
 
@@ -2031,11 +2363,68 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	if !snap.AccessibilityTrusted {
 		return fail("需要授予「辅助功能」权限才能物理移动顶栏图标", false)
 	}
+
+	// Anchor remediation BEFORE rejecting anomalous/unready divider geometry:
+	// materialize a recognizable non-zero spacer/AH-spacer anchor (and re-sync controller if needed)
+	// so transient 0-width or unsettled divider order can self-heal before moving.
+	needSpacerMaterialize := intent.TargetSection == SectionHidden ||
+		(snap.SpacerFound && (!snap.SpacerOrderValid || snap.SpacerWidth <= 0 || snap.SpacerWindowID == 0))
+	needAHMaterialize := (intent.TargetSection == SectionAlwaysHidden && cfgSnap.AlwaysHiddenEnabled) ||
+		(needAHExpand && snap.AlwaysHiddenSpacerFound && (snap.AlwaysHiddenSpacerWidth <= 0 || snap.AlwaysHiddenSpacerWindowID == 0))
+	anchorNeedsRemediation := !snap.SeparatorFound ||
+		(snap.SpacerFound && !snap.SpacerOrderValid) ||
+		(needExpand && snap.SpacerFound && snap.SpacerWidth > 32) ||
+		(needAHExpand && snap.AlwaysHiddenSpacerFound && snap.AlwaysHiddenSpacerWidth > 32) ||
+		(intent.TargetSection == SectionHidden && snap.SpacerFound && (snap.SpacerWindowID == 0 || snap.SpacerWidth <= 0)) ||
+		(intent.TargetSection == SectionAlwaysHidden && snap.AlwaysHiddenSpacerFound && (snap.AlwaysHiddenSpacerWindowID == 0 || snap.AlwaysHiddenSpacerWidth <= 0))
+
+	if anchorNeedsRemediation && (hasOvrBackend || expandWaitErr != nil) {
+		p.mu.Lock()
+		emitRem := p.recordDiagLocked("info", "锚点几何尚未就绪，先物化非零撑开条锚点并等待稳定后再恢复")
+		p.mu.Unlock()
+		p.emitDiag(emitRem)
+
+		if hasOvrBackend {
+			ovrBackend.SetMoveOverride(true, !snap.SeparatorOnScreen || moveOverrideActive, needSpacerMaterialize, needAHMaterialize)
+			moveOverrideActive = true
+		}
+		if !snap.SeparatorFound || (snap.SpacerFound && !snap.SpacerOrderValid) || (needExpand && snap.SpacerFound && snap.SpacerWidth > 32) {
+			p.mu.Lock()
+			reSyncGen := p.nextControllerGenLocked(false)
+			p.mu.Unlock()
+			expandedTemporarily = true
+			_ = p.applyNativeController(ControllerState{
+				Enabled:               true,
+				HiddenCollapsed:       false,
+				AlwaysHiddenEnabled:   cfgSnap.AlwaysHiddenEnabled,
+				AlwaysHiddenCollapsed: !needAHExpand,
+				ShowDragMarkers:       false,
+				Style:                 cfgSnap.SeparatorStyle,
+				Trigger:               cfgSnap.ExpandTrigger,
+				HoverDelayMs:          cfgSnap.HoverDelayMs,
+				Generation:            reSyncGen,
+			})
+		}
+		if _, waitErr := p.waitStableGeometry(ctx, true, needAHExpand); waitErr == nil {
+			expandWaitErr = nil
+		} else {
+			expandWaitErr = waitErr
+		}
+		if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil {
+			snap = reSnap
+		}
+	}
+
 	if !snap.SeparatorFound {
 		return fail("未定位到顶栏分隔符 ‹，请确认顶栏收纳已开启", false)
 	}
 	if snap.SpacerFound && !snap.SpacerOrderValid {
 		return fail("顶栏分隔符与撑开条顺序异常，请关闭后重新开启顶栏收纳", false)
+	}
+	if expandWaitErr != nil {
+		if (snap.SpacerFound && snap.SpacerWidth > 32) || (needAHExpand && snap.AlwaysHiddenSpacerFound && snap.AlwaysHiddenSpacerWidth > 32) {
+			return fail("等待顶栏展开稳定失败："+expandWaitErr.Error(), false)
+		}
 	}
 
 	liveItem, ok, liveAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator)
@@ -2049,7 +2438,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	zoneLabel := SectionLabel(intent.TargetSection)
 	if IsMoveIntentAlreadySatisfied(liveItem, intent, snap) {
 		note := fmt.Sprintf("「%s」已在%s", liveItem.Owner, zoneLabel)
-		p.recordVerifiedMove(liveItem, intent, note, time.Since(tStart).Milliseconds())
+		p.recordVerifiedMove(liveItem, intent, snap, note, time.Since(tStart).Milliseconds())
 		return note, nil
 	}
 
@@ -2080,7 +2469,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 			relieved = true
 		}
 		if relieved {
-			if _, waitErr := p.waitStableGeometry(ctx, true); waitErr == nil {
+			if _, waitErr := p.waitStableGeometry(ctx, true, needAHExpand); waitErr == nil {
 				if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil && reSnap.SeparatorFound {
 					snap = reSnap
 					if reItem, reOK, reAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator); reOK && !reAmbig {
@@ -2104,7 +2493,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		if wpErr == nil && (winPlan.NeedsSpacerAnchor || winPlan.NeedsAHSpacerAnchor) && hasOvrBackend {
 			ovrBackend.SetMoveOverride(true, !snap.SeparatorOnScreen || moveOverrideActive, winPlan.NeedsSpacerAnchor, winPlan.NeedsAHSpacerAnchor)
 			moveOverrideActive = true
-			if _, waitErr := p.waitStableGeometry(ctx, true); waitErr == nil {
+			if _, waitErr := p.waitStableGeometry(ctx, true, needAHExpand || winPlan.NeedsAHSpacerAnchor); waitErr == nil {
 				if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil && reSnap.SeparatorFound {
 					snap = reSnap
 					if reItem, reOK, reAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator); reOK && !reAmbig {
@@ -2172,18 +2561,47 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	}
 
 	note := fmt.Sprintf("已将「%s」移至%s", liveItem.Owner, zoneLabel)
-	p.recordVerifiedMove(afterItem, intent, note, time.Since(tStart).Milliseconds())
+	p.recordVerifiedMove(afterItem, intent, afterSnap, note, time.Since(tStart).Milliseconds())
 	return note, nil
 }
 
-// waitStableGeometry polls fast geometry-only snapshots until spacers settle and two consecutive
-// probes report identical separator/item X positions (no bloated fixed sleeps).
-func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (LiveSnapshot, error) {
+// WaitStableGeometryForTest exposes waitStableGeometry for deterministic unit tests.
+func (p *Plugin) WaitStableGeometryForTest(ctx context.Context, expectExpanded, expectAHExpanded bool) (LiveSnapshot, error) {
+	return p.waitStableGeometry(ctx, expectExpanded, expectAHExpanded)
+}
+
+// waitStableGeometry polls fast geometry-only snapshots until spacers settle in valid order
+// and two consecutive probes report identical separator/spacer/item X positions.
+// On timeout without reaching valid stable geometry, it strictly returns an error (never false success).
+func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded, expectAHExpanded bool) (LiveSnapshot, error) {
 	settleInterval, settleMaxWait, _, _ := p.getTimings()
 	deadline := time.Now().Add(settleMaxWait)
 	var prev LiveSnapshot
 	havePrev := false
 	stableCount := 0
+
+	geometryValid := func(s LiveSnapshot) bool {
+		if !s.SeparatorFound {
+			return false
+		}
+		if s.SpacerFound {
+			if !s.SpacerOrderValid {
+				return false
+			}
+			if expectExpanded && s.SpacerWidth > 32 {
+				return false
+			}
+		}
+		if s.AlwaysHiddenSpacerFound {
+			if expectAHExpanded && s.AlwaysHiddenSpacerWidth > 32 {
+				return false
+			}
+			if s.SpacerFound && s.AlwaysHiddenSpacerX > s.SpacerX+2 {
+				return false
+			}
+		}
+		return true
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -2193,8 +2611,20 @@ func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (L
 		if err != nil {
 			return LiveSnapshot{}, err
 		}
-		spacerOK := !expectExpanded || !snap.SpacerFound || snap.SpacerWidth <= 32
-		if spacerOK && havePrev && snap.SeparatorX == prev.SeparatorX && len(snap.Items) == len(prev.Items) {
+		valid := geometryValid(snap)
+		if valid && settleMaxWait <= 0 {
+			return snap, nil
+		}
+		if valid && havePrev &&
+			snap.SeparatorX == prev.SeparatorX &&
+			snap.SpacerFound == prev.SpacerFound &&
+			snap.SpacerX == prev.SpacerX &&
+			snap.SpacerWidth == prev.SpacerWidth &&
+			snap.SpacerOrderValid == prev.SpacerOrderValid &&
+			snap.AlwaysHiddenSpacerFound == prev.AlwaysHiddenSpacerFound &&
+			snap.AlwaysHiddenSpacerX == prev.AlwaysHiddenSpacerX &&
+			snap.AlwaysHiddenSpacerWidth == prev.AlwaysHiddenSpacerWidth &&
+			len(snap.Items) == len(prev.Items) {
 			same := true
 			for i := range snap.Items {
 				if snap.Items[i].WindowID != prev.Items[i].WindowID || snap.Items[i].X != prev.Items[i].X {
@@ -2210,12 +2640,14 @@ func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (L
 			} else {
 				stableCount = 0
 			}
+		} else {
+			stableCount = 0
 		}
 		prev = snap
 		havePrev = true
 
 		if settleMaxWait <= 0 || time.Now().After(deadline) {
-			return snap, nil
+			return snap, fmt.Errorf("等待顶栏布局稳定超时（分隔符或撑开条位置/顺序尚未就绪）")
 		}
 		if settleInterval > 0 {
 			select {
@@ -2247,11 +2679,30 @@ func itemConfigKey(it LiveMenuItem) string {
 	return ""
 }
 
-func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, note string, elapsedMs int64) {
+func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, snap LiveSnapshot, note string, elapsedMs int64) {
 	p.mu.Lock()
-	p.cfg = MoveLiveItemInConfig(p.cfg, it, itemConfigKey(it), intent.TargetSection, intent.AnchorKey, intent.InsertBefore)
+	// Auto-reconcile replays the user's saved target sections & ordering and must NEVER
+	// rewrite or overwrite the user's config.json preferences.
+	shouldPersistCfg := intent.Source != "reconcile"
+	if shouldPersistCfg {
+		anchor := intent.AnchorKey
+		insertBefore := intent.InsertBefore
+		// Align persisted order with actual post-move physical neighbors so saved config
+		// order always agrees with physical left-to-right order (even when dropped without anchor
+		// or relative to an unconfigured neighbor).
+		if snap.SeparatorFound {
+			if physAnchor, physBefore := FindConfigAnchorForItem(p.cfg, snap, it, intent.TargetSection); physAnchor != "" {
+				anchor = physAnchor
+				insertBefore = physBefore
+			}
+		}
+		p.cfg = MoveLiveItemInConfig(p.cfg, it, itemConfigKey(it), intent.TargetSection, anchor, insertBefore)
+	}
 	if sk := it.StableKey(); sk != "" {
-		p.reconcileAttempted[sk] = intent.TargetSection
+		p.reconcileItems[sk] = reconcileItemState{
+			targetSection: intent.TargetSection,
+			completed:     true,
+		}
 	}
 	cfgCopy := p.cfg.Clone()
 	p.lastError = ""
@@ -2262,7 +2713,9 @@ func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, note str
 	cfgListener := p.onConfigChange
 	p.mu.Unlock()
 
-	p.notifyConfig(cfgListener, cfgCopy)
+	if shouldPersistCfg {
+		p.notifyConfig(cfgListener, cfgCopy)
+	}
 	p.notifyStatus(statusListener)
 }
 
@@ -2389,7 +2842,8 @@ func (p *Plugin) computeHealthLocked(pendingCount int) (HealthState, string) {
 func (p *Plugin) Status() Status {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	pendingIntents := p.pendingReconcileIntentsLocked()
+	plan := p.pendingReconcilePlanLocked()
+	pendingIntents := plan.Intents
 	health, healthMsg := p.computeHealthLocked(len(pendingIntents))
 	tb := p.tuckBar
 	tb.Items = cloneLiveItems(p.tuckBar.Items)
@@ -2447,6 +2901,8 @@ func (p *Plugin) Status() Status {
 		Generation:            p.generation,
 		PendingReconcileCount: len(pendingIntents),
 		PendingReconcileItems: pendingNames,
+		UnmatchedConfigItems:  slices.Clone(plan.Unmatched),
+		ReconcileDiagnostics:  slices.Clone(p.reconcileDiag),
 		LastActionNote:        p.lastActionNote,
 		LastError:             p.lastError,
 	}

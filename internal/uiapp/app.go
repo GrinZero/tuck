@@ -2496,9 +2496,9 @@ func (c *Controller) appendLog(line string) {
 	stamp := time.Now().Format("15:04:05")
 	entry := fmt.Sprintf("[%s] %s", stamp, line)
 	c.ActivityLog.Update(func(prev []string) []string {
-		next := make([]string, 0, min(len(prev)+1, 14))
+		next := make([]string, 0, min(len(prev)+1, 60))
 		next = append(next, entry)
-		for i := 0; i < len(prev) && len(next) < 14; i++ {
+		for i := 0; i < len(prev) && len(next) < 60; i++ {
 			next = append(next, prev[i])
 		}
 		return next

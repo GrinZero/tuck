@@ -200,6 +200,30 @@ func TestLiveDylibNativePhantomFilterRules(t *testing.T) {
 		HelperChecks           map[string]bool `json:"helper_checks"`
 		SameSlotBothOnWIDs     []uint32        `json:"same_slot_both_on_wids"`
 		SameSlotMixedWIDs      []uint32        `json:"same_slot_mixed_wids"`
+		PositionSanitizeChecks struct {
+			MissingTrayResetDividers   bool     `json:"missing_tray_reset_dividers"`
+			MissingTrayRemoveCount     int      `json:"missing_tray_remove_count"`
+			BadTrayOnlyResetDividers   bool     `json:"bad_tray_only_reset_dividers"`
+			BadTrayOnlyRemoveKeys      []string `json:"bad_tray_only_remove_keys"`
+			InvertedDividerReset       bool     `json:"inverted_divider_reset_dividers"`
+			InvertedDividerRemoveCount int      `json:"inverted_divider_remove_count"`
+		} `json:"position_sanitize_checks"`
+		OrderVerifyChecks struct {
+			FirstAnomalyDefers    bool `json:"first_anomaly_defers"`
+			TransientRecoveryOK   bool `json:"transient_recovery_ok"`
+			SecondConfirmRebuilds bool `json:"second_confirm_rebuilds"`
+			CooldownSkipsRebuild  bool `json:"cooldown_skips_rebuild"`
+		} `json:"order_verify_checks"`
+		RebuildSizeChecks struct {
+			CollapsedSepLen      float64 `json:"collapsed_sep_len"`
+			CollapsedSpacerLen   float64 `json:"collapsed_spacer_len"`
+			CollapsedAHSepLen    float64 `json:"collapsed_ah_sep_len"`
+			CollapsedAHSpacerLen float64 `json:"collapsed_ah_spacer_len"`
+			AnchoredSepLen       float64 `json:"anchored_sep_len"`
+			AnchoredSpacerLen    float64 `json:"anchored_spacer_len"`
+			AnchoredAHSepLen     float64 `json:"anchored_ah_sep_len"`
+			AnchoredAHSpacerLen  float64 `json:"anchored_ah_spacer_len"`
+		} `json:"rebuild_size_checks"`
 	}
 	if err := json.Unmarshal([]byte(raw), &res); err != nil {
 		t.Fatalf("unmarshal native phantom rules JSON failed: %v\nraw=%s", err, raw)
@@ -238,5 +262,32 @@ func TestLiveDylibNativePhantomFilterRules(t *testing.T) {
 	}
 	if !slices.Equal(res.SameSlotMixedWIDs, []uint32{501}) {
 		t.Fatalf("P1-3: native geometry overlap filter must drop off-screen shadow overlapping on-screen window [501], got %v", res.SameSlotMixedWIDs)
+	}
+
+	// 4. Divider position sanitization checks: missing/bad tray key MUST NOT wipe valid divider keys.
+	ps := res.PositionSanitizeChecks
+	if ps.MissingTrayResetDividers || ps.MissingTrayRemoveCount != 0 {
+		t.Fatalf("missing tray key must preserve all 4 divider keys (reset=false, remove=0), got %+v", ps)
+	}
+	if ps.BadTrayOnlyResetDividers || !slices.Equal(ps.BadTrayOnlyRemoveKeys, []string{"NSStatusItem Preferred Position Item-0"}) {
+		t.Fatalf("bad tray key must remove only that tray key without wiping dividers, got %+v", ps)
+	}
+	if !ps.InvertedDividerReset || ps.InvertedDividerRemoveCount != 4 {
+		t.Fatalf("inverted divider order must reset all 4 divider keys, got %+v", ps)
+	}
+
+	// 5. Deferred order anomaly confirmation + cooldown state machine.
+	ov := res.OrderVerifyChecks
+	if !ov.FirstAnomalyDefers || !ov.TransientRecoveryOK || !ov.SecondConfirmRebuilds || !ov.CooldownSkipsRebuild {
+		t.Fatalf("deferred order verification / cooldown checks failed: %+v", ov)
+	}
+
+	// 6. Rebuild target size restoration for all 4 status items (including always_hidden_spacer = 10000).
+	rs := res.RebuildSizeChecks
+	if rs.CollapsedSepLen <= 0 || rs.CollapsedSpacerLen != 10000 || rs.CollapsedAHSepLen != 0 || rs.CollapsedAHSpacerLen != 10000 {
+		t.Fatalf("collapsed rebuild sizes must restore all 4 items including AH spacer=10000, got %+v", rs)
+	}
+	if rs.AnchoredSepLen != 16 || rs.AnchoredSpacerLen != 12 || rs.AnchoredAHSepLen != 14 || rs.AnchoredAHSpacerLen != 12 {
+		t.Fatalf("anchored rebuild sizes mismatch, got %+v", rs)
 	}
 }

@@ -143,6 +143,8 @@ func menuBarStatusEqual(a, b menubar.Status) bool {
 		slices.Equal(a.AlwaysHiddenItems, b.AlwaysHiddenItems) &&
 		slices.Equal(a.ConflictManagers, b.ConflictManagers) &&
 		slices.Equal(a.PendingReconcileItems, b.PendingReconcileItems) &&
+		slices.Equal(a.UnmatchedConfigItems, b.UnmatchedConfigItems) &&
+		slices.Equal(a.ReconcileDiagnostics, b.ReconcileDiagnostics) &&
 		liveMenuItemsEqual(a.LiveItems, b.LiveItems) &&
 		liveMenuItemsEqual(a.TuckBar.Items, b.TuckBar.Items)
 }

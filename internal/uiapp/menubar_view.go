@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -985,6 +986,57 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 						OnPress: func(core.PressEvent) { ctrl.RequestScreenCapturePermission() },
 						Children: []core.Node{
 							core.Text{Content: "授权录屏", StyleFunc: func() core.Style { return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).AccentCyan} }},
+						},
+					},
+				)
+			},
+		},
+
+		// Unmatched saved config items hint (e.g. app not currently running or legacy volatile placeholder key)
+		core.Show{
+			When: func() bool {
+				st := ctrl.MenuBarStatus.Get()
+				return st.Health == menubar.HealthRunning && len(st.UnmatchedConfigItems) > 0
+			},
+			Then: func(*core.Scope) core.Node {
+				return hstackDyn(
+					func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						return core.Style{
+							Padding:        core.Symmetric(7, 12),
+							CornerRadius:   10,
+							Background:     p.SoftFill(p.AccentAmber),
+							BorderWidth:    1,
+							BorderColor:    p.SoftBorder(p.AccentAmber),
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifySpaceBetween,
+							Gap:            8,
+						}
+					},
+					core.Text{
+						TestID: "menubar-unmatched-banner",
+						ContentFunc: func() string {
+							items := ctrl.MenuBarStatus.Get().UnmatchedConfigItems
+							if len(items) == 0 {
+								return ""
+							}
+							names := make([]string, 0, min(len(items), 4))
+							for i := 0; i < len(items) && i < 4; i++ {
+								u := items[i]
+								tag := "未运行"
+								if u.Reason == "unstable_positional_key" {
+									tag = "易变占位键"
+								}
+								names = append(names, fmt.Sprintf("%s(%s)", u.Key, tag))
+							}
+							suffix := ""
+							if len(items) > 4 {
+								suffix = fmt.Sprintf(" 等 %d 项", len(items))
+							}
+							return fmt.Sprintf("已保存配置中有 %d 项暂未在当前顶栏匹配到：%s%s（应用启动后将自动恢复）", len(items), strings.Join(names, "、"), suffix)
+						},
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1}
 						},
 					},
 				)

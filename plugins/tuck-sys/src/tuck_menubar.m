@@ -181,6 +181,10 @@ static BOOL gTuckSysCmdDragInProgress = NO;
 static uint64_t gTuckHoverToken = 0;
 static BOOL gTuckHoverArmed = YES;
 static CFAbsoluteTime gTuckLastScrollEventAt = 0;
+static uint64_t gTuckOrderVerifyToken = 0;
+static CFAbsoluteTime gTuckLastOrderRebuildAt = 0;
+static NSInteger gTuckOrderAnomalyStreak = 0;
+static const double kTuckOrderRebuildCooldownSec = 5.0;
 
 static id gTuckHoverGlobalMonitor = nil;
 static id gTuckHoverLocalMonitor = nil;
@@ -208,9 +212,9 @@ static char *tuck_mb_strdup_nsstring(NSString *str, const char *fallback) {
     return strdup(cstr);
 }
 
-static BOOL tuckReadDoubleDefault(NSUserDefaults *ud, NSString *key, double *outVal) {
-    if (!ud || !key) return NO;
-    id obj = [ud objectForKey:key];
+static BOOL tuckReadDoubleFromDict(NSDictionary<NSString *, id> *dict, NSString *key, double *outVal) {
+    if (!dict || !key) return NO;
+    id obj = dict[key];
     if (!obj || ![obj respondsToSelector:@selector(doubleValue)]) return NO;
     double v = [obj doubleValue];
     if (!isfinite(v)) return NO;
@@ -949,40 +953,138 @@ static void tuckInstallAuxMonitorsOnce(void) {
     }
 }
 
-static void tuckSanitizeSavedStatusItemPositions(void) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+typedef struct {
+    CGFloat sepLen;
+    CGFloat spacerLen;
+    CGFloat ahSepLen;
+    CGFloat ahSpacerLen;
+} TuckStatusItemTargetSizes;
+
+typedef enum {
+    TuckOrderDecisionOK = 0,
+    TuckOrderDecisionDeferRecheck = 1,
+    TuckOrderDecisionRebuild = 2,
+    TuckOrderDecisionCooldownSkip = 3,
+} TuckOrderDecision;
+
+static TuckStatusItemTargetSizes tuckComputeStatusItemTargetSizes(
+    BOOL hiddenCollapsed,
+    BOOL alwaysHiddenEnabled,
+    BOOL alwaysHiddenCollapsed,
+    BOOL showDragMarkers,
+    NSString *styleStr,
+    BOOL moveOverrideActive,
+    BOOL compactSep,
+    BOOL anchorSpacer,
+    BOOL anchorAHSpacer
+) {
+    TuckStatusItemTargetSizes s;
+    if (compactSep) {
+        s.sepLen = 16.0;
+    } else if (!showDragMarkers && [styleStr isEqualToString:@"whale"]) {
+        s.sepLen = kTuckWhaleSlotWidth;
+    } else {
+        s.sepLen = NSVariableStatusItemLength;
+    }
+    s.spacerLen = (hiddenCollapsed && !showDragMarkers)
+        ? 10000.0
+        : ((moveOverrideActive && anchorSpacer) ? 12.0 : 0.0);
+    if (alwaysHiddenEnabled) {
+        s.ahSepLen = showDragMarkers ? 20.0 : (alwaysHiddenCollapsed ? 0.0 : 14.0);
+        s.ahSpacerLen = (alwaysHiddenCollapsed && !showDragMarkers)
+            ? 10000.0
+            : ((moveOverrideActive && anchorAHSpacer) ? 12.0 : 0.0);
+    } else {
+        s.ahSepLen = 0.0;
+        s.ahSpacerLen = 0.0;
+    }
+    return s;
+}
+
+static BOOL tuckIsDividerOrderAnomalous(
+    BOOL sepValid,
+    CGFloat sepMinX,
+    BOOL spacerValid,
+    CGFloat spacerMinX,
+    CGFloat spacerWidth,
+    BOOL ahEnabled,
+    BOOL ahSpacerValid,
+    CGFloat ahSpacerMinX,
+    CGFloat ahSpacerWidth
+) {
+    if (sepValid && spacerValid && spacerWidth > 0.5 && spacerMinX > sepMinX + 2.0) {
+        return YES;
+    }
+    if (ahEnabled && spacerValid && ahSpacerValid && ahSpacerWidth > 0.5 && spacerWidth > 0.5 &&
+        ahSpacerMinX > spacerMinX + 2.0) {
+        return YES;
+    }
+    if (ahEnabled && sepValid && ahSpacerValid && ahSpacerWidth > 0.5 &&
+        ahSpacerMinX > sepMinX + 2.0) {
+        return YES;
+    }
+    return NO;
+}
+
+static TuckOrderDecision tuckEvaluateOrderAnomalyDecision(
+    BOOL anomalous,
+    NSInteger *streakInOut,
+    CFAbsoluteTime now,
+    CFAbsoluteTime lastRebuildAt,
+    double cooldownSec
+) {
+    if (!anomalous) {
+        if (streakInOut) *streakInOut = 0;
+        return TuckOrderDecisionOK;
+    }
+    NSInteger nextStreak = (streakInOut ? *streakInOut : 0) + 1;
+    if (streakInOut) *streakInOut = nextStreak;
+    if (nextStreak < 2) {
+        return TuckOrderDecisionDeferRecheck;
+    }
+    if (lastRebuildAt > 0.0 && (now - lastRebuildAt) < cooldownSec) {
+        return TuckOrderDecisionCooldownSkip;
+    }
+    if (streakInOut) *streakInOut = 0;
+    return TuckOrderDecisionRebuild;
+}
+
+static NSDictionary *tuckEvaluateSavedStatusItemPositions(NSDictionary<NSString *, id> *all) {
     NSString *sepKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator";
     NSString *spacerKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer";
     NSString *ahSepKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep";
     NSString *ahSpacerKey = @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer";
 
     double sepVal = 0.0, spacerVal = 0.0, ahSepVal = 0.0, ahSpacerVal = 0.0;
-    BOOL hasSep = tuckReadDoubleDefault(ud, sepKey, &sepVal);
-    BOOL hasSpacer = tuckReadDoubleDefault(ud, spacerKey, &spacerVal);
-    BOOL hasAHSep = tuckReadDoubleDefault(ud, ahSepKey, &ahSepVal);
-    BOOL hasAHSpacer = tuckReadDoubleDefault(ud, ahSpacerKey, &ahSpacerVal);
+    BOOL hasSep = tuckReadDoubleFromDict(all, sepKey, &sepVal);
+    BOOL hasSpacer = tuckReadDoubleFromDict(all, spacerKey, &spacerVal);
+    BOOL hasAHSep = tuckReadDoubleFromDict(all, ahSepKey, &ahSepVal);
+    BOOL hasAHSpacer = tuckReadDoubleFromDict(all, ahSpacerKey, &ahSpacerVal);
 
     // Valid preferred position order (larger = further LEFT):
-    // trayItemPos < sepPos <= spacerPos <= ahSepPos <= ahSpacerPos.
-    BOOL reset = NO;
-    if (([ud objectForKey:sepKey] != nil && !hasSep) ||
-        ([ud objectForKey:spacerKey] != nil && !hasSpacer) ||
-        ([ud objectForKey:ahSepKey] != nil && !hasAHSep) ||
-        ([ud objectForKey:ahSpacerKey] != nil && !hasAHSpacer)) {
-        reset = YES;
+    // sepPos <= spacerPos <= ahSepPos <= ahSpacerPos.
+    // Missing right-hand tray "Item-*" keys (or removing a corrupt tray key) must NEVER
+    // wipe valid divider/spacer anchor keys.
+    BOOL resetDividers = NO;
+    if ((all[sepKey] != nil && !hasSep) ||
+        (all[spacerKey] != nil && !hasSpacer) ||
+        (all[ahSepKey] != nil && !hasAHSep) ||
+        (all[ahSpacerKey] != nil && !hasAHSpacer)) {
+        resetDividers = YES;
     }
-    if (hasSep && hasSpacer && spacerVal < sepVal) {
-        reset = YES;
-    }
-    if (hasSpacer && hasAHSep && ahSepVal < spacerVal) {
-        reset = YES;
-    }
-    if (hasAHSep && hasAHSpacer && ahSpacerVal < ahSepVal) {
-        reset = YES;
+    BOOL present[4] = {hasSep, hasSpacer, hasAHSep, hasAHSpacer};
+    double vals[4] = {sepVal, spacerVal, ahSepVal, ahSpacerVal};
+    for (int i = 0; i < 4 && !resetDividers; i++) {
+        if (!present[i]) continue;
+        for (int j = i + 1; j < 4; j++) {
+            if (!present[j]) continue;
+            if (vals[j] < vals[i]) {
+                resetDividers = YES;
+                break;
+            }
+        }
     }
 
-    NSDictionary<NSString *, id> *all = [ud dictionaryRepresentation];
-    BOOL hasTrayRightOfSep = NO;
     NSMutableArray<NSString *> *badTrayKeys = [NSMutableArray array];
     double guardPos = hasSep ? sepVal : (hasSpacer ? spacerVal : 0.0);
 
@@ -990,31 +1092,34 @@ static void tuckSanitizeSavedStatusItemPositions(void) {
         if (![kObj isKindOfClass:[NSString class]]) continue;
         NSString *k = (NSString *)kObj;
         if ([k hasPrefix:@"NSStatusItem Preferred Position Item-"]) {
-            id val = all[k];
-            if ([val respondsToSelector:@selector(doubleValue)]) {
-                double v = [val doubleValue];
-                if (!isfinite(v)) {
-                    [badTrayKeys addObject:k];
-                } else if (guardPos > 0.0 && v >= guardPos - 1.0) {
-                    [badTrayKeys addObject:k];
-                } else if (hasSep && v < sepVal - 1.0) {
-                    hasTrayRightOfSep = YES;
-                }
+            double v = 0.0;
+            if (!tuckReadDoubleFromDict(all, k, &v)) {
+                [badTrayKeys addObject:k];
+            } else if (!resetDividers && guardPos > 0.0 && v >= guardPos - 1.0) {
+                [badTrayKeys addObject:k];
             }
         }
     }
 
-    if (badTrayKeys.count > 0 || (hasSep && !hasTrayRightOfSep)) {
-        reset = YES;
+    NSMutableArray<NSString *> *removeKeys = [NSMutableArray arrayWithArray:badTrayKeys];
+    if (resetDividers) {
+        [removeKeys addObject:sepKey];
+        [removeKeys addObject:spacerKey];
+        [removeKeys addObject:ahSepKey];
+        [removeKeys addObject:ahSpacerKey];
     }
-    for (NSString *k in badTrayKeys) {
+    return @{
+        @"reset_dividers": tuckJSONBool(resetDividers),
+        @"remove_keys": removeKeys,
+    };
+}
+
+static void tuckSanitizeSavedStatusItemPositions(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSDictionary *eval = tuckEvaluateSavedStatusItemPositions([ud dictionaryRepresentation]);
+    NSArray<NSString *> *removeKeys = eval[@"remove_keys"];
+    for (NSString *k in removeKeys) {
         [ud removeObjectForKey:k];
-    }
-    if (reset) {
-        [ud removeObjectForKey:sepKey];
-        [ud removeObjectForKey:spacerKey];
-        [ud removeObjectForKey:ahSepKey];
-        [ud removeObjectForKey:ahSpacerKey];
     }
 }
 
@@ -1083,6 +1188,129 @@ static void tuckCreateStatusItems(NSStatusBar *bar, BOOL alwaysHiddenEnabled) {
             gTuckAHSeparatorItem = nil;
         }
     }
+}
+
+static void tuckApplyAllStatusItemSizesAndVisuals(
+    NSString *styleStr,
+    BOOL hiddenCollapsed,
+    BOOL alwaysHiddenEnabled,
+    BOOL alwaysHiddenCollapsed,
+    BOOL showDragMarkers,
+    BOOL animateSeparator
+) {
+    NSString *effectiveStyle = styleStr ?: @"whale";
+    BOOL visualCollapsed = hiddenCollapsed && !gTuckTuckBarExpanded;
+    TuckStatusItemTargetSizes sz = tuckComputeStatusItemTargetSizes(
+        hiddenCollapsed,
+        alwaysHiddenEnabled,
+        alwaysHiddenCollapsed,
+        showDragMarkers,
+        effectiveStyle,
+        gTuckMoveOverrideActive,
+        gTuckMoveOverrideCompactSep,
+        gTuckMoveOverrideAnchorSpacer,
+        gTuckMoveOverrideAnchorAHSpacer
+    );
+
+    if (gTuckSeparatorItem && gTuckSeparatorItem.button) {
+        tuckApplySeparatorVisual(
+            gTuckSeparatorItem.button,
+            effectiveStyle,
+            visualCollapsed,
+            showDragMarkers,
+            animateSeparator
+        );
+    }
+    if (gTuckSeparatorItem && fabs(gTuckSeparatorItem.length - sz.sepLen) > 0.5) {
+        gTuckSeparatorItem.length = sz.sepLen;
+    }
+    if (gTuckSpacerItem && fabs(gTuckSpacerItem.length - sz.spacerLen) > 0.5) {
+        gTuckSpacerItem.length = sz.spacerLen;
+    }
+    if (alwaysHiddenEnabled && gTuckAHSeparatorItem && gTuckAHSpacerItem) {
+        NSString *ahTitle = showDragMarkers ? @"⫴" : (alwaysHiddenCollapsed ? @"" : @"·");
+        if (gTuckAHSeparatorItem.button && ![gTuckAHSeparatorItem.button.title isEqualToString:ahTitle]) {
+            gTuckAHSeparatorItem.button.title = ahTitle;
+            gTuckAHSeparatorItem.button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+        }
+        if (fabs(gTuckAHSeparatorItem.length - sz.ahSepLen) > 0.5) {
+            gTuckAHSeparatorItem.length = sz.ahSepLen;
+        }
+        if (fabs(gTuckAHSpacerItem.length - sz.ahSpacerLen) > 0.5) {
+            gTuckAHSpacerItem.length = sz.ahSpacerLen;
+        }
+    }
+}
+
+static void tuckVerifyDividerOrderAfterDelay(uint64_t token, int64_t delayMs) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try {
+                if (token != gTuckOrderVerifyToken || NSApp == nil || !atomic_load(&gTuckMenuBarEnabled)) {
+                    return;
+                }
+                if (gTuckSysCmdDragInProgress || atomic_load(&gTuckSyntheticDragActive)) {
+                    return;
+                }
+                NSWindow *sepWin = gTuckSeparatorItem.button.window;
+                NSWindow *spacerWin = gTuckSpacerItem.button.window;
+                BOOL ahEnabled = atomic_load(&gTuckAlwaysHiddenEnabled);
+                NSWindow *ahSpacerWin = (ahEnabled && gTuckAHSpacerItem) ? gTuckAHSpacerItem.button.window : nil;
+
+                BOOL sepValid = (sepWin != nil && NSWidth(sepWin.frame) > 0.5);
+                BOOL spacerValid = (spacerWin != nil);
+                BOOL ahSpacerValid = (ahSpacerWin != nil);
+                BOOL anomalous = tuckIsDividerOrderAnomalous(
+                    sepValid, sepValid ? NSMinX(sepWin.frame) : 0.0,
+                    spacerValid, spacerValid ? NSMinX(spacerWin.frame) : 0.0, spacerValid ? NSWidth(spacerWin.frame) : 0.0,
+                    ahEnabled, ahSpacerValid, ahSpacerValid ? NSMinX(ahSpacerWin.frame) : 0.0, ahSpacerValid ? NSWidth(ahSpacerWin.frame) : 0.0
+                );
+
+                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                TuckOrderDecision dec = tuckEvaluateOrderAnomalyDecision(
+                    anomalous,
+                    &gTuckOrderAnomalyStreak,
+                    now,
+                    gTuckLastOrderRebuildAt,
+                    kTuckOrderRebuildCooldownSec
+                );
+                if (dec == TuckOrderDecisionDeferRecheck) {
+                    tuckVerifyDividerOrderAfterDelay(token, 220);
+                    return;
+                }
+                if (dec != TuckOrderDecisionRebuild) {
+                    return;
+                }
+
+                gTuckLastOrderRebuildAt = now;
+                NSStatusBar *bar = [NSStatusBar systemStatusBar];
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator"];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
+                [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
+                tuckStopWhaleAnimTimer();
+                tuckClearSeparatorTrackingArea();
+                if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
+                if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
+                if (gTuckSpacerItem) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
+                if (gTuckSeparatorItem) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
+                tuckCreateStatusItems(bar, ahEnabled);
+                tuckApplyAllStatusItemSizesAndVisuals(
+                    gTuckAppliedStyle ?: @"whale",
+                    atomic_load(&gTuckHiddenCollapsed),
+                    ahEnabled,
+                    atomic_load(&gTuckAlwaysHiddenCollapsed),
+                    gTuckLastShowDragMarkers,
+                    NO
+                );
+                tuckUpdateStatusItemWindowNumbers();
+                tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"order_rebuilt"});
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+    });
 }
 
 uint64_t tuck_menubar_trigger_seq(void) {
@@ -1287,6 +1515,8 @@ void tuck_menubar_set_controller_v2(
                         gTuckAppliedStyle = nil;
                         gTuckHasAppliedSeparatorOnce = NO;
                         gTuckTuckBarExpanded = NO;
+                        gTuckOrderVerifyToken++;
+                        gTuckOrderAnomalyStreak = 0;
                         tuckPushMenuBarEvent(@{
                             @"type": @"applied",
                             @"generation": @(generation),
@@ -1304,80 +1534,14 @@ void tuck_menubar_set_controller_v2(
                     // A physical reveal (e.g. clicking a floating item or Cmd-drag)
                     // dismisses the Tuck Bar, so its visual override must not survive.
                     if (!hidden_collapsed) gTuckTuckBarExpanded = NO;
-                    BOOL visualCollapsed = (hidden_collapsed != 0) && !gTuckTuckBarExpanded;
-                    if (gTuckSeparatorItem.button) {
-                        tuckApplySeparatorVisual(
-                            gTuckSeparatorItem.button,
-                            styleStr,
-                            visualCollapsed,
-                            show_drag_markers != 0,
-                            YES
-                        );
-                    }
-
-                    CGFloat wantSepLen = tuckSeparatorLength(styleStr, show_drag_markers != 0);
-                    if (gTuckSeparatorItem && fabs(gTuckSeparatorItem.length - wantSepLen) > 0.5) {
-                        gTuckSeparatorItem.length = wantSepLen;
-                    }
-
-                    CGFloat wantSpacerLen = (hidden_collapsed && !show_drag_markers)
-                        ? 10000.0
-                        : ((gTuckMoveOverrideActive && gTuckMoveOverrideAnchorSpacer) ? 12.0 : 0.0);
-                    if (gTuckSpacerItem && fabs(gTuckSpacerItem.length - wantSpacerLen) > 0.5) {
-                        gTuckSpacerItem.length = wantSpacerLen;
-                    }
-
-                    if (always_hidden_enabled && gTuckAHSeparatorItem && gTuckAHSpacerItem) {
-                        NSString *ahTitle = show_drag_markers ? @"⫴" : (always_hidden_collapsed ? @"" : @"·");
-                        CGFloat ahSepLen = show_drag_markers ? 20.0 : (always_hidden_collapsed ? 0.0 : 14.0);
-                        CGFloat ahSpacerLen = (always_hidden_collapsed && !show_drag_markers)
-                            ? 10000.0
-                            : ((gTuckMoveOverrideActive && gTuckMoveOverrideAnchorAHSpacer) ? 12.0 : 0.0);
-                        if (gTuckAHSeparatorItem.button && ![gTuckAHSeparatorItem.button.title isEqualToString:ahTitle]) {
-                            gTuckAHSeparatorItem.button.title = ahTitle;
-                            gTuckAHSeparatorItem.button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-                        }
-                        if (fabs(gTuckAHSeparatorItem.length - ahSepLen) > 0.5) {
-                            gTuckAHSeparatorItem.length = ahSepLen;
-                        }
-                        if (fabs(gTuckAHSpacerItem.length - ahSpacerLen) > 0.5) {
-                            gTuckAHSpacerItem.length = ahSpacerLen;
-                        }
-                    }
-
-                    // Verify physical order: spacer MUST sit to the LEFT of separator.
-                    NSWindow *sepWin = gTuckSeparatorItem.button.window;
-                    NSWindow *spacerWin = gTuckSpacerItem.button.window;
-                    if (sepWin != nil && spacerWin != nil) {
-                        CGFloat sepMinX = NSMinX(sepWin.frame);
-                        CGFloat spacerMinX = NSMinX(spacerWin.frame);
-                        if (spacerMinX > sepMinX + 2.0) {
-                            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator"];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
-                            tuckStopWhaleAnimTimer();
-                            tuckClearSeparatorTrackingArea();
-                            if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
-                            if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
-                            if (gTuckSpacerItem) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
-                            if (gTuckSeparatorItem) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
-                            tuckCreateStatusItems(bar, always_hidden_enabled != 0);
-                            if (gTuckSeparatorItem.button) {
-                                tuckApplySeparatorVisual(
-                                    gTuckSeparatorItem.button,
-                                    styleStr,
-                                    visualCollapsed,
-                                    show_drag_markers != 0,
-                                    NO
-                                );
-                            }
-                            if (gTuckSpacerItem) {
-                                gTuckSpacerItem.length = wantSpacerLen;
-                            }
-                        }
-                    }
+                    tuckApplyAllStatusItemSizesAndVisuals(
+                        styleStr,
+                        hidden_collapsed != 0,
+                        always_hidden_enabled != 0,
+                        always_hidden_collapsed != 0,
+                        show_drag_markers != 0,
+                        YES
+                    );
 
                     tuckUpdateStatusItemWindowNumbers();
                     atomic_store(&gTuckMenuBarEnabled, true);
@@ -1387,6 +1551,10 @@ void tuck_menubar_set_controller_v2(
                     if (hidden_collapsed) {
                         gTuckHoverArmed = YES;
                     }
+                    // Defer physical order verification until AppKit/WindowServer settles after width changes.
+                    gTuckOrderVerifyToken++;
+                    gTuckOrderAnomalyStreak = 0;
+                    tuckVerifyDividerOrderAfterDelay(gTuckOrderVerifyToken, 180);
                     tuckInstallTriggerMonitorsIfChanged(triggerStr);
                     tuckInstallAuxMonitorsOnce();
                     tuckSyncLeaveBarMonitor(hidden_collapsed == 0);
@@ -3239,6 +3407,40 @@ char *tuck_menubar_verify_phantom_rules_json(void) {
             NSMutableArray<NSNumber *> *keptMixedWIDs = [NSMutableArray array];
             for (NSDictionary *d in keptMixed) [keptMixedWIDs addObject:d[@"wid"]];
 
+            // 4. Divider position sanitization: missing tray key or corrupt tray key must NOT wipe valid divider keys.
+            NSDictionary *missingTrayEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @(320.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(340.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep": @(360.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer": @(380.0),
+            });
+            NSDictionary *badTrayOnlyEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position Item-0": @(500.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @(320.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(340.0),
+            });
+            NSDictionary *invertedDividerEval = tuckEvaluateSavedStatusItemPositions(@{
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator": @(400.0),
+                @"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer": @(300.0),
+            });
+
+            // 5. Deferred order anomaly decision state machine + cooldown + 4-item target size recovery.
+            NSInteger streak = 0;
+            TuckOrderDecision dec1 = tuckEvaluateOrderAnomalyDecision(YES, &streak, 100.0, 0.0, 5.0);
+            TuckOrderDecision decRecover = tuckEvaluateOrderAnomalyDecision(NO, &streak, 100.2, 0.0, 5.0);
+            BOOL recoveredStreakZero = (streak == 0);
+            TuckOrderDecision dec2a = tuckEvaluateOrderAnomalyDecision(YES, &streak, 101.0, 0.0, 5.0);
+            TuckOrderDecision dec2b = tuckEvaluateOrderAnomalyDecision(YES, &streak, 101.25, 0.0, 5.0);
+            TuckOrderDecision decCool1 = tuckEvaluateOrderAnomalyDecision(YES, &streak, 102.0, 101.25, 5.0);
+            TuckOrderDecision decCool2 = tuckEvaluateOrderAnomalyDecision(YES, &streak, 102.25, 101.25, 5.0);
+
+            TuckStatusItemTargetSizes rebuildCollapsed = tuckComputeStatusItemTargetSizes(
+                YES, YES, YES, NO, @"whale", NO, NO, NO, NO
+            );
+            TuckStatusItemTargetSizes rebuildExpandedAnchored = tuckComputeStatusItemTargetSizes(
+                NO, YES, NO, NO, @"whale", YES, YES, YES, YES
+            );
+
             NSDictionary *resp = @{
                 @"null_png_present": tuckJSONBool(nullPNG != nil && nullPNG.length > 0),
                 @"null_marked_empty": tuckJSONBool(nullEmpty),
@@ -3249,6 +3451,30 @@ char *tuck_menubar_verify_phantom_rules_json(void) {
                 @"helper_checks": helperChecks,
                 @"same_slot_both_on_wids": keptBothWIDs,
                 @"same_slot_mixed_wids": keptMixedWIDs,
+                @"position_sanitize_checks": @{
+                    @"missing_tray_reset_dividers": missingTrayEval[@"reset_dividers"],
+                    @"missing_tray_remove_count": @([(NSArray *)missingTrayEval[@"remove_keys"] count]),
+                    @"bad_tray_only_reset_dividers": badTrayOnlyEval[@"reset_dividers"],
+                    @"bad_tray_only_remove_keys": badTrayOnlyEval[@"remove_keys"],
+                    @"inverted_divider_reset_dividers": invertedDividerEval[@"reset_dividers"],
+                    @"inverted_divider_remove_count": @([(NSArray *)invertedDividerEval[@"remove_keys"] count]),
+                },
+                @"order_verify_checks": @{
+                    @"first_anomaly_defers": tuckJSONBool(dec1 == TuckOrderDecisionDeferRecheck),
+                    @"transient_recovery_ok": tuckJSONBool(decRecover == TuckOrderDecisionOK && recoveredStreakZero),
+                    @"second_confirm_rebuilds": tuckJSONBool(dec2a == TuckOrderDecisionDeferRecheck && dec2b == TuckOrderDecisionRebuild),
+                    @"cooldown_skips_rebuild": tuckJSONBool(decCool1 == TuckOrderDecisionDeferRecheck && decCool2 == TuckOrderDecisionCooldownSkip),
+                },
+                @"rebuild_size_checks": @{
+                    @"collapsed_sep_len": @(rebuildCollapsed.sepLen),
+                    @"collapsed_spacer_len": @(rebuildCollapsed.spacerLen),
+                    @"collapsed_ah_sep_len": @(rebuildCollapsed.ahSepLen),
+                    @"collapsed_ah_spacer_len": @(rebuildCollapsed.ahSpacerLen),
+                    @"anchored_sep_len": @(rebuildExpandedAnchored.sepLen),
+                    @"anchored_spacer_len": @(rebuildExpandedAnchored.spacerLen),
+                    @"anchored_ah_sep_len": @(rebuildExpandedAnchored.ahSepLen),
+                    @"anchored_ah_spacer_len": @(rebuildExpandedAnchored.ahSpacerLen),
+                },
             };
             NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
             if (!jsonData) return strdup("{}");
