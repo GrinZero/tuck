@@ -66,6 +66,7 @@ func liveMenuItemsEqual(a, b []menubar.LiveMenuItem) bool {
 			ia.WindowID != ib.WindowID ||
 			ia.DisplayID != ib.DisplayID ||
 			ia.SourcePID != ib.SourcePID ||
+			ia.OwnerPID != ib.OwnerPID ||
 			ia.Owner != ib.Owner ||
 			ia.AppName != ib.AppName ||
 			ia.BundleID != ib.BundleID ||

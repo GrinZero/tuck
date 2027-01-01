@@ -107,6 +107,7 @@ type LiveSnapshot struct {
 	ExternalSpacerCount     int            `json:"external_spacer_count"`
 	SeparatorFound             bool           `json:"separator_found"`
 	SeparatorWindowID          uint32         `json:"separator_window_id,omitempty"`
+	SeparatorOwnerPID          int32          `json:"separator_owner_pid,omitempty"`
 	SeparatorX                 int            `json:"separator_x"`
 	SeparatorY                 int            `json:"separator_y"`
 	SeparatorWidth             int            `json:"separator_width"`
@@ -114,14 +115,17 @@ type LiveSnapshot struct {
 	SeparatorOnScreen          bool           `json:"separator_on_screen"`
 	SpacerFound                bool           `json:"spacer_found"`
 	SpacerWindowID             uint32         `json:"spacer_window_id,omitempty"`
+	SpacerOwnerPID             int32          `json:"spacer_owner_pid,omitempty"`
 	SpacerX                    int            `json:"spacer_x"`
 	SpacerY                    int            `json:"spacer_y,omitempty"`
 	SpacerWidth                int            `json:"spacer_width"`
 	SpacerHeight               int            `json:"spacer_height,omitempty"`
 	SpacerOnScreen             bool           `json:"spacer_on_screen,omitempty"`
 	SpacerOrderValid           bool           `json:"spacer_order_valid"`
+	AlwaysHiddenOrderValid     bool           `json:"always_hidden_order_valid"`
 	AlwaysHiddenSepFound       bool           `json:"always_hidden_sep_found"`
 	AlwaysHiddenSepWindowID    uint32         `json:"always_hidden_sep_window_id,omitempty"`
+	AlwaysHiddenSepOwnerPID    int32          `json:"always_hidden_sep_owner_pid,omitempty"`
 	AlwaysHiddenSepX           int            `json:"always_hidden_sep_x"`
 	AlwaysHiddenSepY           int            `json:"always_hidden_sep_y,omitempty"`
 	AlwaysHiddenSepWidth       int            `json:"always_hidden_sep_width"`
@@ -129,6 +133,7 @@ type LiveSnapshot struct {
 	AlwaysHiddenSepOnScreen    bool           `json:"always_hidden_sep_on_screen,omitempty"`
 	AlwaysHiddenSpacerFound    bool           `json:"always_hidden_spacer_found"`
 	AlwaysHiddenSpacerWindowID uint32         `json:"always_hidden_spacer_window_id,omitempty"`
+	AlwaysHiddenSpacerOwnerPID int32          `json:"always_hidden_spacer_owner_pid,omitempty"`
 	AlwaysHiddenSpacerX        int            `json:"always_hidden_spacer_x"`
 	AlwaysHiddenSpacerY        int            `json:"always_hidden_spacer_y,omitempty"`
 	AlwaysHiddenSpacerWidth    int            `json:"always_hidden_spacer_width"`

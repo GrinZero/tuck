@@ -96,6 +96,10 @@ static atomic_uint gTuckSepWindowNumber = 0;
 static atomic_uint gTuckSpacerWindowNumber = 0;
 static atomic_uint gTuckAHSepWindowNumber = 0;
 static atomic_uint gTuckAHSpacerWindowNumber = 0;
+static atomic_uint gTuckOwnTrayWindowNumber = 0;
+static atomic_int gTuckOwnTrayX = 0;
+static atomic_int gTuckOwnTrayW = 0;
+static atomic_bool gTuckOwnTrayValid = false;
 
 // Ordered event queue (replaces 120ms polling ticker).
 static NSCondition *gTuckEventCond = nil;
@@ -325,6 +329,7 @@ static void tuckRefreshPrimaryScreenMetricsOnMain(void) {
 // Forward declarations for native whale-tail separator renderer & animation control.
 static void tuckStopWhaleAnimTimer(void);
 static void tuckStartWhaleHoverPulse(void);
+static void tuckUpdateStatusItemWindowNumbers(void);
 
 @interface TuckMenuBarButtonTarget : NSObject
 - (void)onSeparatorClick:(id)sender;
@@ -341,6 +346,17 @@ static void tuckStartWhaleHoverPulse(void);
             int ax = 0, ay = 32;
             uint32_t disp = 0;
             tuckCurrentSeparatorAnchor(&ax, &ay, &disp);
+            BOOL optHeld = (([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0);
+            if (optHeld && atomic_load(&gTuckAlwaysHiddenEnabled)) {
+                tuckPushMenuBarEvent(@{
+                    @"type": @"toggle_always_hidden",
+                    @"source": @"option_click",
+                    @"anchor_x": @(ax),
+                    @"anchor_y": @(ay),
+                    @"display_id": @(disp),
+                });
+                return;
+            }
             tuckPushMenuBarEvent(@{
                 @"type": @"toggle",
                 @"source": @"click",
@@ -889,6 +905,7 @@ static void tuckInstallAuxMonitorsOnce(void) {
                 } @finally {
                     [gTuckProbeCacheLock unlock];
                 }
+                tuckUpdateStatusItemWindowNumbers();
                 tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_launch"});
             } @catch (NSException *ex) {
                 (void)ex;
@@ -912,6 +929,7 @@ static void tuckInstallAuxMonitorsOnce(void) {
                 } @finally {
                     [gTuckProbeCacheLock unlock];
                 }
+                tuckUpdateStatusItemWindowNumbers();
                 tuckPushMenuBarEvent(@{@"type": @"layout_changed", @"source": @"app_terminate"});
             } @catch (NSException *ex) {
                 (void)ex;
@@ -935,6 +953,7 @@ static void tuckInstallAuxMonitorsOnce(void) {
             (void)n;
             @try {
                 tuckRefreshPrimaryScreenMetricsOnMain();
+                tuckUpdateStatusItemWindowNumbers();
                 [gTuckProbeCacheLock lock];
                 @try {
                     gTuckCachedAutoHideAt = 0;
@@ -982,7 +1001,6 @@ static void tuckSanitizeSavedStatusItemPositions(void) {
     }
 
     NSDictionary<NSString *, id> *all = [ud dictionaryRepresentation];
-    BOOL hasTrayRightOfSep = NO;
     NSMutableArray<NSString *> *badTrayKeys = [NSMutableArray array];
     double guardPos = hasSep ? sepVal : (hasSpacer ? spacerVal : 0.0);
 
@@ -997,14 +1015,16 @@ static void tuckSanitizeSavedStatusItemPositions(void) {
                     [badTrayKeys addObject:k];
                 } else if (guardPos > 0.0 && v >= guardPos - 1.0) {
                     [badTrayKeys addObject:k];
-                } else if (hasSep && v < sepVal - 1.0) {
-                    hasTrayRightOfSep = YES;
                 }
             }
         }
     }
 
-    if (badTrayKeys.count > 0 || (hasSep && !hasTrayRightOfSep)) {
+    // Only reset saved positions when values are provably corrupted or inverted.
+    // On macOS 26 (and whenever the user has not dragged Tuck's tray icon), NSUserDefaults
+    // has no "Item-*" key at all; wiping separator/spacer positions on its absence would
+    // reset the separator to the far left of every icon on every launch.
+    if (badTrayKeys.count > 0) {
         reset = YES;
     }
     for (NSString *k in badTrayKeys) {
@@ -1020,26 +1040,54 @@ static void tuckSanitizeSavedStatusItemPositions(void) {
 
 static void tuckUpdateStatusItemWindowNumbers(void) {
     uint32_t sepNum = 0, spacerNum = 0, ahSepNum = 0, ahSpacerNum = 0;
-    if (gTuckSeparatorItem && gTuckSeparatorItem.button && gTuckSeparatorItem.button.window) {
-        NSInteger wn = gTuckSeparatorItem.button.window.windowNumber;
-        if (wn > 0) sepNum = (uint32_t)wn;
-    }
-    if (gTuckSpacerItem && gTuckSpacerItem.button && gTuckSpacerItem.button.window) {
-        NSInteger wn = gTuckSpacerItem.button.window.windowNumber;
-        if (wn > 0) spacerNum = (uint32_t)wn;
-    }
-    if (gTuckAHSeparatorItem && gTuckAHSeparatorItem.button && gTuckAHSeparatorItem.button.window) {
-        NSInteger wn = gTuckAHSeparatorItem.button.window.windowNumber;
-        if (wn > 0) ahSepNum = (uint32_t)wn;
-    }
-    if (gTuckAHSpacerItem && gTuckAHSpacerItem.button && gTuckAHSpacerItem.button.window) {
-        NSInteger wn = gTuckAHSpacerItem.button.window.windowNumber;
-        if (wn > 0) ahSpacerNum = (uint32_t)wn;
-    }
+    NSWindow *sepWin = (gTuckSeparatorItem && gTuckSeparatorItem.button) ? gTuckSeparatorItem.button.window : nil;
+    NSWindow *spacerWin = (gTuckSpacerItem && gTuckSpacerItem.button) ? gTuckSpacerItem.button.window : nil;
+    NSWindow *ahSepWin = (gTuckAHSeparatorItem && gTuckAHSeparatorItem.button) ? gTuckAHSeparatorItem.button.window : nil;
+    NSWindow *ahSpacerWin = (gTuckAHSpacerItem && gTuckAHSpacerItem.button) ? gTuckAHSpacerItem.button.window : nil;
+    if (sepWin && sepWin.windowNumber > 0) sepNum = (uint32_t)sepWin.windowNumber;
+    if (spacerWin && spacerWin.windowNumber > 0) spacerNum = (uint32_t)spacerWin.windowNumber;
+    if (ahSepWin && ahSepWin.windowNumber > 0) ahSepNum = (uint32_t)ahSepWin.windowNumber;
+    if (ahSpacerWin && ahSpacerWin.windowNumber > 0) ahSpacerNum = (uint32_t)ahSpacerWin.windowNumber;
     atomic_store(&gTuckSepWindowNumber, sepNum);
     atomic_store(&gTuckSpacerWindowNumber, spacerNum);
     atomic_store(&gTuckAHSepWindowNumber, ahSepNum);
     atomic_store(&gTuckAHSpacerWindowNumber, ahSpacerNum);
+
+    // Track Tuck's own tray NSStatusBarWindow (created by desktop.NewTray) directly from
+    // AppKit so macOS 26 Control Center hosting can never leak Tuck's whale tray icon into
+    // managed Visible items even before async AX resolves.
+    uint32_t trayNum = 0;
+    int trayX = 0;
+    int trayW = 0;
+    BOOL trayValid = NO;
+    if (NSApp != nil) {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        NSScreen *primarySc = screens.firstObject;
+        for (NSWindow *w in [NSApp windows]) {
+            if (!w || w == sepWin || w == spacerWin || w == ahSepWin || w == ahSpacerWin) continue;
+            NSString *cls = NSStringFromClass([w class]);
+            if (![cls containsString:@"StatusBar"]) continue;
+            NSRect wf = w.frame;
+            if (!isfinite(wf.origin.x) || !isfinite(wf.size.width) || wf.size.width < 12.0 || wf.size.width > 240.0) continue;
+            if (w.windowNumber > 0) {
+                trayNum = (uint32_t)w.windowNumber;
+            }
+            NSScreen *sc = w.screen ?: primarySc;
+            if (sc) {
+                NSNumber *num = sc.deviceDescription[@"NSScreenNumber"];
+                CGDirectDisplayID disp = num ? (CGDirectDisplayID)[num unsignedIntValue] : CGMainDisplayID();
+                CGRect cgB = CGDisplayBounds(disp);
+                trayX = (int)llround(cgB.origin.x + (NSMinX(wf) - sc.frame.origin.x));
+                trayW = (int)llround(NSWidth(wf));
+                trayValid = YES;
+                break;
+            }
+        }
+    }
+    atomic_store(&gTuckOwnTrayWindowNumber, trayNum);
+    atomic_store(&gTuckOwnTrayX, trayX);
+    atomic_store(&gTuckOwnTrayW, trayW);
+    atomic_store(&gTuckOwnTrayValid, trayValid);
 }
 
 static void tuckCreateStatusItems(NSStatusBar *bar, BOOL alwaysHiddenEnabled) {
@@ -1345,39 +1393,11 @@ void tuck_menubar_set_controller_v2(
                         }
                     }
 
-                    // Verify physical order: spacer MUST sit to the LEFT of separator.
-                    NSWindow *sepWin = gTuckSeparatorItem.button.window;
-                    NSWindow *spacerWin = gTuckSpacerItem.button.window;
-                    if (sepWin != nil && spacerWin != nil) {
-                        CGFloat sepMinX = NSMinX(sepWin.frame);
-                        CGFloat spacerMinX = NSMinX(spacerWin.frame);
-                        if (spacerMinX > sepMinX + 2.0) {
-                            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.separator"];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.spacer"];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_sep"];
-                            [ud removeObjectForKey:@"NSStatusItem Preferred Position dev.pocketlake.tuck.menubar.always_hidden_spacer"];
-                            tuckStopWhaleAnimTimer();
-                            tuckClearSeparatorTrackingArea();
-                            if (gTuckAHSpacerItem) { [bar removeStatusItem:gTuckAHSpacerItem]; gTuckAHSpacerItem = nil; }
-                            if (gTuckAHSeparatorItem) { [bar removeStatusItem:gTuckAHSeparatorItem]; gTuckAHSeparatorItem = nil; }
-                            if (gTuckSpacerItem) { [bar removeStatusItem:gTuckSpacerItem]; gTuckSpacerItem = nil; }
-                            if (gTuckSeparatorItem) { [bar removeStatusItem:gTuckSeparatorItem]; gTuckSeparatorItem = nil; }
-                            tuckCreateStatusItems(bar, always_hidden_enabled != 0);
-                            if (gTuckSeparatorItem.button) {
-                                tuckApplySeparatorVisual(
-                                    gTuckSeparatorItem.button,
-                                    styleStr,
-                                    visualCollapsed,
-                                    show_drag_markers != 0,
-                                    NO
-                                );
-                            }
-                            if (gTuckSpacerItem) {
-                                gTuckSpacerItem.length = wantSpacerLen;
-                            }
-                        }
-                    }
+                    // Note: do NOT synchronously tear down and recreate NSStatusItems by comparing
+                    // unsettled local NSWindow.frame right after changing .length — on macOS 26
+                    // Control Center lays out status items asynchronously and persists positions
+                    // internally. Any genuine physical order inversion is detected from settled
+                    // CGWindowList geometry and auto-repaired cleanly via window-anchored moves.
 
                     tuckUpdateStatusItemWindowNumbers();
                     atomic_store(&gTuckMenuBarEnabled, true);
@@ -1963,6 +1983,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     tuckEnsureMenuBarState();
     if ([NSThread isMainThread]) {
         tuckRefreshPrimaryScreenMetricsOnMain();
+        tuckUpdateStatusItemWindowNumbers();
     }
 
     CGDirectDisplayID activeDisps[16];
@@ -2009,6 +2030,10 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     uint32_t spacerWinNum = atomic_load(&gTuckSpacerWindowNumber);
     uint32_t ahSepWinNum = atomic_load(&gTuckAHSepWindowNumber);
     uint32_t ahSpacerWinNum = atomic_load(&gTuckAHSpacerWindowNumber);
+    uint32_t ownTrayWinNum = atomic_load(&gTuckOwnTrayWindowNumber);
+    int ownTrayX = atomic_load(&gTuckOwnTrayX);
+    int ownTrayW = atomic_load(&gTuckOwnTrayW);
+    BOOL ownTrayValid = atomic_load(&gTuckOwnTrayValid);
 
     NSMutableArray<NSMutableArray<NSDictionary *> *> *winsByDisp = [NSMutableArray arrayWithCapacity:dispCount];
     for (uint32_t i = 0; i < dispCount; i++) {
@@ -2017,6 +2042,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     NSMutableArray<NSDictionary *> *allStatusWins = [NSMutableArray array];
 
     int activeSepDispIdx = -1;
+    BOOL activeSepOnScreen = NO;
     NSArray *arr = (__bridge NSArray *)list;
     for (id winObj in arr) {
         if (![winObj isKindOfClass:[NSDictionary class]]) continue;
@@ -2059,35 +2085,82 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         };
         [allStatusWins addObject:rec];
 
-        int matchedDisp = -1;
-        double bestScore = 1e18;
-        for (uint32_t i = 0; i < dispCount; i++) {
-            CGRect db = dispBounds[i];
-            if (fabs(rect.origin.y - db.origin.y) > 2.5) continue;
-            BOOL insideX = (rect.origin.x >= db.origin.x - 2.0 && rect.origin.x < db.origin.x + db.size.width + 2.0);
-            if (insideX) {
-                matchedDisp = (int)i;
-                break;
+        if ((sepWinNum != 0 && wid == sepWinNum) || [title isEqualToString:@"dev.pocketlake.tuck.menubar.separator"]) {
+            int sepMatched = -1;
+            double bestScore = 1e18;
+            for (uint32_t i = 0; i < dispCount; i++) {
+                CGRect db = dispBounds[i];
+                if (fabs(rect.origin.y - db.origin.y) > 2.5) continue;
+                if (rect.origin.x >= db.origin.x - 2.0 && rect.origin.x < db.origin.x + db.size.width + 2.0) {
+                    sepMatched = (int)i;
+                    break;
+                }
+                double dist = fabs(rect.origin.x - db.origin.x);
+                if (rect.origin.x < db.origin.x && dist < bestScore) {
+                    bestScore = dist;
+                    sepMatched = (int)i;
+                }
             }
-            double dist = fabs(rect.origin.x - db.origin.x);
-            if (rect.origin.x < db.origin.x && dist < bestScore) {
-                bestScore = dist;
-                matchedDisp = (int)i;
+            if (sepMatched >= 0 && (!activeSepOnScreen || winOnScreen)) {
+                activeSepDispIdx = sepMatched;
+                activeSepOnScreen = winOnScreen;
             }
         }
-        if (matchedDisp < 0) continue;
-
-        if ((sepWinNum != 0 && wid == sepWinNum) || [title containsString:@"dev.pocketlake.tuck.menubar.separator"]) {
-            activeSepDispIdx = matchedDisp;
-        }
-        [winsByDisp[(NSUInteger)matchedDisp] addObject:rec];
     }
     CFRelease(list);
 
-    NSDictionary *conflictInfo = tuckDetectExternalManagers(allStatusWins, myPID, sepWinNum, spacerWinNum, ahSepWinNum, ahSpacerWinNum);
-
     int scanDispIdx = activeSepDispIdx >= 0 ? activeSepDispIdx : 0;
     CGRect scanBounds = dispBounds[scanDispIdx];
+
+    // Assign every status window to its true display, keeping off-screen windows pushed left
+    // of scanDispIdx (such as collapsed spacers and hidden icons on a multi-monitor setup
+    // with a display to the left of the active display) bound to scanDispIdx instead of
+    // misassigning them to the left-side display.
+    for (NSDictionary *rec in allStatusWins) {
+        CGWindowID wid = [rec[@"wid"] unsignedIntValue];
+        NSString *title = rec[@"title"] ?: @"";
+        BOOL winOnScreen = [rec[@"on_screen"] boolValue];
+        double rx = [rec[@"x"] doubleValue];
+        double ry = [rec[@"y"] doubleValue];
+
+        BOOL isTuckCtrl = (sepWinNum != 0 && wid == sepWinNum) ||
+                          (spacerWinNum != 0 && wid == spacerWinNum) ||
+                          (ahSepWinNum != 0 && wid == ahSepWinNum) ||
+                          (ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
+                          [title isEqualToString:@"dev.pocketlake.tuck.menubar.separator"] ||
+                          [title isEqualToString:@"dev.pocketlake.tuck.menubar.spacer"] ||
+                          [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_sep"] ||
+                          [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_spacer"];
+
+        int matchedDisp = -1;
+        if (!winOnScreen && fabs(ry - scanBounds.origin.y) <= 2.5 && rx < scanBounds.origin.x) {
+            if (isTuckCtrl || rx < scanBounds.origin.x - 400.0) {
+                matchedDisp = scanDispIdx;
+            }
+        }
+        if (matchedDisp < 0) {
+            double bestScore = 1e18;
+            for (uint32_t i = 0; i < dispCount; i++) {
+                CGRect db = dispBounds[i];
+                if (fabs(ry - db.origin.y) > 2.5) continue;
+                BOOL insideX = (rx >= db.origin.x - 2.0 && rx < db.origin.x + db.size.width + 2.0);
+                if (insideX) {
+                    matchedDisp = (int)i;
+                    break;
+                }
+                double dist = fabs(rx - db.origin.x);
+                if (rx < db.origin.x && dist < bestScore) {
+                    bestScore = dist;
+                    matchedDisp = (int)i;
+                }
+            }
+        }
+        if (matchedDisp < 0) continue;
+        [winsByDisp[(NSUInteger)matchedDisp] addObject:rec];
+    }
+
+    NSDictionary *conflictInfo = tuckDetectExternalManagers(allStatusWins, myPID, sepWinNum, spacerWinNum, ahSepWinNum, ahSpacerWinNum);
+
     CGDirectDisplayID scanDispID = activeDisps[scanDispIdx];
     int screenOriginX = (int)llround(scanBounds.origin.x);
     int screenW = (int)llround(scanBounds.size.width);
@@ -2103,18 +2176,22 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     NSMutableArray<NSDictionary *> *rawWins = [NSMutableArray array];
     BOOL sepFound = NO;
     CGWindowID sepWID = 0;
+    pid_t sepOwnerPID = 0;
     int sepX = 0, sepY = 0, sepW = 0, sepH = 0;
     BOOL sepOnScreen = NO;
     BOOL spacerFound = NO;
     CGWindowID spacerWID = 0;
+    pid_t spacerOwnerPID = 0;
     int spacerX = 0, spacerY = 0, spacerW = 0, spacerH = 0;
     BOOL spacerOnScreen = NO;
     BOOL ahSepFound = NO;
     CGWindowID ahSepWID = 0;
+    pid_t ahSepOwnerPID = 0;
     int ahSepX = 0, ahSepY = 0, ahSepW = 0, ahSepH = 0;
     BOOL ahSepOnScreen = NO;
     BOOL ahSpacerFound = NO;
     CGWindowID ahSpacerWID = 0;
+    pid_t ahSpacerOwnerPID = 0;
     int ahSpacerX = 0, ahSpacerY = 0, ahSpacerW = 0, ahSpacerH = 0;
     BOOL ahSpacerOnScreen = NO;
     BOOL anyOnScreenStatusWin = NO;
@@ -2124,6 +2201,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     // on this display BEFORE filtering candidate items (eliminates CGWindowList order dependence).
     for (NSDictionary *w in winsByDisp[(NSUInteger)scanDispIdx]) {
         CGWindowID wid = [w[@"wid"] unsignedIntValue];
+        pid_t ownerPID = (pid_t)[w[@"pid"] intValue];
         NSString *title = w[@"title"];
         BOOL winOnScreen = [w[@"on_screen"] boolValue];
         double winAlpha = [w[@"alpha"] doubleValue];
@@ -2131,6 +2209,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         int y = [w[@"y"] intValue];
         int width = [w[@"w"] intValue];
         int height = [w[@"h"] intValue];
+        BOOL ctrlOnScreen = winOnScreen && x >= screenOriginX;
 
         if (winOnScreen && winAlpha > 0.01 && x >= screenOriginX && width >= 12) {
             anyOnScreenStatusWin = YES;
@@ -2139,55 +2218,67 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         BOOL isAHSpacer = (ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
                           [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_spacer"];
         if (isAHSpacer) {
-            ahSpacerFound = YES;
-            ahSpacerWID = wid;
-            ahSpacerX = x;
-            ahSpacerY = y;
-            ahSpacerW = width;
-            ahSpacerH = height;
-            ahSpacerOnScreen = winOnScreen && x >= screenOriginX;
+            if (!ahSpacerFound || (ctrlOnScreen && !ahSpacerOnScreen) || (ctrlOnScreen == ahSpacerOnScreen && wid > ahSpacerWID)) {
+                ahSpacerFound = YES;
+                ahSpacerWID = wid;
+                ahSpacerOwnerPID = ownerPID;
+                ahSpacerX = x;
+                ahSpacerY = y;
+                ahSpacerW = width;
+                ahSpacerH = height;
+                ahSpacerOnScreen = ctrlOnScreen;
+            }
             continue;
         }
         BOOL isAHSep = (ahSepWinNum != 0 && wid == ahSepWinNum) ||
                        [title containsString:@"dev.pocketlake.tuck.menubar.always_hidden_sep"];
         if (isAHSep) {
-            ahSepFound = YES;
-            ahSepWID = wid;
-            ahSepX = x;
-            ahSepY = y;
-            ahSepW = width;
-            ahSepH = height;
-            ahSepOnScreen = winOnScreen && x >= screenOriginX;
+            if (!ahSepFound || (ctrlOnScreen && !ahSepOnScreen) || (ctrlOnScreen == ahSepOnScreen && wid > ahSepWID)) {
+                ahSepFound = YES;
+                ahSepWID = wid;
+                ahSepOwnerPID = ownerPID;
+                ahSepX = x;
+                ahSepY = y;
+                ahSepW = width;
+                ahSepH = height;
+                ahSepOnScreen = ctrlOnScreen;
+            }
             continue;
         }
         BOOL isSpacer = (spacerWinNum != 0 && wid == spacerWinNum) ||
                         [title isEqualToString:@"dev.pocketlake.tuck.menubar.spacer"];
         if (isSpacer) {
-            spacerFound = YES;
-            spacerWID = wid;
-            spacerX = x;
-            spacerY = y;
-            spacerW = width;
-            spacerH = height;
-            spacerOnScreen = winOnScreen && x >= screenOriginX;
+            if (!spacerFound || (ctrlOnScreen && !spacerOnScreen) || (ctrlOnScreen == spacerOnScreen && wid > spacerWID)) {
+                spacerFound = YES;
+                spacerWID = wid;
+                spacerOwnerPID = ownerPID;
+                spacerX = x;
+                spacerY = y;
+                spacerW = width;
+                spacerH = height;
+                spacerOnScreen = ctrlOnScreen;
+            }
             continue;
         }
         BOOL isSeparator = (sepWinNum != 0 && wid == sepWinNum) ||
                            [title isEqualToString:@"dev.pocketlake.tuck.menubar.separator"];
         if (isSeparator) {
-            sepFound = YES;
-            sepWID = wid;
-            sepX = x;
-            sepY = y;
-            sepW = width;
-            sepH = height;
-            sepOnScreen = winOnScreen && x >= screenOriginX;
+            if (!sepFound || (ctrlOnScreen && !sepOnScreen) || (ctrlOnScreen == sepOnScreen && wid > sepWID)) {
+                sepFound = YES;
+                sepWID = wid;
+                sepOwnerPID = ownerPID;
+                sepX = x;
+                sepY = y;
+                sepW = width;
+                sepH = height;
+                sepOnScreen = ctrlOnScreen;
+            }
             continue;
         }
     }
 
     // Pass 2: collect genuine managed menu bar items while rejecting invisible (alpha<=0.01),
-    // ordered-out/hidden visible-band ghosts, and prohibited background helper processes.
+    // ordered-out/hidden visible-band ghosts, Tuck's own tray window, and prohibited background helpers.
     for (NSDictionary *w in winsByDisp[(NSUInteger)scanDispIdx]) {
         CGWindowID wid = [w[@"wid"] unsignedIntValue];
         pid_t ownerPID = (pid_t)[w[@"pid"] intValue];
@@ -2201,7 +2292,12 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         if ((ahSpacerWinNum != 0 && wid == ahSpacerWinNum) ||
             (ahSepWinNum != 0 && wid == ahSepWinNum) ||
             (spacerWinNum != 0 && wid == spacerWinNum) ||
-            (sepWinNum != 0 && wid == sepWinNum)) {
+            (sepWinNum != 0 && wid == sepWinNum) ||
+            (ownTrayWinNum != 0 && wid == ownTrayWinNum)) {
+            continue;
+        }
+        if (ownTrayValid && ownTrayW >= 12 && [title hasPrefix:@"Item-"] &&
+            abs(x - ownTrayX) <= 4 && abs(width - ownTrayW) <= 6) {
             continue;
         }
         if (winAlpha <= 0.01) continue;
@@ -2240,6 +2336,23 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     BOOL spacerOrderValid = YES;
     if (sepFound && spacerFound) {
         spacerOrderValid = (spacerX <= sepX + 2);
+    }
+    BOOL ahOrderValid = YES;
+    if (ahSepFound) {
+        if (spacerFound && spacerOrderValid && ahSepX > spacerX + 2) {
+            ahOrderValid = NO;
+        } else if (sepFound && ahSepX > sepX + 2) {
+            ahOrderValid = NO;
+        }
+    }
+    if (ahSpacerFound) {
+        if (ahSepFound && ahSpacerX > ahSepX + 2) {
+            ahOrderValid = NO;
+        } else if (spacerFound && spacerOrderValid && ahSpacerX > spacerX + 2) {
+            ahOrderValid = NO;
+        } else if (sepFound && ahSpacerX > sepX + 2) {
+            ahOrderValid = NO;
+        }
     }
 
     // Secondary unnotched display mirror discovery (for notch-blocked primary displays).
@@ -2358,9 +2471,9 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         // Ground-truth three-zone classification:
         // [Always-Hidden] < ahSpacer/ahSep < [Hidden] < spacer/sep < [Visible]
         NSString *zone = @"visible";
-        if (ahSpacerFound && centerX < ahSpacerX) {
+        if (ahOrderValid && ahSpacerFound && centerX < ahSpacerX) {
             zone = @"always_hidden";
-        } else if (ahSepFound && !ahSpacerFound && centerX < ahSepX) {
+        } else if (ahOrderValid && ahSepFound && !ahSpacerFound && centerX < ahSepX) {
             zone = @"always_hidden";
         } else if (spacerFound && spacerOrderValid) {
             zone = (centerX < spacerX) ? @"hidden" : @"visible";
@@ -2435,6 +2548,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         @"external_spacer_count": conflictInfo[@"external_spacer_count"],
         @"separator_found": tuckJSONBool(sepFound),
         @"separator_window_id": @(sepWID),
+        @"separator_owner_pid": @(sepOwnerPID),
         @"separator_x": @(sepX),
         @"separator_y": @(sepY),
         @"separator_width": @(sepW),
@@ -2442,14 +2556,17 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         @"separator_on_screen": tuckJSONBool(sepOnScreen),
         @"spacer_found": tuckJSONBool(spacerFound),
         @"spacer_window_id": @(spacerWID),
+        @"spacer_owner_pid": @(spacerOwnerPID),
         @"spacer_x": @(spacerX),
         @"spacer_y": @(spacerY),
         @"spacer_width": @(spacerW),
         @"spacer_height": @(spacerH),
         @"spacer_on_screen": tuckJSONBool(spacerOnScreen),
         @"spacer_order_valid": tuckJSONBool(spacerOrderValid),
+        @"always_hidden_order_valid": tuckJSONBool(ahOrderValid),
         @"always_hidden_sep_found": tuckJSONBool(ahSepFound),
         @"always_hidden_sep_window_id": @(ahSepWID),
+        @"always_hidden_sep_owner_pid": @(ahSepOwnerPID),
         @"always_hidden_sep_x": @(ahSepX),
         @"always_hidden_sep_y": @(ahSepY),
         @"always_hidden_sep_width": @(ahSepW),
@@ -2457,6 +2574,7 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         @"always_hidden_sep_on_screen": tuckJSONBool(ahSepOnScreen),
         @"always_hidden_spacer_found": tuckJSONBool(ahSpacerFound),
         @"always_hidden_spacer_window_id": @(ahSpacerWID),
+        @"always_hidden_spacer_owner_pid": @(ahSpacerOwnerPID),
         @"always_hidden_spacer_x": @(ahSpacerX),
         @"always_hidden_spacer_y": @(ahSpacerY),
         @"always_hidden_spacer_width": @(ahSpacerW),
@@ -3274,7 +3392,10 @@ static BOOL tuckReadCurrentCursor(CGPoint *outPt) {
 }
 
 static BOOL tuckAnyUserMouseButtonOrModifierActive(void) {
-    CGEventSourceStateID st = kCGEventSourceStateCombinedSessionState;
+    // Query hardware HID state (NOT CombinedSessionState) so Tuck's own synthetic
+    // kCGSessionEventTap Cmd-drag events never self-trigger user_intervened (-10)
+    // on consecutive moves while still immediately yielding to any physical user input.
+    CGEventSourceStateID st = kCGEventSourceStateHIDSystemState;
     for (uint32_t btn = 0; btn < 8; btn++) {
         if (CGEventSourceButtonState(st, (CGMouseButton)btn)) {
             return YES;
@@ -3288,14 +3409,14 @@ static BOOL tuckAnyUserMouseButtonOrModifierActive(void) {
     return activeMods != 0;
 }
 
-// Returns the minimum idle duration in milliseconds since the user's last mouse
-// movement, drag, button press/release, scroll wheel, or key event. Returns 0
-// immediately whenever any mouse button or modifier key is actively held.
+// Returns the minimum idle duration in milliseconds since the user's last physical hardware
+// mouse movement, drag, button press/release, scroll wheel, or key event. Returns 0
+// immediately whenever any hardware mouse button or modifier key is actively held.
 int32_t tuck_menubar_user_idle_ms(void) {
     if (tuckAnyUserMouseButtonOrModifierActive()) {
         return 0;
     }
-    CGEventSourceStateID st = kCGEventSourceStateCombinedSessionState;
+    CGEventSourceStateID st = kCGEventSourceStateHIDSystemState;
     const CGEventType types[] = {
         kCGEventMouseMoved,
         kCGEventLeftMouseDown,

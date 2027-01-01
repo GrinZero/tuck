@@ -9,18 +9,58 @@ import (
 	"github.com/pocketlake/tuck/internal/config"
 )
 
+// IsSpacerOrderValid reports whether Tuck's hidden spacer sits strictly to the left of the separator.
+func IsSpacerOrderValid(snap LiveSnapshot) bool {
+	if !snap.SeparatorFound || !snap.SpacerFound {
+		return true
+	}
+	if snap.SpacerX > snap.SeparatorX+2 {
+		return false
+	}
+	return snap.SpacerOrderValid
+}
+
+// IsAlwaysHiddenOrderValid reports whether Tuck's 3rd-zone control items (always_hidden_spacer,
+// always_hidden_sep) sit strictly to the left of the hidden spacer and separator.
+// Computed directly from measured coordinates so out-of-order 3rd-zone controls can never
+// misclassify Visible or Hidden icons into Always-Hidden.
+func IsAlwaysHiddenOrderValid(snap LiveSnapshot) bool {
+	spacerValid := IsSpacerOrderValid(snap)
+	if snap.AlwaysHiddenSepFound {
+		if snap.SpacerFound && spacerValid && snap.AlwaysHiddenSepX > snap.SpacerX+2 {
+			return false
+		}
+		if snap.SeparatorFound && snap.AlwaysHiddenSepX > snap.SeparatorX+2 {
+			return false
+		}
+	}
+	if snap.AlwaysHiddenSpacerFound {
+		if snap.AlwaysHiddenSepFound && snap.AlwaysHiddenSpacerX > snap.AlwaysHiddenSepX+2 {
+			return false
+		}
+		if snap.SpacerFound && spacerValid && snap.AlwaysHiddenSpacerX > snap.SpacerX+2 {
+			return false
+		}
+		if snap.SeparatorFound && snap.AlwaysHiddenSpacerX > snap.SeparatorX+2 {
+			return false
+		}
+	}
+	return true
+}
+
 // ClassifyZone determines the true zone ("always_hidden", "hidden", or "visible") of an item
 // from its real horizontal center relative to Tuck's spacers/separators.
 // When strict verification is required, callers must also confirm snap.SeparatorFound is true
 // (never trusting an onScreen fallback to declare a move successful).
 func ClassifyZone(itemCenterX int, snap LiveSnapshot, onScreen bool) string {
-	if snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSpacerX {
+	ahValid := IsAlwaysHiddenOrderValid(snap)
+	if ahValid && snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSpacerX {
 		return string(SectionAlwaysHidden)
 	}
-	if snap.AlwaysHiddenSepFound && !snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSepX {
+	if ahValid && snap.AlwaysHiddenSepFound && !snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSepX {
 		return string(SectionAlwaysHidden)
 	}
-	if snap.SpacerFound && snap.SpacerOrderValid {
+	if snap.SpacerFound && IsSpacerOrderValid(snap) {
 		if itemCenterX < snap.SpacerX {
 			return string(SectionHidden)
 		}
@@ -492,15 +532,20 @@ func ComputeWindowMovePlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 	if len(secItems) > 0 {
 		switch intent.TargetSection {
 		case SectionVisible:
-			// Anchor left of the leftmost visible item (safely left of Clock/BentoBox/Siri).
-			anchor := secItems[0]
-			return WindowMovePlan{
-				SrcWindowID:    item.WindowID,
-				OwnerPID:       ownerPID,
-				TargetWindowID: anchor.WindowID,
-				PlaceLeft:      true,
-				TargetLabel:    anchor.Owner,
-			}, nil
+			// Anchor left of the leftmost visible item sitting strictly right of the separator
+			// (avoiding any stray item parked between spacer and separator, and staying safely
+			// left of Clock/BentoBox/Siri).
+			for _, anchor := range secItems {
+				if anchor.X >= snap.SeparatorX+snap.SeparatorWidth-2 {
+					return WindowMovePlan{
+						SrcWindowID:    item.WindowID,
+						OwnerPID:       ownerPID,
+						TargetWindowID: anchor.WindowID,
+						PlaceLeft:      true,
+						TargetLabel:    anchor.Owner,
+					}, nil
+				}
+			}
 		default: // SectionHidden, SectionAlwaysHidden
 			// Anchor right of the rightmost item in the hidden section (appends at section end, matching Ice).
 			anchor := secItems[len(secItems)-1]
@@ -518,7 +563,7 @@ func ComputeWindowMovePlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 	switch intent.TargetSection {
 	case SectionHidden:
 		if snap.SpacerFound {
-			if !snap.SpacerOrderValid {
+			if !IsSpacerOrderValid(snap) {
 				return WindowMovePlan{}, fmt.Errorf("顶栏分隔符与撑开条顺序异常，请关闭后重新开启顶栏收纳")
 			}
 			if snap.SpacerWindowID != 0 && snap.SpacerWidth > 0 {
@@ -551,6 +596,9 @@ func ComputeWindowMovePlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 		return WindowMovePlan{}, fmt.Errorf("未找到隐藏区控制锚点窗口，无法执行跨区移动")
 
 	case SectionAlwaysHidden:
+		if !IsAlwaysHiddenOrderValid(snap) {
+			return WindowMovePlan{}, fmt.Errorf("始终隐藏区控制锚点顺序异常")
+		}
 		if snap.AlwaysHiddenSpacerFound {
 			if snap.AlwaysHiddenSpacerWindowID != 0 && snap.AlwaysHiddenSpacerWidth > 0 {
 				return WindowMovePlan{
@@ -787,8 +835,11 @@ func VerifyMoveResult(orig LiveMenuItem, intent MoveIntent, beforeSnap, afterSna
 	if !afterSnap.SeparatorFound {
 		return LiveMenuItem{}, false, "回读快照缺失分隔符边界，拒绝按在屏状态猜测结果"
 	}
-	if afterSnap.SpacerFound && !afterSnap.SpacerOrderValid {
+	if afterSnap.SpacerFound && !IsSpacerOrderValid(afterSnap) {
 		return LiveMenuItem{}, false, "回读快照检测到分隔符与撑开条顺序异常"
+	}
+	if intent.TargetSection == SectionAlwaysHidden && !IsAlwaysHiddenOrderValid(afterSnap) {
+		return LiveMenuItem{}, false, "回读快照检测到始终隐藏区控制锚点顺序异常"
 	}
 	if beforeSnap.DisplayID != 0 && afterSnap.DisplayID != 0 && beforeSnap.DisplayID != afterSnap.DisplayID {
 		return LiveMenuItem{}, false, "拖拽期间活跃显示器发生变化，已中止校验"

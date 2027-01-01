@@ -3,14 +3,36 @@
 package menubar_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/pocketlake/tuck/internal/plugin"
 	"github.com/pocketlake/tuck/internal/plugins/menubar"
 	"github.com/pocketlake/tuck/internal/sysbridge"
 )
+
+func maybeCaptureMenuBar(t *testing.T, filename string) {
+	t.Helper()
+	dir := os.Getenv("TUCK_LIVE_CAPTURE_DIR")
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Logf("capture mkdir failed: %v", err)
+		return
+	}
+	out := filepath.Join(dir, filename)
+	if err := exec.Command("screencapture", "-x", "-R", "0,0,1728,44", out).Run(); err != nil {
+		t.Logf("screencapture %s failed: %v", out, err)
+		return
+	}
+	t.Logf("CAPTURED_MENUBAR: %s", out)
+}
 
 func probeLiveSnapshot(t *testing.T) menubar.LiveSnapshot {
 	t.Helper()
@@ -43,6 +65,64 @@ func TestLiveMacOS26ProbeDump(t *testing.T) {
 		t.Logf("  wid=%5d ownerPID=%5d srcPID=%5d zone=%-13s on=%-5v immov=%-5v x=%5d w=%3d owner=%q title=%q key=%q",
 			it.WindowID, it.OwnerPID, it.SourcePID, it.Zone, it.OnScreen, it.Immovable, it.X, it.Width, it.Owner, it.Title, it.StableKey())
 	}
+	if dumpPath := os.Getenv("TUCK_LIVE_PROBE_JSON_OUT"); dumpPath != "" {
+		// Also attach real 2x captured icons so UI verification renders real live pixels.
+		var wids []uint32
+		for _, it := range snap.Items {
+			if it.WindowID != 0 {
+				wids = append(wids, it.WindowID)
+			}
+		}
+		if len(wids) > 0 {
+			p := menubar.New(plugin.HostCallbacks{}, false)
+			_ = p.Activate()
+			p.SetPreviewVisible(true)
+			p.RefreshLiveItems()
+			time.Sleep(500 * time.Millisecond)
+			st := p.Status()
+			_ = p.Close()
+			byWID := make(map[uint32]menubar.LiveMenuItem, len(st.LiveItems))
+			for _, it := range st.LiveItems {
+				byWID[it.WindowID] = it
+			}
+			for i := range snap.Items {
+				if enriched, ok := byWID[snap.Items[i].WindowID]; ok && len(enriched.PNGData) > 0 {
+					snap.Items[i].IconPNGB64 = base64.StdEncoding.EncodeToString(enriched.PNGData)
+					snap.Items[i].HasRealPixels = enriched.HasRealPixels
+				}
+			}
+		}
+		if raw, err := json.Marshal(snap); err == nil {
+			_ = os.WriteFile(dumpPath, raw, 0o644)
+			t.Logf("DUMPED_JSON: %s (%d bytes)", dumpPath, len(raw))
+		}
+	}
+	if os.Getenv("TUCK_LIVE_RESTORE_HIDDEN_TO_VISIBLE") == "1" {
+		for _, it := range snap.Items {
+			if it.Zone == string(menubar.SectionHidden) || it.Zone == string(menubar.SectionAlwaysHidden) {
+				cur := probeLiveSnapshot(t)
+				curItem, ok, _ := menubar.ResolveTargetIdentity(cur.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator)
+				if !ok {
+					continue
+				}
+				intent := menubar.MoveIntent{
+					ItemKey:       curItem.StableKey(),
+					WindowID:      curItem.WindowID,
+					TargetSection: menubar.SectionVisible,
+					Source:        "live_restore",
+				}
+				plan, err := menubar.ComputeWindowMovePlan(curItem, intent, cur)
+				if err != nil {
+					t.Fatalf("restore plan %q: %v", curItem.Owner, err)
+				}
+				if err := sysbridge.MenuBarMoveWindowAnchored(plan.SrcWindowID, plan.OwnerPID, plan.TargetWindowID, plan.PlaceLeft); err != nil {
+					t.Fatalf("restore move %q: %v", curItem.Owner, err)
+				}
+				time.Sleep(150 * time.Millisecond)
+				t.Logf("RESTORED_TO_VISIBLE: %q (wid=%d)", curItem.Owner, curItem.WindowID)
+			}
+		}
+	}
 }
 
 // TestLiveMacOS26IceWindowAnchoredMoveRoundTrip runs a real, reversible macOS menu bar move
@@ -59,10 +139,14 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 	if !before.SeparatorFound || !before.SpacerFound {
 		t.Fatalf("expected active Tuck separator & spacer on live menu bar: sep=%v spacer=%v", before.SeparatorFound, before.SpacerFound)
 	}
-	t.Logf("BEFORE: sep(wid=%d x=%d w=%d on=%v) spacer(wid=%d x=%d w=%d on=%v) notch=[%d..%d]",
-		before.SeparatorWindowID, before.SeparatorX, before.SeparatorWidth, before.SeparatorOnScreen,
-		before.SpacerWindowID, before.SpacerX, before.SpacerWidth, before.SpacerOnScreen,
-		before.NotchLeftX, before.NotchRightX)
+	t.Logf("BEFORE: sep(wid=%d pid=%d x=%d w=%d on=%v) spacer(wid=%d pid=%d x=%d w=%d on=%v valid=%v) ahValid=%v notch=[%d..%d]",
+		before.SeparatorWindowID, before.SeparatorOwnerPID, before.SeparatorX, before.SeparatorWidth, before.SeparatorOnScreen,
+		before.SpacerWindowID, before.SpacerOwnerPID, before.SpacerX, before.SpacerWidth, before.SpacerOnScreen, before.SpacerOrderValid,
+		before.AlwaysHiddenOrderValid, before.NotchLeftX, before.NotchRightX)
+	if before.SeparatorOwnerPID <= 0 || before.SpacerOwnerPID <= 0 {
+		t.Fatalf("expected non-zero control owner PIDs: sepPID=%d spacerPID=%d", before.SeparatorOwnerPID, before.SpacerOwnerPID)
+	}
+	maybeCaptureMenuBar(t, "01-menubar-before.png")
 
 	// Collect movable visible items that have a right neighbor we can anchor back to during restore.
 	var visible []menubar.LiveMenuItem
@@ -119,8 +203,16 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 				t.Errorf("RESTORE plan for %q failed: %v", curItem.Owner, err)
 				continue
 			}
-			if err := sysbridge.MenuBarMoveWindowAnchored(plan.SrcWindowID, plan.OwnerPID, plan.TargetWindowID, plan.PlaceLeft); err != nil {
-				t.Errorf("RESTORE move for %q failed: %v", curItem.Owner, err)
+			var moveErr error
+			for retry := 0; retry < 3; retry++ {
+				moveErr = sysbridge.MenuBarMoveWindowAnchored(plan.SrcWindowID, plan.OwnerPID, plan.TargetWindowID, plan.PlaceLeft)
+				if moveErr == nil {
+					break
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+			if moveErr != nil {
+				t.Errorf("RESTORE move for %q failed: %v", curItem.Owner, moveErr)
 				continue
 			}
 			time.Sleep(150 * time.Millisecond)
@@ -129,6 +221,7 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 			t.Logf("RESTORE %q (wid=%d): verified=%v msg=%q newX=%d zone=%s",
 				curItem.Owner, curItem.WindowID, verified, msg, restoredItem.X, restoredItem.Zone)
 		}
+		maybeCaptureMenuBar(t, "04-menubar-restored.png")
 	}()
 
 	// Execute consecutive moves from Visible -> Hidden!
@@ -164,6 +257,40 @@ func TestLiveMacOS26IceWindowAnchoredMoveRoundTrip(t *testing.T) {
 			idx+1, curItem.Owner, verified, msg, curItem.X, afterItem.X, afterItem.Zone, after.SeparatorX, after.SeparatorOnScreen, after.SpacerX)
 		if !verified {
 			t.Fatalf("step %d: VerifyMoveResult failed: %s", idx+1, msg)
+		}
+	}
+	maybeCaptureMenuBar(t, "02-menubar-hidden-2-items.png")
+
+	// Also verify 3rd-zone (Always-Hidden) move if always_hidden_spacer is active on this machine.
+	snapAH := probeLiveSnapshot(t)
+	if snapAH.AlwaysHiddenSpacerFound && len(moved) > 0 {
+		target := moved[0]
+		curItem, ok, ambig := menubar.ResolveTargetIdentity(snapAH.Items, target.item.StableKey(), target.item.WindowID, target.item.BundleID, target.item.Title, target.item.Disambiguator)
+		if ok && !ambig {
+			ahIntent := menubar.MoveIntent{
+				ItemKey:       curItem.StableKey(),
+				WindowID:      curItem.WindowID,
+				TargetSection: menubar.SectionAlwaysHidden,
+				Source:        "live_verify_ah",
+			}
+			ahPlan, ahErr := menubar.ComputeWindowMovePlan(curItem, ahIntent, snapAH)
+			if ahErr != nil {
+				t.Fatalf("AH ComputeWindowMovePlan failed: %v", ahErr)
+			}
+			t.Logf("STEP AH MOVE %q (wid=%d x=%d) -> targetWID=%d(%s) placeLeft=%v (ahSpacerX=%d)",
+				curItem.Owner, ahPlan.SrcWindowID, curItem.X, ahPlan.TargetWindowID, ahPlan.TargetLabel, ahPlan.PlaceLeft, snapAH.AlwaysHiddenSpacerX)
+			if err := sysbridge.MenuBarMoveWindowAnchored(ahPlan.SrcWindowID, ahPlan.OwnerPID, ahPlan.TargetWindowID, ahPlan.PlaceLeft); err != nil {
+				t.Fatalf("AH MenuBarMoveWindowAnchored failed: %v", err)
+			}
+			time.Sleep(150 * time.Millisecond)
+			afterAH := probeLiveSnapshot(t)
+			afterAHItem, verifiedAH, msgAH := menubar.VerifyMoveResult(curItem, ahIntent, snapAH, afterAH)
+			t.Logf("STEP AH AFTER %q: verified=%v msg=%q oldX=%d newX=%d zone=%s ahSpacerX=%d",
+				curItem.Owner, verifiedAH, msgAH, curItem.X, afterAHItem.X, afterAHItem.Zone, afterAH.AlwaysHiddenSpacerX)
+			if !verifiedAH {
+				t.Fatalf("AH VerifyMoveResult failed: %s", msgAH)
+			}
+			maybeCaptureMenuBar(t, "03-menubar-always-hidden.png")
 		}
 	}
 }

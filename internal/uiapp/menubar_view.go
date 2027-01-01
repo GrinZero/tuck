@@ -45,6 +45,22 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 		ctrl.SetMenuBarUIDragActive(false)
 	}
 
+	scheduleDragCancelCleanup := func() {
+		time.AfterFunc(240*time.Millisecond, func() {
+			if cx == nil || cx.Disposed() {
+				return
+			}
+			cx.Post(func() {
+				if cx.Disposed() {
+					return
+				}
+				if dragSourceKey.Get() != "" && !dragHover.Get().Active && time.Since(lastDragActivityAt.Get()) >= 200*time.Millisecond {
+					clearDragUI()
+				}
+			})
+		})
+	}
+
 	isNoOpDrop := func(payload menuBarDragPayload, zone menubar.Section, anchorKey string, anchorWID uint32, before bool) bool {
 		if payload.ItemKey == "" {
 			return true
@@ -328,6 +344,7 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 					dragHover.Set(menuBarDragHover{})
 					ctrl.SetMenuBarUIDragActive(false)
 				}
+				scheduleDragCancelCleanup()
 			},
 			OnDrop: func(ev core.DragEvent) {
 				if p, ok := ev.Value.(menuBarDragPayload); ok {
@@ -392,9 +409,12 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 				// Prevent accidental click-move immediately after any drag gesture or while a move is running.
 				if time.Since(lastDropAt.Get()) < 350*time.Millisecond ||
 					time.Since(lastDragActivityAt.Get()) < 350*time.Millisecond ||
-					dragSourceKey.Get() != "" ||
 					ctrl.IsMenuBarMoveInFlight() {
 					return
+				}
+				// Auto-recover from a cancelled drag that left dragSourceKey set outside drop zones.
+				if dragSourceKey.Get() != "" {
+					clearDragUI()
 				}
 				it := itemFn()
 				if it.Immovable || ctrl.MenuBarStatus.Get().ReadOnlyConflict {
@@ -553,6 +573,7 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 						dragHover.Set(menuBarDragHover{})
 						ctrl.SetMenuBarUIDragActive(false)
 					}
+					scheduleDragCancelCleanup()
 				},
 				OnDrop: func(ev core.DragEvent) {
 					if p, ok := ev.Value.(menuBarDragPayload); ok {
@@ -1060,13 +1081,22 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 						return fmt.Sprintf("%d 个深度隐藏图标 · 仅在需要时切换查看", ctrl.MenuBarAlwaysHiddenCount())
 					},
 					core.View{
-						Style: core.Style{Width: core.Pt(24), Height: core.Pt(34), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, FlexShrink: core.Shrink(0)},
+						TestID: "menubar-always-hidden-sep",
+						Label:  "切换始终隐藏区展开/收起",
+						Style:  core.Style{Width: core.Pt(24), Height: core.Pt(34), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, FlexShrink: core.Shrink(0)},
+						OnPress: func(core.PressEvent) {
+							ctrl.ToggleMenuBarAlwaysHiddenCollapsed()
+						},
 						Children: []core.Node{
-							lucideIcon(lucide.EyeOff(), 13, func() core.Color {
-								if ctrl.IsDark.Get() {
-									return paletteFor(true).AccentLavender
+							core.Dynamic(func(*core.Scope) core.Node {
+								st := ctrl.MenuBarStatus.Get()
+								icon := lucide.EyeOff()
+								if !st.AlwaysHiddenCollapsed || (st.TuckBar.Open && st.TuckBar.ShowAlwaysHidden) {
+									icon = lucide.Eye()
 								}
-								return paletteFor(false).AccentLavender
+								return lucideIcon(icon, 13, func() core.Color {
+									return paletteFor(ctrl.IsDark.Get()).AccentLavender
+								})
 							}),
 						},
 					},

@@ -94,7 +94,10 @@ type Plugin struct {
 	axInFlight         bool
 	iconInFlight       bool
 	reconcileInFlight  bool
+	repairInFlight     bool
+	repairAttempts     int
 	reconcileAttempted map[string]Section
+	preSysDragZones    map[uint32]Section
 
 	onStatusChange func(Status)
 	onConfigChange func(config.MenuBarConfig)
@@ -309,6 +312,7 @@ func (p *Plugin) Activate() error {
 	}
 	p.state = plugin.StateActive
 	p.cfg.Enabled = true
+	p.repairAttempts = 0
 	p.lifecycleGen++
 	lifeGen := p.lifecycleGen
 	p.generation++
@@ -417,6 +421,7 @@ func (p *Plugin) StartNativeController() {
 		return
 	}
 	p.deferNativeStart = false
+	p.repairAttempts = 0
 	active := p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
 	enableNative := p.enableNativeItems
 	settleInterval := p.settleInterval
@@ -518,6 +523,9 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 		!slices.Equal(prev.AlwaysHiddenItems, next.AlwaysHiddenItems) ||
 		prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
 		p.reconcileAttempted = make(map[string]Section)
+	}
+	if prev.Enabled != next.Enabled || prev.AlwaysHiddenEnabled != next.AlwaysHiddenEnabled {
+		p.repairAttempts = 0
 	}
 	active := p.state == plugin.StateActive && next.Enabled
 	enableNative := p.enableNativeItems && !p.deferNativeStart
@@ -852,6 +860,19 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		} else {
 			p.ToggleCollapsed()
 		}
+	case "toggle_always_hidden":
+		if expandMode == "tuck_bar" {
+			p.mu.Lock()
+			alreadyOpenAH := p.tuckBar.Open && p.tuckBar.ShowAlwaysHidden
+			p.mu.Unlock()
+			if alreadyOpenAH {
+				p.CloseTuckBar()
+			} else {
+				p.OpenTuckBarSection(ev.AnchorX, ev.AnchorY, ev.DisplayID, true)
+			}
+		} else {
+			p.ToggleAlwaysHiddenCollapsed()
+		}
 	case "show":
 		if expandMode == "tuck_bar" {
 			p.OpenTuckBar(ev.AnchorX, ev.AnchorY, ev.DisplayID)
@@ -868,8 +889,9 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		// Start full auto-collapse countdown strictly AFTER the pointer leaves the top menu bar!
 		p.mu.Lock()
 		collapsed := p.cfg.Collapsed
+		tempReveal := p.temporaryReveal
 		p.mu.Unlock()
-		if !collapsed && autoCollapse && expandMode == "inline" {
+		if (!collapsed && autoCollapse && expandMode == "inline") || tempReveal {
 			p.scheduleAutoCollapse(autoSec)
 		}
 	case "sys_drag_start":
@@ -878,6 +900,12 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		p.systemDragActive = true
 		p.tuckBar.Open = false
 		p.cancelAutoCollapseLocked()
+		p.preSysDragZones = make(map[uint32]Section, len(p.liveItems))
+		for _, it := range p.liveItems {
+			if it.WindowID != 0 {
+				p.preSysDragZones[it.WindowID] = Section(it.Zone)
+			}
+		}
 		p.generation++
 		nextGen := p.generation
 		listener := p.onStatusChange
@@ -887,6 +915,11 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 	case "sys_drag_end":
 		p.mu.Lock()
 		p.systemDragActive = false
+		if p.userMoveCooldown > 0 {
+			p.userMoveCooldownUntil = time.Now().Add(p.userMoveCooldown)
+		}
+		preZones := p.preSysDragZones
+		p.preSysDragZones = nil
 		p.generation++
 		nextGen := p.generation
 		settleInterval := p.settleInterval
@@ -898,6 +931,7 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 				time.Sleep(settleInterval * 2)
 			}
 			p.RefreshGeometry(nextGen)
+			p.syncManualSysDragZoneChanges(preZones)
 		})
 		p.notifyStatus(listener)
 	case "layout_changed":
@@ -937,6 +971,8 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	// Deep-copy snapshot immediately so caller's snap, p.lastSnap, and p.liveItems
 	// never alias the same backing slice under concurrent AX/icon updates.
 	snap = cloneLiveSnapshot(snap)
+	snap.SpacerOrderValid = IsSpacerOrderValid(snap)
+	snap.AlwaysHiddenOrderValid = IsAlwaysHiddenOrderValid(snap)
 	// Classify zones from real boundary geometry.
 	for i := range snap.Items {
 		centerX := snap.Items[i].X + snap.Items[i].Width/2
@@ -1020,6 +1056,8 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 
 	listener := p.onStatusChange
 	shouldReconcile := axJustGranted || (snap.AccessibilityTrusted && p.hasPendingUnattemptedReconcileLocked())
+	shouldRepair := p.shouldScheduleControlRepairLocked(snap)
+	lifeGen := p.lifecycleGen
 	curGen := p.generation
 	p.mu.Unlock()
 
@@ -1028,6 +1066,9 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	}
 	if screenJustGranted {
 		p.maybeCaptureIconsAsync(curGen)
+	}
+	if shouldRepair {
+		p.scheduleControlOrderRepairAsync(lifeGen)
 	}
 	if shouldReconcile {
 		reason := "snapshot"
@@ -1202,7 +1243,8 @@ func (p *Plugin) captureVisibleIconsAsync(gen uint64) {
 		if p.emptyOnScreenWIDs[it.WindowID] {
 			continue
 		}
-		if ic, ok := p.iconCache[it.WindowID]; !ok || len(ic.PNGData) == 0 {
+		if ic, ok := p.iconCache[it.WindowID]; !ok || len(ic.PNGData) == 0 ||
+			(!ic.HasRealPixels && it.OnScreen && p.lastSnap.ScreenCaptureAccess) {
 			seenWID[it.WindowID] = struct{}{}
 			dirtyWIDs = append(dirtyWIDs, it.WindowID)
 		}
@@ -1326,15 +1368,68 @@ func (p *Plugin) ToggleCollapsed() bool {
 	return p.SetCollapsed(next)
 }
 
+// SetAlwaysHiddenCollapsed expands or collapses the 3rd ("Always-Hidden") zone in inline mode.
+// Expanding Always-Hidden also temporarily expands the Hidden zone so deep-hidden icons can slide on-screen.
+func (p *Plugin) SetAlwaysHiddenCollapsed(collapsed bool) bool {
+	p.mu.Lock()
+	if p.readOnlyConflict || !p.cfg.AlwaysHiddenEnabled {
+		cur := p.alwaysHiddenCollapsed
+		p.mu.Unlock()
+		return cur
+	}
+	p.alwaysHiddenCollapsed = collapsed
+	if !collapsed {
+		p.cfg.Collapsed = false
+	}
+	p.generation++
+	gen := p.generation
+	autoCollapse := p.cfg.AutoCollapse
+	autoSec := p.cfg.AutoCollapseSec
+	expandMode := p.cfg.ExpandMode
+	nativeOn := p.nativeActive
+	settleInterval := p.settleInterval
+	listener := p.onStatusChange
+	p.mu.Unlock()
+
+	if nativeOn {
+		p.syncNativeController(gen, false)
+		p.spawnSafe("set-ah-collapsed-refresh", func() {
+			if settleInterval > 0 {
+				time.Sleep(settleInterval * 2)
+			}
+			p.RefreshGeometry(gen)
+		})
+	}
+	if !collapsed && autoCollapse && expandMode == "inline" && !p.backend.IsMouseInBar() {
+		p.scheduleAutoCollapse(autoSec)
+	}
+	p.notifyStatus(listener)
+	return collapsed
+}
+
+// ToggleAlwaysHiddenCollapsed flips the inline Always-Hidden zone reveal state.
+func (p *Plugin) ToggleAlwaysHiddenCollapsed() bool {
+	p.mu.Lock()
+	next := !p.alwaysHiddenCollapsed
+	p.mu.Unlock()
+	return p.SetAlwaysHiddenCollapsed(next)
+}
+
 // OpenTuckBar opens the floating Tuck Bar panel anchored beneath the menu bar separator
 // while keeping the real macOS menu bar clean & collapsed.
 func (p *Plugin) OpenTuckBar(anchorX, anchorY int, displayID uint32) {
+	p.OpenTuckBarSection(anchorX, anchorY, displayID, false)
+}
+
+// OpenTuckBarSection opens the floating Tuck Bar panel directly on either Hidden or Always-Hidden.
+func (p *Plugin) OpenTuckBarSection(anchorX, anchorY int, displayID uint32, showAlwaysHidden bool) {
 	p.mu.Lock()
 	if p.state != plugin.StateActive || !p.cfg.Enabled {
 		p.mu.Unlock()
 		return
 	}
 	p.tuckBar.Open = true
+	p.tuckBar.ShowAlwaysHidden = showAlwaysHidden && p.cfg.AlwaysHiddenEnabled
 	p.tuckBarBlurHiddenAt = time.Time{}
 	if anchorX != 0 || anchorY != 0 {
 		p.tuckBar.AnchorX = anchorX
@@ -1512,7 +1607,7 @@ func (p *Plugin) maybeScheduleReconcile(reason string) {
 }
 
 func (p *Plugin) scheduleDeferredReconcileLocked(reason string) {
-	if p.reconcileDefer <= 0 || p.reconcileDefers >= 3 {
+	if p.reconcileDefer <= 0 || p.reconcileDefers >= 12 {
 		return
 	}
 	p.reconcileDefers++
@@ -1535,6 +1630,293 @@ func (p *Plugin) scheduleDeferredReconcileLocked(reason string) {
 			p.ReconcileSavedZones(reason + "_deferred")
 		}
 	})
+}
+
+func isTransientMoveError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "手动移动了鼠标") ||
+		strings.Contains(msg, "正在操作鼠标") ||
+		strings.Contains(msg, "user_intervened") ||
+		strings.Contains(msg, "event_tap_timeout") ||
+		strings.Contains(msg, "frame_unchanged")
+}
+
+// syncManualSysDragZoneChanges persists any physical zone changes made directly by the user
+// via macOS Cmd+Drag so background auto-reconciliation never fights manual menu bar edits.
+func (p *Plugin) syncManualSysDragZoneChanges(preZones map[uint32]Section) {
+	if len(preZones) == 0 {
+		return
+	}
+	p.mu.Lock()
+	if !p.hasGeometry || !p.lastSnap.SeparatorFound || !IsSpacerOrderValid(p.lastSnap) {
+		p.mu.Unlock()
+		return
+	}
+	changed := false
+	for _, it := range p.liveItems {
+		if it.WindowID == 0 || it.Immovable || !HasStableConfigIdentity(it) {
+			continue
+		}
+		prevZone, had := preZones[it.WindowID]
+		curZone := Section(it.Zone)
+		if !had || curZone == "" || prevZone == curZone {
+			continue
+		}
+		p.cfg = MoveLiveItemInConfig(p.cfg, it, itemConfigKey(it), curZone, "", false)
+		if sk := it.StableKey(); sk != "" {
+			p.reconcileAttempted[sk] = curZone
+		}
+		changed = true
+	}
+	var cfgCopy config.MenuBarConfig
+	var cfgListener func(config.MenuBarConfig)
+	if changed {
+		cfgCopy = p.cfg.Clone()
+		cfgListener = p.onConfigChange
+	}
+	p.mu.Unlock()
+	if changed {
+		p.notifyConfig(cfgListener, cfgCopy)
+	}
+}
+
+func (p *Plugin) needsControlOrderRepairLocked(snap LiveSnapshot) bool {
+	if !snap.SeparatorFound {
+		return false
+	}
+	if snap.SpacerFound && !IsSpacerOrderValid(snap) {
+		return true
+	}
+	if p.cfg.AlwaysHiddenEnabled && (snap.AlwaysHiddenSepFound || snap.AlwaysHiddenSpacerFound) && !IsAlwaysHiddenOrderValid(snap) {
+		return true
+	}
+	return false
+}
+
+func (p *Plugin) shouldScheduleControlRepairLocked(snap LiveSnapshot) bool {
+	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || !p.enableNativeItems || !p.nativeActive ||
+		p.readOnlyConflict || p.systemDragActive || p.uiDragActive || p.moveInFlight || p.repairInFlight {
+		return false
+	}
+	if p.repairAttempts >= 3 || !snap.AccessibilityTrusted {
+		return false
+	}
+	if _, hasWinMove := p.backend.(WindowMoveBackend); !hasWinMove {
+		return false
+	}
+	return p.needsControlOrderRepairLocked(snap)
+}
+
+func (p *Plugin) scheduleControlOrderRepairAsync(lifeGen uint64) {
+	p.mu.Lock()
+	if p.repairInFlight || p.repairAttempts >= 3 {
+		p.mu.Unlock()
+		return
+	}
+	p.repairInFlight = true
+	p.repairAttempts++
+	idleMin := p.moveIdleMin
+	idleMax := p.moveIdleMaxWait
+	p.mu.Unlock()
+
+	p.spawnSafe("repair-control-order", func() {
+		defer func() {
+			p.mu.Lock()
+			p.repairInFlight = false
+			p.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if !p.waitForUserIdle(ctx, idleMin, idleMax) {
+			return
+		}
+		p.moveMu.Lock()
+		defer p.moveMu.Unlock()
+
+		p.mu.Lock()
+		if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+			p.mu.Unlock()
+			return
+		}
+		p.generation++
+		repairGen := p.generation
+		p.mu.Unlock()
+
+		snap, err := p.probeGeometryAndApply(repairGen, true)
+		if err != nil {
+			return
+		}
+		afterSnap, repaired, repErr := p.repairControlItemOrder(ctx, snap, repairGen)
+		if repErr == nil && repaired {
+			p.mu.Lock()
+			p.repairAttempts = 0
+			p.lastError = ""
+			p.lastActionNote = "已自动修复顶栏分隔符与撑开条顺序"
+			curGen := p.generation
+			listener := p.onStatusChange
+			p.mu.Unlock()
+			p.syncNativeController(curGen, false)
+			_ = p.applyGeometrySnapshot(afterSnap, curGen, true, 0)
+			p.notifyStatus(listener)
+			p.maybeScheduleReconcile("order_repaired")
+		}
+	})
+}
+
+func resolveControlOwnerPID(explicitPID int32, snap LiveSnapshot) int32 {
+	if explicitPID > 0 {
+		return explicitPID
+	}
+	if snap.SpacerOwnerPID > 0 {
+		return snap.SpacerOwnerPID
+	}
+	if snap.SeparatorOwnerPID > 0 {
+		return snap.SeparatorOwnerPID
+	}
+	if snap.AlwaysHiddenSepOwnerPID > 0 {
+		return snap.AlwaysHiddenSepOwnerPID
+	}
+	if snap.AlwaysHiddenSpacerOwnerPID > 0 {
+		return snap.AlwaysHiddenSpacerOwnerPID
+	}
+	for _, it := range snap.Items {
+		if it.OwnerPID > 0 {
+			return it.OwnerPID
+		}
+	}
+	return 0
+}
+
+// repairControlItemOrder physically moves out-of-order Tuck control status items back into the
+// required left-to-right order: [ahSpacer] <= [ahSep] <= [spacer] <= [separator].
+// Caller must hold p.moveMu.
+func (p *Plugin) repairControlItemOrder(ctx context.Context, snap LiveSnapshot, moveGen uint64) (LiveSnapshot, bool, error) {
+	p.mu.Lock()
+	cfgSnap := p.cfg.Clone()
+	needRepair := p.needsControlOrderRepairLocked(snap)
+	expandCtrlGen := p.nextControllerGenLocked(false)
+	_, _, verifyDelay, _ := p.settleInterval, p.settleMaxWait, p.verifyDelay, p.collapseDelay
+	p.mu.Unlock()
+	if !needRepair {
+		return snap, false, nil
+	}
+	winBackend, hasWinMove := p.backend.(WindowMoveBackend)
+	if !hasWinMove {
+		return snap, false, fmt.Errorf("顶栏分隔符与撑开条顺序异常，当前后端不支持自动修复")
+	}
+	if !snap.AccessibilityTrusted {
+		return snap, false, fmt.Errorf("顶栏分隔符与撑开条顺序异常，请授予「辅助功能」权限以自动修复")
+	}
+
+	ovrBackend, hasOvr := p.backend.(MoveOverrideBackend)
+	overrideApplied := false
+	defer func() {
+		if overrideApplied && hasOvr {
+			ovrBackend.SetMoveOverride(false, false, false, false)
+		}
+	}()
+
+	// Expand both spacers to narrow draggable widths before moving control items.
+	_ = p.applyNativeController(ControllerState{
+		Enabled:               true,
+		HiddenCollapsed:       false,
+		AlwaysHiddenEnabled:   cfgSnap.AlwaysHiddenEnabled,
+		AlwaysHiddenCollapsed: false,
+		ShowDragMarkers:       false,
+		Style:                 cfgSnap.SeparatorStyle,
+		Trigger:               cfgSnap.ExpandTrigger,
+		HoverDelayMs:          cfgSnap.HoverDelayMs,
+		Generation:            expandCtrlGen,
+	})
+	if hasOvr {
+		ovrBackend.SetMoveOverride(true, false, true, cfgSnap.AlwaysHiddenEnabled)
+		overrideApplied = true
+	}
+	if _, err := p.waitStableGeometry(ctx, true); err != nil {
+		return snap, false, err
+	}
+	if cur, err := p.probeGeometryAndApply(moveGen, true); err == nil {
+		snap = cur
+	}
+
+	repairedAny := false
+	pauseAndReprobe := func() {
+		if verifyDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(verifyDelay):
+			}
+		}
+		if cur, err := p.probeGeometryAndApply(moveGen, true); err == nil {
+			snap = cur
+		}
+	}
+
+	// 1. Place hidden spacer strictly to the LEFT of separator.
+	if snap.SpacerFound && snap.SeparatorFound && !IsSpacerOrderValid(snap) {
+		if snap.SpacerWindowID == 0 || snap.SeparatorWindowID == 0 {
+			return snap, false, fmt.Errorf("顶栏分隔符与撑开条顺序异常且缺少控制窗口标识")
+		}
+		pid := resolveControlOwnerPID(snap.SpacerOwnerPID, snap)
+		if pid <= 0 {
+			return snap, false, fmt.Errorf("顶栏分隔符与撑开条顺序异常且缺少属主进程标识")
+		}
+		if err := winBackend.MoveWindowAnchored(snap.SpacerWindowID, pid, snap.SeparatorWindowID, true); err != nil {
+			return snap, false, fmt.Errorf("自动修复撑开条顺序失败：%w", err)
+		}
+		repairedAny = true
+		pauseAndReprobe()
+	}
+
+	// 2. Place always_hidden_sep strictly to the LEFT of spacer (or separator).
+	if cfgSnap.AlwaysHiddenEnabled && snap.AlwaysHiddenSepFound && !IsAlwaysHiddenOrderValid(snap) {
+		anchorWID := snap.SpacerWindowID
+		anchorX := snap.SpacerX
+		if anchorWID == 0 || !snap.SpacerFound {
+			anchorWID = snap.SeparatorWindowID
+			anchorX = snap.SeparatorX
+		}
+		if anchorWID != 0 && snap.AlwaysHiddenSepWindowID != 0 && snap.AlwaysHiddenSepX > anchorX+2 {
+			pid := resolveControlOwnerPID(snap.AlwaysHiddenSepOwnerPID, snap)
+			if pid > 0 {
+				if err := winBackend.MoveWindowAnchored(snap.AlwaysHiddenSepWindowID, pid, anchorWID, true); err == nil {
+					repairedAny = true
+					pauseAndReprobe()
+				}
+			}
+		}
+	}
+
+	// 3. Place always_hidden_spacer strictly to the LEFT of always_hidden_sep (or spacer).
+	if cfgSnap.AlwaysHiddenEnabled && snap.AlwaysHiddenSpacerFound && !IsAlwaysHiddenOrderValid(snap) {
+		anchorWID := snap.AlwaysHiddenSepWindowID
+		anchorX := snap.AlwaysHiddenSepX
+		if anchorWID == 0 || !snap.AlwaysHiddenSepFound {
+			anchorWID = snap.SpacerWindowID
+			anchorX = snap.SpacerX
+		}
+		if anchorWID != 0 && snap.AlwaysHiddenSpacerWindowID != 0 && snap.AlwaysHiddenSpacerX > anchorX+2 {
+			pid := resolveControlOwnerPID(snap.AlwaysHiddenSpacerOwnerPID, snap)
+			if pid > 0 {
+				if err := winBackend.MoveWindowAnchored(snap.AlwaysHiddenSpacerWindowID, pid, anchorWID, true); err == nil {
+					repairedAny = true
+					pauseAndReprobe()
+				}
+			}
+		}
+	}
+
+	if snap.SpacerFound && !IsSpacerOrderValid(snap) {
+		return snap, repairedAny, fmt.Errorf("顶栏分隔符与撑开条顺序异常，自动修复未生效，请按住 ⌘ 将顶栏分隔符拖到撑开条右侧")
+	}
+	if cfgSnap.AlwaysHiddenEnabled && (snap.AlwaysHiddenSepFound || snap.AlwaysHiddenSpacerFound) && !IsAlwaysHiddenOrderValid(snap) {
+		return snap, repairedAny, fmt.Errorf("始终隐藏区控制锚点顺序异常，自动修复未生效")
+	}
+	return snap, repairedAny, nil
 }
 
 // ReconcileSavedZones physically moves live icons that match saved HiddenItems / AlwaysHiddenItems
@@ -1574,7 +1956,6 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 		if prev, tried := p.reconcileAttempted[intent.ItemKey]; tried && prev == intent.TargetSection {
 			continue
 		}
-		p.reconcileAttempted[intent.ItemKey] = intent.TargetSection
 		toRun = append(toRun, intent)
 	}
 	p.mu.Unlock()
@@ -1590,7 +1971,7 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 	}
 
 	moved := 0
-	for idx, intent := range toRun {
+	for _, intent := range toRun {
 		p.mu.Lock()
 		stillReady := p.state == plugin.StateActive && p.cfg.Enabled && p.enableNativeItems && p.nativeActive &&
 			!p.readOnlyConflict && !p.systemDragActive && !p.uiDragActive && p.lastSnap.AccessibilityTrusted
@@ -1602,23 +1983,30 @@ func (p *Plugin) ReconcileSavedZones(reason string) int {
 		// Re-verify user idle before EVERY item so we yield immediately if user touches mouse/keyboard!
 		if idleMinNow > 0 && time.Duration(p.backend.UserIdleMs())*time.Millisecond < idleMinNow {
 			p.mu.Lock()
-			for _, rem := range toRun[idx:] {
-				delete(p.reconcileAttempted, rem.ItemKey)
-			}
 			p.scheduleDeferredReconcileLocked(reason)
 			p.mu.Unlock()
 			break
 		}
 		_, err := p.ExecuteMoveIntent(intent)
 		if err != nil {
-			if strings.Contains(err.Error(), "手动移动了鼠标") ||
-				strings.Contains(err.Error(), "正在操作鼠标") ||
-				strings.Contains(err.Error(), "辅助功能") ||
-				strings.Contains(err.Error(), "只读保护") {
+			if isTransientMoveError(err) {
+				p.mu.Lock()
+				p.scheduleDeferredReconcileLocked(reason)
+				p.mu.Unlock()
 				break
 			}
+			if strings.Contains(err.Error(), "辅助功能") || strings.Contains(err.Error(), "只读保护") {
+				break
+			}
+			// Non-transient item-specific error (e.g. immovable / ambiguous): skip this item without poisoning remaining items.
+			p.mu.Lock()
+			p.reconcileAttempted[intent.ItemKey] = intent.TargetSection
+			p.mu.Unlock()
 			continue
 		}
+		p.mu.Lock()
+		p.reconcileAttempted[intent.ItemKey] = intent.TargetSection
+		p.mu.Unlock()
 		moved++
 	}
 
@@ -1700,7 +2088,6 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	p.temporaryReveal = true
 	needAHExpand := Section(target.Zone) == SectionAlwaysHidden
 	p.generation++
-	gen := p.generation
 	expandCtrlGen := p.nextControllerGenLocked(false)
 	autoCollapse := p.cfg.AutoCollapse
 	autoSec := p.cfg.AutoCollapseSec
@@ -1710,8 +2097,22 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 
 	p.notifyStatus(listener)
 
+	trayCompacted := false
+	moveOverrideActive := false
+	clickSucceeded := false
+	ovrBackend, hasOvrBackend := p.backend.(MoveOverrideBackend)
+	p.mu.Lock()
+	trayCompactor := p.trayCompactor
+	p.mu.Unlock()
+
 	defer func() {
 		cancel()
+		if moveOverrideActive && hasOvrBackend {
+			ovrBackend.SetMoveOverride(false, false, false, false)
+		}
+		if trayCompacted && trayCompactor != nil {
+			trayCompactor(false)
+		}
 		p.mu.Lock()
 		p.moveCancel = nil
 		p.tuckBar.BusyItemKey = ""
@@ -1721,8 +2122,15 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 		p.mu.Unlock()
 
 		if stillActive {
-			if autoCollapse {
-				p.scheduleAutoCollapse(autoSec)
+			if clickSucceeded {
+				// Keep the temporary reveal open long enough for the user to interact with the
+				// newly opened native menu even when AutoCollapse is disabled, then fold back
+				// cleanly once the pointer leaves the menu bar.
+				delaySec := autoSec
+				if !autoCollapse || delaySec < 2 {
+					delaySec = 5
+				}
+				p.scheduleAutoCollapse(delaySec)
 			} else {
 				p.syncNativeController(curGen, false)
 			}
@@ -1747,13 +2155,33 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	// 2. Wait for stable geometry confirming the target item is physically on-screen.
 	snap, err := p.waitStableGeometry(ctx, true)
 	if err != nil {
-		// Roll back collapsed state immediately on abort/error.
-		p.syncNativeController(gen, false)
 		return err
 	}
 	liveTarget, ok, _ := ResolveTargetIdentity(snap.Items, target.StableKey(), target.WindowID, target.BundleID, target.Title, target.Disambiguator)
+	// If crowded notch-right space keeps the target off-screen, temporarily compact Tuck's own
+	// tray/separator to reclaim horizontal room before giving up.
+	if ok && !liveTarget.OnScreen {
+		relieved := false
+		if trayCompactor != nil {
+			trayCompactor(true)
+			trayCompacted = true
+			relieved = true
+		}
+		if hasOvrBackend {
+			ovrBackend.SetMoveOverride(true, true, false, false)
+			moveOverrideActive = true
+			relieved = true
+		}
+		if relieved {
+			if reSnap, waitErr := p.waitStableGeometry(ctx, true); waitErr == nil {
+				if reItem, reOK, _ := ResolveTargetIdentity(reSnap.Items, target.StableKey(), target.WindowID, target.BundleID, target.Title, target.Disambiguator); reOK {
+					liveTarget = reItem
+					ok = true
+				}
+			}
+		}
+	}
 	if !ok || !liveTarget.OnScreen {
-		p.syncNativeController(gen, false)
 		return fmt.Errorf("图标「%s」临时展开后仍不在可视区域，已恢复收起", target.Owner)
 	}
 
@@ -1768,9 +2196,9 @@ func (p *Plugin) TriggerTuckBarItem(itemKey string) error {
 	cx := liveTarget.X + liveTarget.Width/2
 	cy := liveTarget.Y + max(24, liveTarget.Height)/2
 	if err := p.backend.ClickAt(cx, cy); err != nil {
-		p.syncNativeController(gen, false)
 		return fmt.Errorf("触发「%s」失败：%w", liveTarget.Owner, err)
 	}
+	clickSucceeded = true
 	return nil
 }
 
@@ -1968,7 +2396,13 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		if stillActive {
 			if expandedTemporarily {
 				p.syncNativeController(curGen, false)
-				if collapseDelay > 0 {
+				wantCollapsed := latestCfg.Collapsed || latestCfg.ExpandMode == "tuck_bar"
+				if wantCollapsed {
+					if collapseDelay > 0 {
+						time.Sleep(collapseDelay)
+					}
+					_, _ = p.waitStableGeometry(context.Background(), false)
+				} else if collapseDelay > 0 {
 					time.Sleep(collapseDelay)
 				}
 			}
@@ -2034,8 +2468,13 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	if !snap.SeparatorFound {
 		return fail("未定位到顶栏分隔符 ‹，请确认顶栏收纳已开启", false)
 	}
-	if snap.SpacerFound && !snap.SpacerOrderValid {
-		return fail("顶栏分隔符与撑开条顺序异常，请关闭后重新开启顶栏收纳", false)
+	if (snap.SpacerFound && !IsSpacerOrderValid(snap)) ||
+		(intent.TargetSection == SectionAlwaysHidden && !IsAlwaysHiddenOrderValid(snap)) {
+		repairedSnap, _, repErr := p.repairControlItemOrder(ctx, snap, moveGen)
+		if repErr != nil {
+			return fail(repErr.Error(), false)
+		}
+		snap = repairedSnap
 	}
 
 	liveItem, ok, liveAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator)
@@ -2193,7 +2632,8 @@ func (p *Plugin) waitStableGeometry(ctx context.Context, expectExpanded bool) (L
 		if err != nil {
 			return LiveSnapshot{}, err
 		}
-		spacerOK := !expectExpanded || !snap.SpacerFound || snap.SpacerWidth <= 32
+		spacerOK := (!expectExpanded && (!snap.SpacerFound || snap.SpacerWidth > 100)) ||
+			(expectExpanded && (!snap.SpacerFound || snap.SpacerWidth <= 32))
 		if spacerOK && havePrev && snap.SeparatorX == prev.SeparatorX && len(snap.Items) == len(prev.Items) {
 			same := true
 			for i := range snap.Items {
@@ -2298,7 +2738,7 @@ func (p *Plugin) scheduleAutoCollapse(sec int) {
 
 func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 	p.mu.Lock()
-	if timerGen != p.autoCollapseGen || p.state != plugin.StateActive || !p.cfg.AutoCollapse || p.readOnlyConflict {
+	if timerGen != p.autoCollapseGen || p.state != plugin.StateActive || (!p.cfg.AutoCollapse && !p.temporaryReveal) || p.readOnlyConflict {
 		p.mu.Unlock()
 		return
 	}
@@ -2307,12 +2747,13 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 		autoSec = 5
 	}
 	nativeOn := p.nativeActive
+	settleInterval := p.settleInterval
 	p.mu.Unlock()
 
 	// If pointer is still inside the menu bar, wait and restart full countdown once pointer leaves.
 	if nativeOn && p.backend.IsMouseInBar() {
 		p.mu.Lock()
-		if timerGen == p.autoCollapseGen && p.state == plugin.StateActive && p.cfg.AutoCollapse {
+		if timerGen == p.autoCollapseGen && p.state == plugin.StateActive && (p.cfg.AutoCollapse || p.temporaryReveal) {
 			p.autoCollapseStop = time.AfterFunc(time.Duration(autoSec)*time.Second, func() {
 				defer func() {
 					if r := recover(); r != nil {
@@ -2327,7 +2768,7 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 	}
 
 	p.mu.Lock()
-	if timerGen != p.autoCollapseGen || p.state != plugin.StateActive || !p.cfg.AutoCollapse || p.readOnlyConflict {
+	if timerGen != p.autoCollapseGen || p.state != plugin.StateActive || (!p.cfg.AutoCollapse && !p.temporaryReveal) || p.readOnlyConflict {
 		p.mu.Unlock()
 		return
 	}
@@ -2346,6 +2787,12 @@ func (p *Plugin) onAutoCollapseTimer(timerGen uint64) {
 	}
 	if nativeOn {
 		p.syncNativeController(nextGen, false)
+		p.spawnSafe("auto-collapse-refresh", func() {
+			if settleInterval > 0 {
+				time.Sleep(settleInterval * 2)
+			}
+			p.RefreshGeometry(nextGen)
+		})
 	}
 	p.notifyStatus(listener)
 }
