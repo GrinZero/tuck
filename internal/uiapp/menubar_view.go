@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -1006,6 +1007,72 @@ func renderMenuBarWorkspace(cx *core.Scope, ctrl *Controller) core.Node {
 						OnPress: func(core.PressEvent) { ctrl.RequestScreenCapturePermission() },
 						Children: []core.Node{
 							core.Text{Content: "授权录屏", StyleFunc: func() core.Style { return core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: paletteFor(ctrl.IsDark.Get()).AccentCyan} }},
+						},
+					},
+				)
+			},
+		},
+
+		// Unmatched saved config items hint (e.g. app not currently running or legacy volatile placeholder key)
+		core.Show{
+			When: func() bool {
+				st := ctrl.MenuBarStatus.Get()
+				return st.Health == menubar.HealthRunning && len(st.UnmatchedConfigItems) > 0
+			},
+			Then: func(*core.Scope) core.Node {
+				return hstackDyn(
+					func() core.Style {
+						p := paletteFor(ctrl.IsDark.Get())
+						return core.Style{
+							Padding:        core.Symmetric(7, 12),
+							CornerRadius:   10,
+							Background:     p.SoftFill(p.AccentAmber),
+							BorderWidth:    1,
+							BorderColor:    p.SoftBorder(p.AccentAmber),
+							AlignItems:     core.AlignCenter,
+							JustifyContent: core.JustifySpaceBetween,
+							Gap:            8,
+						}
+					},
+					core.Text{
+						TestID: "menubar-unmatched-banner",
+						ContentFunc: func() string {
+							items := ctrl.MenuBarStatus.Get().UnmatchedConfigItems
+							if len(items) == 0 {
+								return ""
+							}
+							var notRunning []string
+							var unstable []string
+							for _, u := range items {
+								if u.Reason == "unstable_positional_key" {
+									unstable = append(unstable, u.Key)
+								} else {
+									notRunning = append(notRunning, u.Key)
+								}
+							}
+							var parts []string
+							if len(notRunning) > 0 {
+								shown := notRunning
+								suffix := ""
+								if len(shown) > 4 {
+									shown = shown[:4]
+									suffix = fmt.Sprintf(" 等 %d 项", len(notRunning))
+								}
+								parts = append(parts, fmt.Sprintf("有 %d 项暂未在顶栏出现：%s%s（应用启动后将自动恢复）", len(notRunning), strings.Join(shown, "、"), suffix))
+							}
+							if len(unstable) > 0 {
+								shown := unstable
+								suffix := ""
+								if len(shown) > 3 {
+									shown = shown[:3]
+									suffix = fmt.Sprintf(" 等 %d 项", len(unstable))
+								}
+								parts = append(parts, fmt.Sprintf("有 %d 项易变系统占位键已跳过：%s%s（不会自动恢复，请重新拖动确认）", len(unstable), strings.Join(shown, "、"), suffix))
+							}
+							return "已保存配置中" + strings.Join(parts, "；")
+						},
+						StyleFunc: func() core.Style {
+							return core.Style{FontSize: 11, Color: paletteFor(ctrl.IsDark.Get()).Text, FlexGrow: 1}
 						},
 					},
 				)

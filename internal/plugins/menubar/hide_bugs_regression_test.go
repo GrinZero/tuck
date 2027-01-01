@@ -175,7 +175,7 @@ func TestReconcileTransientFailureDoesNotPoisonRemainingItems(t *testing.T) {
 		}
 		for i := range s.Items {
 			if s.Items[i].WindowID == call.srcWID {
-				s.Items[i].X = s.SpacerX - 40 - i*44
+				s.Items[i].X = s.SpacerX - 120 + i*44
 				s.Items[i].Zone = "hidden"
 				return nil
 			}

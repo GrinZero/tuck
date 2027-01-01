@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pocketlake/tuck/internal/config"
@@ -48,10 +49,41 @@ func IsAlwaysHiddenOrderValid(snap LiveSnapshot) bool {
 	return true
 }
 
+// ValidateDividerGeometry performs unified 3-zone divider ordering validation across
+// separator, hidden spacer, always-hidden separator, and always-hidden spacer.
+func ValidateDividerGeometry(snap LiveSnapshot) (bool, string) {
+	if !snap.SeparatorFound {
+		return false, "未定位到顶栏分隔符"
+	}
+	if snap.SpacerFound && (!snap.SpacerOrderValid || snap.SpacerX > snap.SeparatorX+2) {
+		return false, "顶栏分隔符与隐藏区撑开条顺序异常"
+	}
+	if snap.AlwaysHiddenSpacerFound {
+		if snap.AlwaysHiddenSpacerX > snap.SeparatorX+2 {
+			return false, "始终隐藏撑开条位于主分隔符右侧，顺序异常"
+		}
+		if snap.SpacerFound && snap.AlwaysHiddenSpacerX > snap.SpacerX+2 {
+			return false, "始终隐藏撑开条位于隐藏区撑开条右侧，顺序异常"
+		}
+	}
+	if snap.AlwaysHiddenSepFound {
+		if snap.AlwaysHiddenSepX > snap.SeparatorX+2 {
+			return false, "始终隐藏分隔符位于主分隔符右侧，顺序异常"
+		}
+		if snap.SpacerFound && snap.AlwaysHiddenSepX > snap.SpacerX+2 {
+			return false, "始终隐藏分隔符位于隐藏区撑开条右侧，顺序异常"
+		}
+		if snap.AlwaysHiddenSpacerFound && snap.AlwaysHiddenSpacerX > snap.AlwaysHiddenSepX+2 {
+			return false, "始终隐藏撑开条位于始终隐藏分隔符右侧，顺序异常"
+		}
+	}
+	return true, ""
+}
+
 // ClassifyZone determines the true zone ("always_hidden", "hidden", or "visible") of an item
 // from its real horizontal center relative to Tuck's spacers/separators.
-// When strict verification is required, callers must also confirm snap.SeparatorFound is true
-// (never trusting an onScreen fallback to declare a move successful).
+// Third-section boundaries are honored only when they sit validly to the left of the primary boundary.
+// When strict verification is required, callers must also confirm ValidateDividerGeometry(snap) is true.
 func ClassifyZone(itemCenterX int, snap LiveSnapshot, onScreen bool) string {
 	ahValid := IsAlwaysHiddenOrderValid(snap)
 	if ahValid && snap.AlwaysHiddenSpacerFound && itemCenterX < snap.AlwaysHiddenSpacerX {
@@ -154,42 +186,164 @@ func ComputeDragPlan(item LiveMenuItem, snap LiveSnapshot, toHidden bool, retry 
 	}, snap, retry)
 }
 
+func isGenericItemTitle(title string) bool {
+	t := strings.ToLower(strings.TrimSpace(title))
+	return t == "" || t == "item" || strings.HasPrefix(t, "item-")
+}
+
+func isControlCenterBundle(bundleID string) bool {
+	return strings.EqualFold(strings.TrimSpace(bundleID), "com.apple.controlcenter")
+}
+
+func isControlCenterName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "control center" || low == "控制中心"
+}
+
 // IsUnstablePositionalKey reports whether a preference key is a volatile macOS 26
-// Control Center placeholder (e.g. "Control Center::Item-0::#3") whose trailing #N
-// changes whenever any status bar item moves, launches, or exits. Such keys MUST NEVER
-// drive background auto-reconciliation or be persisted as cross-session preferences.
+// Control Center placeholder (e.g. "Control Center::Item-0::#3" or localized "控制中心::Item-0::#3")
+// whose trailing #N changes whenever any status bar item moves, launches, or exits.
+// Such keys MUST NEVER drive background auto-reconciliation or be persisted as cross-session preferences.
 func IsUnstablePositionalKey(key string) bool {
 	low := strings.ToLower(strings.TrimSpace(key))
 	if low == "" {
 		return false
 	}
 	return strings.HasPrefix(low, "control center::item") ||
-		strings.HasPrefix(low, "com.apple.controlcenter::item")
+		strings.HasPrefix(low, "com.apple.controlcenter::item") ||
+		strings.HasPrefix(low, "控制中心::item")
 }
 
 // HasStableConfigIdentity reports whether a live item has a real application or system
 // widget identity rather than an unresolved macOS 26 Control Center generic "Item-0" slot.
+// System BundleID (com.apple.controlcenter) + generic title is rejected first regardless of
+// localized AppName/Owner (such as Chinese "控制中心").
 func HasStableConfigIdentity(it LiveMenuItem) bool {
 	bundle := strings.ToLower(strings.TrimSpace(it.BundleID))
-	owner := strings.ToLower(strings.TrimSpace(it.Owner))
-	appName := strings.ToLower(strings.TrimSpace(it.AppName))
-	title := strings.ToLower(strings.TrimSpace(it.Title))
+	owner := strings.TrimSpace(it.Owner)
+	appName := strings.TrimSpace(it.AppName)
+	title := strings.TrimSpace(it.Title)
+
+	// Reject Control Center generic placeholder slots first, regardless of localization.
+	if isControlCenterBundle(bundle) {
+		return !isGenericItemTitle(title)
+	}
+	if bundle == "" && (isControlCenterName(appName) || isControlCenterName(owner)) && isGenericItemTitle(title) {
+		return false
+	}
 
 	// Resolved non-Control-Center bundle or app name is always stable.
-	if bundle != "" && bundle != "com.apple.controlcenter" {
+	if bundle != "" {
 		return true
 	}
-	if appName != "" && appName != "control center" {
+	if appName != "" && !isControlCenterName(appName) {
 		return true
 	}
-	if owner != "" && owner != "control center" {
+	if owner != "" && !isControlCenterName(owner) {
 		return true
 	}
 	// Known Control Center built-in widgets (Clock, Battery, WiFi, BentoBox-0, etc.) have specific titles.
-	if title != "" && !strings.HasPrefix(title, "item") {
+	if !isGenericItemTitle(title) {
 		return true
 	}
 	return false
+}
+
+func itemNativeBaseKey(it LiveMenuItem) string {
+	prefix := ""
+	if b := strings.TrimSpace(it.BundleID); b != "" {
+		prefix = b
+	} else if a := strings.TrimSpace(it.AppName); a != "" && !isControlCenterName(a) {
+		prefix = a
+	} else if o := strings.TrimSpace(it.Owner); o != "" {
+		prefix = o
+	}
+	if prefix == "" {
+		return ""
+	}
+	titlePart := strings.TrimSpace(it.Title)
+	if titlePart == "" {
+		titlePart = "item"
+	}
+	return prefix + "::" + titlePart
+}
+
+// HasIndistinguishableDuplicate reports whether another live item in items shares the exact same
+// native baseKey (BundleID/Owner + Title) as target, meaning they are only differentiated by
+// positional #0/#1 suffixes that renumber on move/restart.
+func HasIndistinguishableDuplicate(items []LiveMenuItem, target LiveMenuItem) bool {
+	base := itemNativeBaseKey(target)
+	if base == "" {
+		return false
+	}
+	matches := 0
+	for _, it := range items {
+		if itemNativeBaseKey(it) == base {
+			matches++
+			if matches >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RecomputeIdentityKeysAfterAX synchronously recomputes IdentityKey and Disambiguator
+// across every affected (bundle/owner + title) group in strict left-to-right (X, WindowID)
+// order, matching native tuck_menubar.m so late AX resolution never produces inverted #1/#0
+// numbering and composite keys match on the very first pass.
+func RecomputeIdentityKeysAfterAX(items []LiveMenuItem, updatedIndices []int) {
+	if len(items) == 0 || len(updatedIndices) == 0 {
+		return
+	}
+	affectedBases := make(map[string]bool, len(updatedIndices))
+	updatedSet := make(map[int]bool, len(updatedIndices))
+	for _, idx := range updatedIndices {
+		if idx < 0 || idx >= len(items) {
+			continue
+		}
+		updatedSet[idx] = true
+		if bk := itemNativeBaseKey(items[idx]); bk != "" {
+			affectedBases[bk] = true
+		}
+	}
+	if len(updatedSet) == 0 {
+		return
+	}
+
+	// Group every item belonging to an affected baseKey so the entire group is numbered
+	// consistently left-to-right (#0, #1, ...) in parity with tuck_menubar.m.
+	groups := make(map[string][]int, len(affectedBases))
+	for i := range items {
+		bk := itemNativeBaseKey(items[i])
+		if bk == "" {
+			continue
+		}
+		if affectedBases[bk] || updatedSet[i] {
+			groups[bk] = append(groups[bk], i)
+		}
+	}
+
+	for baseKey, idxs := range groups {
+		slices.SortFunc(idxs, func(a, b int) int {
+			if c := cmp.Compare(items[a].X, items[b].X); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(items[a].WindowID, items[b].WindowID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		for seq, idx := range idxs {
+			it := &items[idx]
+			disambig := "#" + strconv.Itoa(seq)
+			it.IdentityKey = baseKey + "::" + disambig
+			it.Disambiguator = disambig
+			if it.WindowID != 0 && (strings.TrimSpace(it.ID) == "" || IsUnstablePositionalKey(it.ID)) {
+				it.ID = fmt.Sprintf("%s::w%d", baseKey, it.WindowID)
+			}
+		}
+	}
 }
 
 // IsHelperProcessIdentity reports whether an identifier (bundle ID, window title, or process name)
@@ -690,6 +844,34 @@ func ComputeMoveIntentPlan(item LiveMenuItem, intent MoveIntent, snap LiveSnapsh
 				} else {
 					toX = anchor.X + anchor.Width + 6
 				}
+				// Clamp anchored drop strictly inside the target section boundary so a neighbor
+				// sitting flush against the spacer/separator never spills into the wrong zone.
+				anchorCX := anchor.X + anchor.Width/2
+				switch intent.TargetSection {
+				case SectionHidden:
+					barrierX := snap.SeparatorX
+					if snap.SpacerFound && snap.SpacerOrderValid && snap.SpacerWidth <= 64 {
+						barrierX = snap.SpacerX
+					}
+					if toX >= barrierX && anchorCX < barrierX-1 {
+						toX = barrierX - 2
+						if toX <= anchorCX {
+							toX = anchorCX + 1
+						}
+					}
+				case SectionAlwaysHidden:
+					if snap.AlwaysHiddenSpacerFound && snap.AlwaysHiddenSpacerWidth <= 64 && toX >= snap.AlwaysHiddenSpacerX && anchorCX < snap.AlwaysHiddenSpacerX-1 {
+						toX = snap.AlwaysHiddenSpacerX - 2
+						if toX <= anchorCX {
+							toX = anchorCX + 1
+						}
+					}
+				case SectionVisible:
+					minVisX := snap.SeparatorX + sepW + 2
+					if toX < minVisX {
+						toX = minVisX
+					}
+				}
 			}
 		}
 
@@ -835,8 +1017,8 @@ func VerifyMoveResult(orig LiveMenuItem, intent MoveIntent, beforeSnap, afterSna
 	if !afterSnap.SeparatorFound {
 		return LiveMenuItem{}, false, "回读快照缺失分隔符边界，拒绝按在屏状态猜测结果"
 	}
-	if afterSnap.SpacerFound && !IsSpacerOrderValid(afterSnap) {
-		return LiveMenuItem{}, false, "回读快照检测到分隔符与撑开条顺序异常"
+	if ok, reason := ValidateDividerGeometry(afterSnap); !ok {
+		return LiveMenuItem{}, false, "回读快照检测到边界异常：" + reason
 	}
 	if intent.TargetSection == SectionAlwaysHidden && !IsAlwaysHiddenOrderValid(afterSnap) {
 		return LiveMenuItem{}, false, "回读快照检测到始终隐藏区控制锚点顺序异常"
@@ -1004,27 +1186,6 @@ type normalizedPref struct {
 	aliases []string
 }
 
-func normalizePrefs(prefs []string) []normalizedPref {
-	if len(prefs) == 0 {
-		return nil
-	}
-	out := make([]normalizedPref, 0, len(prefs))
-	for _, pref := range prefs {
-		if IsUnstablePositionalKey(pref) {
-			continue
-		}
-		want := strings.ToLower(strings.TrimSpace(pref))
-		if want == "" {
-			continue
-		}
-		out = append(out, normalizedPref{
-			want:    want,
-			aliases: configuredAppAliases[want],
-		})
-	}
-	return out
-}
-
 func asciiLowerByte(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
 		return b + ('a' - 'A')
@@ -1121,71 +1282,400 @@ func MatchConfiguredItem(pref string, it LiveMenuItem) bool {
 }
 
 // PlanConfigReconciliation computes ordered MoveIntents for live icons whose saved
-// config.MenuBarConfig preference places them in Hidden or Always-Hidden while their
-// physical position on the macOS menu bar is still in a different section.
+// config.MenuBarConfig preferences place them in Always-Hidden, Hidden, or Always-Visible
+// (honoring both section membership and saved left-to-right target order).
 func PlanConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) []MoveIntent {
-	if len(snap.Items) == 0 || (len(cfg.HiddenItems) == 0 && (!cfg.AlwaysHiddenEnabled || len(cfg.AlwaysHiddenItems) == 0)) {
-		return nil
+	return AnalyzeConfigReconciliation(cfg, snap).Intents
+}
+
+// AnalyzeConfigReconciliation matches all saved 3-zone preferences against snap.Items in saved
+// target order, producing ordered MoveIntents (with neighbor anchors when order differs) and
+// explicit UnmatchedConfigItems diagnostics without guessing or mutating cfg.
+func AnalyzeConfigReconciliation(cfg config.MenuBarConfig, snap LiveSnapshot) ReconcilePlan {
+	var plan ReconcilePlan
+	if len(cfg.AlwaysVisible) == 0 && len(cfg.HiddenItems) == 0 && (!cfg.AlwaysHiddenEnabled || len(cfg.AlwaysHiddenItems) == 0) {
+		return plan
 	}
-	var alwaysPrefs []normalizedPref
-	if cfg.AlwaysHiddenEnabled {
-		alwaysPrefs = normalizePrefs(cfg.AlwaysHiddenItems)
+
+	type sectionSpec struct {
+		section Section
+		prefs   []string
 	}
-	hiddenPrefs := normalizePrefs(cfg.HiddenItems)
-	if len(alwaysPrefs) == 0 && len(hiddenPrefs) == 0 {
-		return nil
+	specs := make([]sectionSpec, 0, 3)
+	if cfg.AlwaysHiddenEnabled && len(cfg.AlwaysHiddenItems) > 0 {
+		specs = append(specs, sectionSpec{section: SectionAlwaysHidden, prefs: cfg.AlwaysHiddenItems})
 	}
-	var intents []MoveIntent
-	var seen map[string]struct{}
-	for _, it := range snap.Items {
-		if it.Immovable || !HasStableConfigIdentity(it) {
-			continue
+	if len(cfg.HiddenItems) > 0 {
+		specs = append(specs, sectionSpec{section: SectionHidden, prefs: cfg.HiddenItems})
+	}
+	if len(cfg.AlwaysVisible) > 0 {
+		specs = append(specs, sectionSpec{section: SectionVisible, prefs: cfg.AlwaysVisible})
+	}
+
+	// Pre-extract candidates once in deterministic left-to-right physical order.
+	sortedItems := cloneLiveItems(snap.Items)
+	slices.SortFunc(sortedItems, func(a, b LiveMenuItem) int {
+		if c := cmp.Compare(a.X, b.X); c != 0 {
+			return c
 		}
-		key := it.StableKey()
-		if key == "" {
-			continue
+		return cmp.Compare(a.WindowID, b.WindowID)
+	})
+	candsList := make([][6]string, len(sortedItems))
+	actualZones := make([]Section, len(sortedItems))
+	for i, it := range sortedItems {
+		candsList[i] = extractItemCandidates(it)
+		z := Section(it.Zone)
+		if z == "" {
+			z = Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen))
 		}
-		if seen != nil {
-			if _, dup := seen[key]; dup {
+		actualZones[i] = z
+	}
+
+	claimedIdx := make([]bool, len(sortedItems))
+	claimedKeys := make(map[string]bool, len(sortedItems))
+
+	for _, sp := range specs {
+		desired := make([]LiveMenuItem, 0, len(sp.prefs))
+		desiredZones := make([]Section, 0, len(sp.prefs))
+		for _, rawPref := range sp.prefs {
+			trimmed := strings.TrimSpace(rawPref)
+			if trimmed == "" {
 				continue
 			}
-		}
-		actual := Section(it.Zone)
-		if actual == "" {
-			actual = Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen))
-		}
-
-		cands := extractItemCandidates(it)
-		var target Section
-		for _, np := range alwaysPrefs {
-			if matchNormalizedPref(np, &cands) {
-				target = SectionAlwaysHidden
-				break
+			if IsUnstablePositionalKey(trimmed) {
+				plan.Unmatched = append(plan.Unmatched, UnmatchedConfigItem{
+					Key:     trimmed,
+					Section: sp.section,
+					Reason:  "unstable_positional_key",
+				})
+				continue
 			}
-		}
-		if target == "" {
-			for _, np := range hiddenPrefs {
-				if matchNormalizedPref(np, &cands) {
-					target = SectionHidden
+			want := strings.ToLower(trimmed)
+			np := normalizedPref{want: want, aliases: configuredAppAliases[want]}
+
+			matchIdx := -1
+			for i, it := range sortedItems {
+				if claimedIdx[i] || it.Immovable || !HasStableConfigIdentity(it) {
+					continue
+				}
+				sk := it.StableKey()
+				if sk == "" || claimedKeys[sk] {
+					continue
+				}
+				if matchNormalizedPref(np, &candsList[i]) {
+					matchIdx = i
 					break
 				}
 			}
+			if matchIdx < 0 {
+				plan.Unmatched = append(plan.Unmatched, UnmatchedConfigItem{
+					Key:     trimmed,
+					Section: sp.section,
+					Reason:  "not_running_or_not_found",
+				})
+				continue
+			}
+			claimedIdx[matchIdx] = true
+			claimedKeys[sortedItems[matchIdx].StableKey()] = true
+			desired = append(desired, sortedItems[matchIdx])
+			desiredZones = append(desiredZones, actualZones[matchIdx])
 		}
-		if target == "" || actual == target {
+
+		if len(desired) == 0 {
 			continue
 		}
-		if seen == nil {
-			seen = make(map[string]struct{}, 8)
+
+		// Plan right-to-left (i = n-1 down to 0) so Hidden/Always-Hidden insertions grow cleanly
+		// leftward away from the spacer barrier and Visible insertions place left of their right neighbor.
+		for i := len(desired) - 1; i >= 0; i-- {
+			cur := desired[i]
+			curZone := desiredZones[i]
+
+			if i == len(desired)-1 {
+				if curZone != sp.section {
+					plan.Intents = append(plan.Intents, MoveIntent{
+						ItemKey:       cur.StableKey(),
+						WindowID:      cur.WindowID,
+						TargetSection: sp.section,
+						Source:        "reconcile",
+					})
+				}
+				continue
+			}
+
+			right := desired[i+1]
+			if curZone == sp.section {
+				// Already in target section: check whether cur sits strictly left of every
+				// higher-index desired item that is already in target section.
+				outOfOrder := false
+				anchor := right
+				for j := i + 1; j < len(desired); j++ {
+					if desiredZones[j] == sp.section {
+						if desiredZones[i+1] != sp.section {
+							anchor = desired[j]
+						}
+						if cur.X >= desired[j].X {
+							outOfOrder = true
+							break
+						}
+					}
+				}
+				if !outOfOrder {
+					continue
+				}
+				plan.Intents = append(plan.Intents, MoveIntent{
+					ItemKey:        cur.StableKey(),
+					WindowID:       cur.WindowID,
+					TargetSection:  sp.section,
+					AnchorKey:      anchor.StableKey(),
+					AnchorWindowID: anchor.WindowID,
+					InsertBefore:   true,
+					Source:         "reconcile",
+				})
+				continue
+			}
+
+			// cur needs to move into sp.section and sit to the left of right (which is planned first).
+			plan.Intents = append(plan.Intents, MoveIntent{
+				ItemKey:        cur.StableKey(),
+				WindowID:       cur.WindowID,
+				TargetSection:  sp.section,
+				AnchorKey:      right.StableKey(),
+				AnchorWindowID: right.WindowID,
+				InsertBefore:   true,
+				Source:         "reconcile",
+			})
 		}
-		seen[key] = struct{}{}
-		intents = append(intents, MoveIntent{
-			ItemKey:       key,
-			WindowID:      it.WindowID,
-			TargetSection: target,
-			Source:        "reconcile",
-		})
 	}
-	return intents
+	return plan
+}
+
+// FindConfigAnchorForItem finds the closest already-configured neighbor of item inside section
+// in snap so persisting a verified move preserves the exact physical left-to-right order in cfg.
+func FindConfigAnchorForItem(cfg config.MenuBarConfig, snap LiveSnapshot, item LiveMenuItem, sec Section) (string, bool) {
+	var list []string
+	switch sec {
+	case SectionAlwaysHidden:
+		list = cfg.AlwaysHiddenItems
+	case SectionHidden:
+		list = cfg.HiddenItems
+	default:
+		list = cfg.AlwaysVisible
+	}
+	if len(list) == 0 {
+		return "", false
+	}
+
+	sorted := cloneLiveItems(snap.Items)
+	slices.SortFunc(sorted, func(a, b LiveMenuItem) int {
+		if c := cmp.Compare(a.X, b.X); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.WindowID, b.WindowID)
+	})
+
+	itemCX := item.X + item.Width/2
+	matchEntryInList := func(cand LiveMenuItem) string {
+		if (item.WindowID != 0 && cand.WindowID == item.WindowID) ||
+			(item.StableKey() != "" && cand.StableKey() == item.StableKey()) {
+			return ""
+		}
+		if !HasStableConfigIdentity(cand) {
+			return ""
+		}
+		for _, entry := range list {
+			if !IsUnstablePositionalKey(entry) && MatchConfiguredItem(entry, cand) {
+				return entry
+			}
+		}
+		return ""
+	}
+
+	// Prefer closest configured neighbor strictly to the right (insertBefore=true).
+	for _, cand := range sorted {
+		if Section(ClassifyZone(cand.X+cand.Width/2, snap, cand.OnScreen)) != sec {
+			continue
+		}
+		if cand.X+cand.Width/2 < itemCX {
+			continue
+		}
+		if entry := matchEntryInList(cand); entry != "" {
+			return entry, true
+		}
+	}
+	// Otherwise closest configured neighbor strictly to the left (insertBefore=false).
+	for i := len(sorted) - 1; i >= 0; i-- {
+		cand := sorted[i]
+		if Section(ClassifyZone(cand.X+cand.Width/2, snap, cand.OnScreen)) != sec {
+			continue
+		}
+		if cand.X+cand.Width/2 > itemCX {
+			continue
+		}
+		if entry := matchEntryInList(cand); entry != "" {
+			return entry, false
+		}
+	}
+	return "", false
+}
+
+// ValidateSystemDragBoundaryContinuity ensures beforeSnap and afterSnap share valid,
+// unbroken divider boundaries on the same display and did not suffer an anchor rebuild or
+// multi-item bulk boundary shift (which must NEVER be misinterpreted as user drags).
+func ValidateSystemDragBoundaryContinuity(beforeSnap, afterSnap LiveSnapshot, targetWID uint32) (bool, string) {
+	if ok, reason := ValidateDividerGeometry(beforeSnap); !ok {
+		return false, "拖动前分界几何异常（" + reason + "），已跳过配置写回"
+	}
+	if ok, reason := ValidateDividerGeometry(afterSnap); !ok {
+		return false, "拖动后分界几何异常（" + reason + "），已跳过配置写回"
+	}
+	if beforeSnap.DisplayID != 0 && afterSnap.DisplayID != 0 && beforeSnap.DisplayID != afterSnap.DisplayID {
+		return false, "系统拖动期间活跃显示器变化，已跳过配置写回"
+	}
+	if beforeSnap.SeparatorWindowID != 0 && afterSnap.SeparatorWindowID != 0 && beforeSnap.SeparatorWindowID != afterSnap.SeparatorWindowID {
+		return false, "系统拖动期间分隔符已重建，已跳过配置写回"
+	}
+	if beforeSnap.SpacerWindowID != 0 && afterSnap.SpacerWindowID != 0 && beforeSnap.SpacerWindowID != afterSnap.SpacerWindowID {
+		return false, "系统拖动期间撑开条已重建，已跳过配置写回"
+	}
+	if beforeSnap.AlwaysHiddenSepWindowID != 0 && afterSnap.AlwaysHiddenSepWindowID != 0 && beforeSnap.AlwaysHiddenSepWindowID != afterSnap.AlwaysHiddenSepWindowID {
+		return false, "系统拖动期间始终隐藏分隔符已重建，已跳过配置写回"
+	}
+	if beforeSnap.AlwaysHiddenSpacerWindowID != 0 && afterSnap.AlwaysHiddenSpacerWindowID != 0 && beforeSnap.AlwaysHiddenSpacerWindowID != afterSnap.AlwaysHiddenSpacerWindowID {
+		return false, "系统拖动期间始终隐藏撑开条已重建，已跳过配置写回"
+	}
+
+	// Guard against silent divider shift/rebuild (even when window IDs are omitted or reused):
+	// a single-icon user Cmd+Drag must NEVER cause >= 2 unrelated items to jump sections.
+	unrelatedCross := 0
+	for _, afterIt := range afterSnap.Items {
+		if afterIt.WindowID == 0 || afterIt.WindowID == targetWID || afterIt.Immovable {
+			continue
+		}
+		beforeIt, found, ambig := ResolveTargetIdentity(beforeSnap.Items, "", afterIt.WindowID, "", "", "")
+		if !found || ambig {
+			continue
+		}
+		bz := Section(ClassifyZone(beforeIt.X+beforeIt.Width/2, beforeSnap, beforeIt.OnScreen))
+		az := Section(ClassifyZone(afterIt.X+afterIt.Width/2, afterSnap, afterIt.OnScreen))
+		if bz != az {
+			unrelatedCross++
+			if unrelatedCross >= 2 {
+				return false, "检测到多个非目标图标同时跨区（疑似分界偏移或重建），已拒绝写回配置"
+			}
+		}
+	}
+	return true, ""
+}
+
+func configuredItemsInSectionOrder(cfg config.MenuBarConfig, snap LiveSnapshot, sec Section) []uint32 {
+	var list []string
+	switch sec {
+	case SectionAlwaysHidden:
+		list = cfg.AlwaysHiddenItems
+	case SectionHidden:
+		list = cfg.HiddenItems
+	default:
+		list = cfg.AlwaysVisible
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	sorted := cloneLiveItems(snap.Items)
+	slices.SortFunc(sorted, func(a, b LiveMenuItem) int {
+		if c := cmp.Compare(a.X, b.X); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.WindowID, b.WindowID)
+	})
+	out := make([]uint32, 0, len(sorted))
+	for _, it := range sorted {
+		if it.WindowID == 0 || !HasStableConfigIdentity(it) {
+			continue
+		}
+		if Section(ClassifyZone(it.X+it.Width/2, snap, it.OnScreen)) != sec {
+			continue
+		}
+		for _, entry := range list {
+			if !IsUnstablePositionalKey(entry) && MatchConfiguredItem(entry, it) {
+				out = append(out, it.WindowID)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// SyncSystemDragTargetToConfig persists ONLY the single verified target window (targetWID)
+// moved by a real macOS top-bar Cmd+Drag into config.MenuBarConfig, supporting both cross-zone
+// moves and intra-section reordering while rejecting boundary rebuilds, bulk shifts, volatile
+// Control Center placeholders, and indistinguishable duplicate items.
+func SyncSystemDragTargetToConfig(cfg config.MenuBarConfig, beforeSnap, afterSnap LiveSnapshot, targetWID uint32) (config.MenuBarConfig, []SystemDragChange, []string) {
+	if targetWID == 0 {
+		return cfg, nil, []string{"系统拖动未命中有效图标窗口，已跳过配置写回"}
+	}
+	if ok, reason := ValidateSystemDragBoundaryContinuity(beforeSnap, afterSnap, targetWID); !ok {
+		return cfg, nil, []string{reason}
+	}
+
+	beforeIt, foundBefore, ambigBefore := ResolveTargetIdentity(beforeSnap.Items, "", targetWID, "", "", "")
+	afterIt, foundAfter, ambigAfter := ResolveTargetIdentity(afterSnap.Items, "", targetWID, "", "", "")
+	if !foundBefore || ambigBefore || !foundAfter || ambigAfter {
+		return cfg, nil, []string{"系统拖动目标窗口在前后快照中无法唯一匹配，已跳过配置写回"}
+	}
+	if afterIt.Immovable {
+		return cfg, nil, nil
+	}
+
+	key := itemConfigKey(afterIt)
+	if !HasStableConfigIdentity(afterIt) || !HasStableConfigIdentity(beforeIt) || key == "" || IsUnstablePositionalKey(key) {
+		return cfg, nil, []string{fmt.Sprintf("系统拖动跳过不稳定占位项（%s），未覆盖配置", afterIt.StableKey())}
+	}
+	if HasIndistinguishableDuplicate(afterSnap.Items, afterIt) {
+		return cfg, nil, []string{fmt.Sprintf("系统拖动跳过不可辨别同名重复项（%s），未覆盖配置", afterIt.StableKey())}
+	}
+
+	beforeZone := Section(ClassifyZone(beforeIt.X+beforeIt.Width/2, beforeSnap, beforeIt.OnScreen))
+	afterZone := Section(ClassifyZone(afterIt.X+afterIt.Width/2, afterSnap, afterIt.OnScreen))
+	owner := strings.TrimSpace(afterIt.Owner)
+	if owner == "" {
+		owner = key
+	}
+
+	next := cfg.Clone()
+	if beforeZone != afterZone {
+		anchor, insertBefore := FindConfigAnchorForItem(next, afterSnap, afterIt, afterZone)
+		next = MoveLiveItemInConfig(next, afterIt, key, afterZone, anchor, insertBefore)
+		return next, []SystemDragChange{{
+			ItemKey:     key,
+			Owner:       owner,
+			FromSection: beforeZone,
+			ToSection:   afterZone,
+		}}, nil
+	}
+
+	// Same-section Cmd+Drag reorder (P2-1): persist only if this target item's relative order
+	// among configured stable items in the same section actually changed.
+	beforeOrder := configuredItemsInSectionOrder(next, beforeSnap, afterZone)
+	afterOrder := configuredItemsInSectionOrder(next, afterSnap, afterZone)
+	if slices.Contains(beforeOrder, targetWID) && slices.Contains(afterOrder, targetWID) && !slices.Equal(beforeOrder, afterOrder) {
+		anchor, insertBefore := FindConfigAnchorForItem(next, afterSnap, afterIt, afterZone)
+		if anchor != "" {
+			next = MoveLiveItemInConfig(next, afterIt, key, afterZone, anchor, insertBefore)
+			return next, []SystemDragChange{{
+				ItemKey:     key,
+				Owner:       owner,
+				FromSection: beforeZone,
+				ToSection:   afterZone,
+			}}, nil
+		}
+	}
+	return cfg, nil, nil
+}
+
+// SyncSystemDragChangesToConfig preserves legacy compatibility by refusing un-targeted bulk writes.
+func SyncSystemDragChangesToConfig(cfg config.MenuBarConfig, beforeSnap, afterSnap LiveSnapshot) (config.MenuBarConfig, []SystemDragChange, []string) {
+	return SyncSystemDragTargetToConfig(cfg, beforeSnap, afterSnap, 0)
 }
 
 func absInt(v int) int {
