@@ -1571,3 +1571,180 @@ func TestUIDragIdleTimeoutStillReconcilesPendingItemA(t *testing.T) {
 		t.Fatal("BUG REGRESSION (P1-5): itemA reconcile timer was lost after itemB ExecuteMoveIntent idle timeout")
 	}
 }
+
+// Self-Tray Rescue Regression: When Tuck's own whale-head tray status item lands left of
+// the separator/always_hidden_spacer (e.g. x=-9076 after hot-swap/restart), Tuck MUST:
+//  1. Never misreport "被刘海遮挡" while the tray is sitting behind Tuck's own spacers;
+//  2. Automatically move OwnTray strictly to the RIGHT of Separator (placeLeft=false);
+//  3. Clear HealthEntryOffScreen once OwnTray is visibly on-screen right of Separator;
+//  4. Filter out AX-identified Tuck tray items from Always-Hidden so it never leaks as Control...
+func TestOwnTrayLeftOfSeparatorAutoRepairsRightAndClearsOffScreenAlert(t *testing.T) {
+	t.Run("geometry_detected_own_tray_repairs_right_of_separator", func(t *testing.T) {
+		snap := menubar.LiveSnapshot{
+			AccessibilityTrusted:       true,
+			DisplayID:                  1,
+			SeparatorFound:             true,
+			SeparatorWindowID:          15709,
+			SeparatorOwnerPID:          84362,
+			SeparatorX:                 1276,
+			SeparatorWidth:             42,
+			SeparatorOnScreen:          true,
+			SpacerFound:                true,
+			SpacerWindowID:             15710,
+			SpacerOwnerPID:             84362,
+			SpacerX:                    -3740,
+			SpacerWidth:                5016,
+			SpacerOrderValid:           true,
+			AlwaysHiddenSepFound:       true,
+			AlwaysHiddenSepWindowID:    15711,
+			AlwaysHiddenSepOwnerPID:    84362,
+			AlwaysHiddenSepX:           -3756,
+			AlwaysHiddenSpacerFound:    true,
+			AlwaysHiddenSpacerWindowID: 15712,
+			AlwaysHiddenSpacerOwnerPID: 84362,
+			AlwaysHiddenSpacerX:        -9010,
+			AlwaysHiddenSpacerWidth:    5016,
+			AlwaysHiddenOrderValid:     true,
+			OwnTrayFound:               true,
+			OwnTrayWindowID:            15708,
+			OwnTrayOwnerPID:            84362,
+			OwnTrayX:                   -9076, // BUG: parked far left behind always_hidden_spacer!
+			OwnTrayWidth:               34,
+			OwnTrayOnScreen:            false,
+			ScreenOriginX:              0,
+			ScreenWidth:                1728,
+			NotchLeftX:                 771,
+			NotchRightX:                956,
+			Items: []menubar.LiveMenuItem{
+				{ID: "mosmos", IdentityKey: "com.mosi.mossec::Item-0::#0", WindowID: 14394, OwnerPID: 84362, Owner: "MosMos", X: 1318, Width: 38, OnScreen: true, Zone: "visible"},
+			},
+		}
+
+		// Health copy must truthfully report tray left of separator rather than blaming the notch.
+		if msg := menubar.DescribeEntryOffScreenHealth(snap, false); msg == "" || msg == "Tuck 顶栏托盘当前被刘海遮挡，可关闭托盘文字或将图标拖入隐藏区腾出空间" {
+			t.Fatalf("DescribeEntryOffScreenHealth must not blame notch when own tray is left of separator, got %q", msg)
+		}
+
+		b := newIceFakeBackend(snap)
+		repairedCh := make(chan iceMoveCall, 1)
+		b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+			if call.srcWID == 15708 && call.targetWID == 15709 && !call.placeLeft && call.ownerPID == 84362 {
+				s.OwnTrayX = s.SeparatorX + s.SeparatorWidth
+				s.OwnTrayOnScreen = true
+				select {
+				case repairedCh <- call:
+				default:
+				}
+				return nil
+			}
+			return errors.New("unexpected move")
+		}
+
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+		p.SetTrayVisibility(false, false)
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		p.RefreshLiveItems()
+		select {
+		case call := <-repairedCh:
+			if call.srcWID != 15708 || call.targetWID != 15709 || call.placeLeft {
+				t.Fatalf("expected MoveWindowAnchored(ownTray=15708 rightOf sep=15709), got %+v", call)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for own-tray self-healing MoveWindowAnchored")
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			st := p.Status()
+			if st.Health == menubar.HealthRunning {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st := p.Status()
+		t.Fatalf("expected HealthRunning after own-tray self-heal, got health=%s msg=%q", st.Health, st.HealthMessage)
+	})
+
+	t.Run("ax_discovered_own_tray_filtered_from_always_hidden_and_repaired", func(t *testing.T) {
+		snap := menubar.LiveSnapshot{
+			AccessibilityTrusted:       true,
+			DisplayID:                  1,
+			SeparatorFound:             true,
+			SeparatorWindowID:          15709,
+			SeparatorOwnerPID:          84362,
+			SeparatorX:                 1276,
+			SeparatorWidth:             42,
+			SeparatorOnScreen:          true,
+			SpacerFound:                true,
+			SpacerWindowID:             15710,
+			SpacerOwnerPID:             84362,
+			SpacerX:                    -3740,
+			SpacerWidth:                5016,
+			SpacerOrderValid:           true,
+			AlwaysHiddenSepFound:       true,
+			AlwaysHiddenSepWindowID:    15711,
+			AlwaysHiddenSepOwnerPID:    84362,
+			AlwaysHiddenSepX:           -3756,
+			AlwaysHiddenSpacerFound:    true,
+			AlwaysHiddenSpacerWindowID: 15712,
+			AlwaysHiddenSpacerOwnerPID: 84362,
+			AlwaysHiddenSpacerX:        -9010,
+			AlwaysHiddenSpacerWidth:    5016,
+			AlwaysHiddenOrderValid:     true,
+			ScreenOriginX:              0,
+			ScreenWidth:                1728,
+			Items: []menubar.LiveMenuItem{
+				{ID: "leak", IdentityKey: "Control Center::Item-0::#0", WindowID: 15708, OwnerPID: 84362, Owner: "Control Center", Title: "Item-0", X: -9076, Width: 34, OnScreen: false, Zone: "always_hidden"},
+				{ID: "clash", IdentityKey: "party.mihomo.app::Item-0::#0", WindowID: 2306, OwnerPID: 84362, Owner: "Clash Party", BundleID: "party.mihomo.app", X: -9042, Width: 32, OnScreen: false, Zone: "always_hidden"},
+			},
+		}
+		b := newIceFakeBackend(snap)
+		b.mu.Lock()
+		b.axIdentities = map[uint32]menubar.AXIdentity{
+			15708: {BundleID: "dev.pocketlake.tuck", AppName: "Tuck", Title: "Item-0"},
+		}
+		b.mu.Unlock()
+		repairedCh := make(chan struct{}, 1)
+		b.onWinMove = func(call iceMoveCall, s *menubar.LiveSnapshot) error {
+			if call.srcWID == 15708 && call.targetWID == 15709 && !call.placeLeft {
+				s.OwnTrayFound = true
+				s.OwnTrayWindowID = 15708
+				s.OwnTrayOwnerPID = 84362
+				s.OwnTrayX = s.SeparatorX + s.SeparatorWidth
+				s.OwnTrayOnScreen = true
+				// Remove leaked tray from raw snap.Items as native Pass 1 does once identified.
+				s.Items = s.Items[1:]
+				select {
+				case repairedCh <- struct{}{}:
+				default:
+				}
+				return nil
+			}
+			return errors.New("unexpected move")
+		}
+
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, b)
+		p.SetTimingForTests(time.Millisecond, 10*time.Millisecond, time.Millisecond, time.Millisecond)
+		if err := p.Activate(); err != nil {
+			t.Fatalf("Activate failed: %v", err)
+		}
+		defer p.Close()
+
+		select {
+		case <-repairedCh:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for AX-discovered own-tray self-heal")
+		}
+
+		for _, it := range p.Status().LiveItems {
+			if it.WindowID == 15708 || it.BundleID == "dev.pocketlake.tuck" {
+				t.Fatalf("Tuck own tray leaked into LiveItems: %+v", it)
+			}
+		}
+	})
+}

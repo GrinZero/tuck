@@ -1418,6 +1418,7 @@ static void tuckVerifyDividerOrderAfterDelay(uint64_t token, int64_t delayMs) {
                 if (gTuckSysCmdDragInProgress || atomic_load(&gTuckSyntheticDragActive)) {
                     return;
                 }
+                tuckUpdateStatusItemWindowNumbers();
                 NSWindow *sepWin = gTuckSeparatorItem.button.window;
                 NSWindow *spacerWin = gTuckSpacerItem.button.window;
                 BOOL ahEnabled = atomic_load(&gTuckAlwaysHiddenEnabled);
@@ -2298,6 +2299,17 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     if ([NSThread isMainThread]) {
         tuckRefreshPrimaryScreenMetricsOnMain();
         tuckUpdateStatusItemWindowNumbers();
+    } else if (NSApp != nil) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                @try {
+                    tuckRefreshPrimaryScreenMetricsOnMain();
+                    tuckUpdateStatusItemWindowNumbers();
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
+            }
+        });
     }
 
     CGDirectDisplayID activeDisps[16];
@@ -2508,6 +2520,11 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
     pid_t ahSpacerOwnerPID = 0;
     int ahSpacerX = 0, ahSpacerY = 0, ahSpacerW = 0, ahSpacerH = 0;
     BOOL ahSpacerOnScreen = NO;
+    BOOL selfTrayFound = NO;
+    CGWindowID selfTrayWID = 0;
+    pid_t selfTrayOwnerPID = 0;
+    int selfTrayX = 0, selfTrayW = 0;
+    BOOL selfTrayOnScreen = NO;
     BOOL anyOnScreenStatusWin = NO;
     int externalSpacerCount = [conflictInfo[@"external_spacer_count"] intValue];
 
@@ -2589,6 +2606,29 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             }
             continue;
         }
+        NSDictionary *axSelf = axCacheSnap[@(wid)];
+        pid_t axSelfPID = axSelf ? (pid_t)[axSelf[@"pid"] intValue] : 0;
+        NSString *axSelfBundle = axSelf ? (axSelf[@"bundle_id"] ?: @"") : @"";
+        NSString *axSelfApp = axSelf ? (axSelf[@"app_name"] ?: @"") : @"";
+        BOOL isOwnTray = (ownTrayWinNum != 0 && wid == ownTrayWinNum) ||
+                         (ownTrayValid && ownTrayW >= 12 && [title hasPrefix:@"Item-"] &&
+                          abs(x - ownTrayX) <= 6 && abs(width - ownTrayW) <= 6) ||
+                         (axSelf != nil &&
+                          (axSelfPID == myPID ||
+                           [axSelfBundle isEqualToString:@"dev.pocketlake.tuck"] ||
+                           [axSelfBundle isEqualToString:@"dev.grinzero.tuck"] ||
+                           [axSelfApp isEqualToString:@"Tuck"]));
+        if (isOwnTray) {
+            if (!selfTrayFound || (ctrlOnScreen && !selfTrayOnScreen) || (ctrlOnScreen == selfTrayOnScreen && wid > selfTrayWID)) {
+                selfTrayFound = YES;
+                selfTrayWID = wid;
+                selfTrayOwnerPID = ownerPID;
+                selfTrayX = x;
+                selfTrayW = width;
+                selfTrayOnScreen = ctrlOnScreen;
+            }
+            continue;
+        }
     }
 
     // Pass 2: collect genuine managed menu bar items while rejecting invisible (alpha<=0.01),
@@ -2607,7 +2647,8 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
             (ahSepWinNum != 0 && wid == ahSepWinNum) ||
             (spacerWinNum != 0 && wid == spacerWinNum) ||
             (sepWinNum != 0 && wid == sepWinNum) ||
-            (ownTrayWinNum != 0 && wid == ownTrayWinNum)) {
+            (ownTrayWinNum != 0 && wid == ownTrayWinNum) ||
+            (selfTrayFound && wid == selfTrayWID)) {
             continue;
         }
         if (ownTrayValid && ownTrayW >= 12 && [title hasPrefix:@"Item-"] &&
@@ -2894,6 +2935,12 @@ static NSDictionary *tuckCollectGeometrySnapshotDict(void) {
         @"always_hidden_spacer_width": @(ahSpacerW),
         @"always_hidden_spacer_height": @(ahSpacerH),
         @"always_hidden_spacer_on_screen": tuckJSONBool(ahSpacerOnScreen),
+        @"own_tray_found": tuckJSONBool(selfTrayFound),
+        @"own_tray_window_id": @(selfTrayWID),
+        @"own_tray_owner_pid": @(selfTrayOwnerPID),
+        @"own_tray_x": @(selfTrayX),
+        @"own_tray_width": @(selfTrayW),
+        @"own_tray_on_screen": tuckJSONBool(selfTrayOnScreen),
         @"screen_origin_x": @(screenOriginX),
         @"screen_width": @(screenW),
         @"notch_left_x": @(notchLeftX),
@@ -3229,11 +3276,19 @@ char *tuck_menubar_resolve_ax_json(int32_t timeout_ms) {
 
             NSMutableArray<NSRunningApplication *> *priorityApps = [NSMutableArray arrayWithCapacity:statusPIDs.count + 4];
             NSMutableArray<NSRunningApplication *> *fallbackApps = [NSMutableArray array];
+            pid_t myPID = getpid();
+            BOOL callerOnMain = [NSThread isMainThread];
             NSArray<NSRunningApplication *> *allApps = [[NSWorkspace sharedWorkspace] runningApplications];
             for (NSRunningApplication *app in allApps) {
                 if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
                 if (tuckIsBackgroundHelperIdentifier(app.bundleIdentifier) ||
                     tuckIsBackgroundHelperIdentifier(app.localizedName)) {
+                    continue;
+                }
+                if (app.processIdentifier == myPID) {
+                    if (!callerOnMain) {
+                        [priorityApps addObject:app];
+                    }
                     continue;
                 }
                 NSNumber *pidNum = @(app.processIdentifier);

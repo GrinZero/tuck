@@ -139,6 +139,12 @@ type LiveSnapshot struct {
 	AlwaysHiddenSpacerWidth    int            `json:"always_hidden_spacer_width"`
 	AlwaysHiddenSpacerHeight   int            `json:"always_hidden_spacer_height,omitempty"`
 	AlwaysHiddenSpacerOnScreen bool           `json:"always_hidden_spacer_on_screen,omitempty"`
+	OwnTrayFound               bool           `json:"own_tray_found,omitempty"`
+	OwnTrayWindowID            uint32         `json:"own_tray_window_id,omitempty"`
+	OwnTrayOwnerPID            int32          `json:"own_tray_owner_pid,omitempty"`
+	OwnTrayX                   int            `json:"own_tray_x,omitempty"`
+	OwnTrayWidth               int            `json:"own_tray_width,omitempty"`
+	OwnTrayOnScreen            bool           `json:"own_tray_on_screen,omitempty"`
 	ScreenOriginX           int            `json:"screen_origin_x"`
 	ScreenWidth             int            `json:"screen_width"`
 	NotchLeftX              int            `json:"notch_left_x"`

@@ -49,6 +49,15 @@ func IsAlwaysHiddenOrderValid(snap LiveSnapshot) bool {
 	return true
 }
 
+// IsOwnTrayOrderValid reports whether Tuck's own tray status item (whale head) sits to the
+// right of the main separator so Tuck never hides its own entry icon behind its spacers.
+func IsOwnTrayOrderValid(snap LiveSnapshot) bool {
+	if !snap.SeparatorFound || !snap.OwnTrayFound {
+		return true
+	}
+	return snap.OwnTrayX >= snap.SeparatorX-2
+}
+
 // ValidateDividerGeometry performs unified 3-zone divider ordering validation across
 // separator, hidden spacer, always-hidden separator, and always-hidden spacer.
 func ValidateDividerGeometry(snap LiveSnapshot) (bool, string) {
@@ -612,6 +621,9 @@ func DescribeEntryOffScreenHealth(snap LiveSnapshot, trayVisible bool) string {
 		return fmt.Sprintf("顶栏%s，可直接将图标拖入隐藏区腾出空间", reason)
 	}
 	if !trayVisible {
+		if snap.OwnTrayFound && snap.SeparatorFound && !IsOwnTrayOrderValid(snap) {
+			return "Tuck 顶栏托盘当前位于分隔符左侧隐藏区，正在自动归位至分隔符右侧"
+		}
 		if snap.NotchRightX > 0 {
 			return "Tuck 顶栏托盘当前被刘海遮挡，可关闭托盘文字或将图标拖入隐藏区腾出空间"
 		}

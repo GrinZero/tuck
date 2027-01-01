@@ -1715,6 +1715,7 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 	if len(axUpdatedIndices) > 0 {
 		RecomputeIdentityKeysAfterAX(snap.Items, axUpdatedIndices)
 	}
+	snap = p.extractOwnTrayFromItemsLocked(snap)
 
 	p.rawItems = cloneLiveItems(snap.Items)
 	snap.Items = FilterPhantomMenuItems(p.rawItems, snap, p.emptyOnScreenWIDs)
@@ -1896,22 +1897,50 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		if len(axUpdatedIndices) > 0 {
 			RecomputeIdentityKeysAfterAX(p.rawItems, axUpdatedIndices)
 		}
+		// Extract Tuck's own tray status item if AX just identified it (e.g. parked off-screen
+		// behind always_hidden_spacer as a Control Center Item-0 window) so it never leaks into
+		// managed zones and triggers automatic self-healing back to the right of the separator.
+		filteredRaw := p.rawItems[:0]
+		for _, it := range p.rawItems {
+			if strings.EqualFold(it.BundleID, "dev.pocketlake.tuck") ||
+				strings.EqualFold(it.BundleID, "dev.grinzero.tuck") ||
+				strings.EqualFold(it.AppName, "Tuck") {
+				if it.WindowID != 0 {
+					p.lastSnap.OwnTrayFound = true
+					p.lastSnap.OwnTrayWindowID = it.WindowID
+					if it.OwnerPID > 0 {
+						p.lastSnap.OwnTrayOwnerPID = it.OwnerPID
+					}
+					p.lastSnap.OwnTrayX = it.X
+					p.lastSnap.OwnTrayWidth = it.Width
+					p.lastSnap.OwnTrayOnScreen = it.OnScreen
+				}
+				continue
+			}
+			filteredRaw = append(filteredRaw, it)
+		}
+		p.rawItems = filteredRaw
 		p.liveItems = FilterPhantomMenuItems(p.rawItems, p.lastSnap, p.emptyOnScreenWIDs)
 		p.lastSnap.Items = cloneLiveItems(p.liveItems)
 		if p.tuckBar.Open {
 			p.tuckBar.Items = p.collectTuckBarItemsLocked()
 		}
 		p.metrics.LastAXResolveMs = time.Since(t0).Milliseconds()
+		shouldRepair := p.shouldScheduleControlRepairLocked(p.lastSnap)
+		lifeGen := p.lifecycleGen
 		shouldReconcile := p.hasPendingReconcileWorkLocked()
 		if !shouldReconcile &&
 			!p.userMoveCooldownUntil.IsZero() && time.Now().Before(p.userMoveCooldownUntil) &&
 			p.hasPendingReconcileWorkIgnoreCooldownLocked() && p.cooldownResumeTimer == nil {
-			p.scheduleCooldownExpiryLocked(p.lifecycleGen, "cooldown_new_match_ax")
+			p.scheduleCooldownExpiryLocked(lifeGen, "cooldown_new_match_ax")
 		}
 		listener := p.onStatusChange
 		p.mu.Unlock()
 		if needIconRefresh {
 			p.maybeCaptureIconsAsync(gen)
+		}
+		if shouldRepair {
+			p.scheduleControlOrderRepairAsync(lifeGen)
 		}
 		if shouldReconcile {
 			p.maybeScheduleReconcile("ax_resolved")
@@ -2577,6 +2606,50 @@ func (p *Plugin) syncManualSysDragZoneChanges(dragGen, lifeGen uint64, preDispla
 	}
 }
 
+func isOwnTuckIdentity(bundleID, appName string) bool {
+	return strings.EqualFold(bundleID, "dev.pocketlake.tuck") ||
+		strings.EqualFold(bundleID, "dev.grinzero.tuck") ||
+		strings.EqualFold(appName, "Tuck")
+}
+
+// extractOwnTrayFromItemsLocked identifies Tuck's own tray status item using either explicit
+// bundle/app fields or p.axCache, populates snap.OwnTray*, and strips it from snap.Items so
+// Tuck's own whale-head icon can never leak into Visible/Hidden/Always-Hidden zones.
+func (p *Plugin) extractOwnTrayFromItemsLocked(snap LiveSnapshot) LiveSnapshot {
+	if len(snap.Items) == 0 {
+		return snap
+	}
+	filtered := make([]LiveMenuItem, 0, len(snap.Items))
+	for _, it := range snap.Items {
+		bundleID := it.BundleID
+		appName := it.AppName
+		if ax, ok := p.axCache[it.WindowID]; ok {
+			if bundleID == "" {
+				bundleID = ax.BundleID
+			}
+			if appName == "" {
+				appName = ax.AppName
+			}
+		}
+		if isOwnTuckIdentity(bundleID, appName) {
+			if it.WindowID != 0 {
+				snap.OwnTrayFound = true
+				snap.OwnTrayWindowID = it.WindowID
+				if it.OwnerPID > 0 {
+					snap.OwnTrayOwnerPID = it.OwnerPID
+				}
+				snap.OwnTrayX = it.X
+				snap.OwnTrayWidth = it.Width
+				snap.OwnTrayOnScreen = it.OnScreen
+			}
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	snap.Items = filtered
+	return snap
+}
+
 func (p *Plugin) needsControlOrderRepairLocked(snap LiveSnapshot) bool {
 	if !snap.SeparatorFound {
 		return false
@@ -2585,6 +2658,9 @@ func (p *Plugin) needsControlOrderRepairLocked(snap LiveSnapshot) bool {
 		return true
 	}
 	if p.cfg.AlwaysHiddenEnabled && (snap.AlwaysHiddenSepFound || snap.AlwaysHiddenSpacerFound) && !IsAlwaysHiddenOrderValid(snap) {
+		return true
+	}
+	if snap.OwnTrayFound && !IsOwnTrayOrderValid(snap) {
 		return true
 	}
 	return false
@@ -2650,7 +2726,9 @@ func (p *Plugin) scheduleControlOrderRepairAsync(lifeGen uint64) {
 		if err != nil {
 			return
 		}
-		snap := normalizeProbeSnapshot(rawSnap)
+		p.mu.Lock()
+		snap := p.extractOwnTrayFromItemsLocked(normalizeProbeSnapshot(rawSnap))
+		p.mu.Unlock()
 		if snap.ConflictLevel == "confirmed" {
 			p.enterReadOnlyConflictLocked(snap)
 			return
@@ -2690,6 +2768,9 @@ func resolveControlOwnerPID(explicitPID int32, snap LiveSnapshot) int32 {
 	}
 	if snap.AlwaysHiddenSpacerOwnerPID > 0 {
 		return snap.AlwaysHiddenSpacerOwnerPID
+	}
+	if snap.OwnTrayOwnerPID > 0 {
+		return snap.OwnTrayOwnerPID
 	}
 	return 0
 }
@@ -2955,7 +3036,9 @@ func (p *Plugin) repairControlItemOrder(ctx context.Context, snap LiveSnapshot, 
 		return snap, false, err
 	}
 	if cur, err := p.backend.ProbeGeometry(); err == nil {
-		snap = normalizeProbeSnapshot(cur)
+		p.mu.Lock()
+		snap = p.extractOwnTrayFromItemsLocked(normalizeProbeSnapshot(cur))
+		p.mu.Unlock()
 	}
 	if err := checkRepairStillActive(); err != nil {
 		return snap, false, err
@@ -2974,7 +3057,9 @@ func (p *Plugin) repairControlItemOrder(ctx context.Context, snap LiveSnapshot, 
 			return
 		}
 		if cur, err := p.backend.ProbeGeometry(); err == nil {
-			snap = normalizeProbeSnapshot(cur)
+			p.mu.Lock()
+			snap = p.extractOwnTrayFromItemsLocked(normalizeProbeSnapshot(cur))
+			p.mu.Unlock()
 		}
 	}
 
@@ -3043,11 +3128,32 @@ func (p *Plugin) repairControlItemOrder(ctx context.Context, snap LiveSnapshot, 
 		}
 	}
 
+	// 4. Place Tuck's own tray status item (whale head) strictly to the RIGHT of separator
+	// so Tuck never hides its own entry icon behind its hidden/always-hidden spacers.
+	if snap.OwnTrayFound && snap.SeparatorFound && !IsOwnTrayOrderValid(snap) {
+		if snap.OwnTrayWindowID != 0 && snap.SeparatorWindowID != 0 {
+			pid := resolveControlOwnerPID(snap.OwnTrayOwnerPID, snap)
+			if pid > 0 {
+				if err := checkRepairStillActive(); err != nil {
+					return snap, repairedAny, err
+				}
+				if err := winBackend.MoveWindowAnchored(snap.OwnTrayWindowID, pid, snap.SeparatorWindowID, false); err != nil {
+					return snap, repairedAny, fmt.Errorf("自动归位托盘主图标失败：%w", err)
+				}
+				repairedAny = true
+				pauseAndReprobe()
+			}
+		}
+	}
+
 	if snap.SpacerFound && !IsSpacerOrderValid(snap) {
 		return snap, repairedAny, fmt.Errorf("顶栏分隔符与撑开条顺序异常，自动修复未生效，请按住 ⌘ 将顶栏分隔符拖到撑开条右侧")
 	}
 	if cfgSnap.AlwaysHiddenEnabled && (snap.AlwaysHiddenSepFound || snap.AlwaysHiddenSpacerFound) && !IsAlwaysHiddenOrderValid(snap) {
 		return snap, repairedAny, fmt.Errorf("始终隐藏区控制锚点顺序异常，自动修复未生效")
+	}
+	if snap.OwnTrayFound && snap.SeparatorFound && !IsOwnTrayOrderValid(snap) {
+		return snap, repairedAny, fmt.Errorf("Tuck 托盘主图标仍位于分隔符左侧，自动归位未生效")
 	}
 	return snap, repairedAny, nil
 }
@@ -4272,8 +4378,9 @@ func (p *Plugin) computeHealthLocked(pendingCount int) (HealthState, string) {
 		return HealthNoPermission, "未授予「辅助功能」权限，无法识别托管应用或执行物理排序"
 	}
 	if p.hasGeometry && !p.fullScreen && !p.lastSnap.MenuBarAutoHide {
-		if !p.trayVisible || (p.lastSnap.SeparatorFound && !p.lastSnap.SeparatorOnScreen) {
-			return HealthEntryOffScreen, DescribeEntryOffScreenHealth(p.lastSnap, p.trayVisible)
+		effectiveTrayVisible := p.trayVisible || (p.lastSnap.OwnTrayFound && p.lastSnap.OwnTrayOnScreen && IsOwnTrayOrderValid(p.lastSnap))
+		if !effectiveTrayVisible || (p.lastSnap.SeparatorFound && !p.lastSnap.SeparatorOnScreen) {
+			return HealthEntryOffScreen, DescribeEntryOffScreenHealth(p.lastSnap, effectiveTrayVisible)
 		}
 	}
 	if !p.hasGeometry || len(p.liveItems) == 0 {
