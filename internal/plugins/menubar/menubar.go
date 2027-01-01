@@ -22,10 +22,12 @@ import (
 var globalControllerGen atomic.Uint64
 
 const (
-	maxReconcileItemFailures = 3
-	maxReconcileIdleDefers   = 12
-	maxReconcileDiagEntries  = 40
-	maxMountProbeAttempts    = 8
+	maxReconcileItemFailures   = 3
+	maxReconcileIdleDefers     = 12
+	maxReconcileDiagEntries    = 40
+	maxMountProbeAttempts      = 8
+	maxAppliedMountProbeBudget = 3
+	maxAppliedMountTriggers    = 3
 )
 
 type reconcileItemState struct {
@@ -110,23 +112,29 @@ type Plugin struct {
 	tuckBarBlurGuard      time.Duration
 
 	// Single-flight async coordination & saved-config auto-reconciliation.
-	geomInFlight        bool
-	axInFlight          bool
-	axPendingGen        uint64
-	iconInFlight        bool
-	mountAnchorReady    bool
-	mountProbeInFlight  bool
-	mountProbeAttempts  int
-	reconcileInFlight   bool
-	reconcileItems      map[string]reconcileItemState
-	reconcileDiag       []string
-	lastUnmatchedLogSig string
-	sysDragSessionID    uint64
-	sysDragLifecycleGen uint64
-	sysDragNativeSeq    uint64
-	sysDragTargetWID    uint32
-	sysDragBeforeSnap   LiveSnapshot
-	hasSysDragBefore    bool
+	geomInFlight            bool
+	axInFlight              bool
+	axPendingGen            uint64
+	iconInFlight            bool
+	mountAnchorReady        bool
+	mountProbeInFlight      bool
+	mountProbeAttempts      int
+	mountAppliedLastCtrlGen uint64
+	mountAppliedTriggers    int
+	mountAppliedPending     bool
+	cfgRevision             uint64
+	reconcileInFlight       bool
+	reconcileItems          map[string]reconcileItemState
+	reconcileDiag           []string
+	lastUnmatchedLogSig     string
+	sysDragSessionID        uint64
+	sysDragLifecycleGen     uint64
+	sysDragNativeSeq        uint64
+	sysDragTargetWID        uint32
+	sysDragCfgRevision      uint64
+	sysDragSaving           bool
+	sysDragBeforeSnap       LiveSnapshot
+	hasSysDragBefore        bool
 
 	onStatusChange func(Status)
 	onConfigChange func(config.MenuBarConfig)
@@ -390,9 +398,7 @@ func (p *Plugin) Activate() error {
 	p.cfg.Enabled = true
 	p.lifecycleGen++
 	lifeGen := p.lifecycleGen
-	p.mountAnchorReady = false
-	p.mountProbeInFlight = false
-	p.mountProbeAttempts = 0
+	p.resetMountProbeStateLocked()
 	p.generation++
 	gen := p.generation
 	enableNative := p.enableNativeItems && !p.deferNativeStart
@@ -508,9 +514,7 @@ func (p *Plugin) StartNativeController() {
 	settleInterval := p.settleInterval
 	p.lifecycleGen++
 	lifeGen := p.lifecycleGen
-	p.mountAnchorReady = false
-	p.mountProbeInFlight = false
-	p.mountProbeAttempts = 0
+	p.resetMountProbeStateLocked()
 	p.generation++
 	gen := p.generation
 	p.mu.Unlock()
@@ -561,9 +565,7 @@ func (p *Plugin) Deactivate() error {
 	p.state = plugin.StateDeactivated
 	p.cfg.Enabled = false
 	p.lifecycleGen++
-	p.mountAnchorReady = false
-	p.mountProbeInFlight = false
-	p.mountProbeAttempts = 0
+	p.resetMountProbeStateLocked()
 	p.generation++
 	ctrlGen := p.nextControllerGenLocked(true)
 	p.cancelAutoCollapseLocked()
@@ -608,6 +610,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	p.mu.Lock()
 	prev := p.cfg.Clone()
 	p.cfg = next.Clone()
+	p.cfgRevision++
 	settleInterval := p.settleInterval
 	if !slices.Equal(prev.AlwaysVisible, next.AlwaysVisible) ||
 		!slices.Equal(prev.HiddenItems, next.HiddenItems) ||
@@ -627,9 +630,7 @@ func (p *Plugin) ApplyConfig(rawJSON json.RawMessage) error {
 	}
 	if !next.Enabled {
 		p.lifecycleGen++
-		p.mountAnchorReady = false
-		p.mountProbeInFlight = false
-		p.mountProbeAttempts = 0
+		p.resetMountProbeStateLocked()
 		p.cancelAutoCollapseLocked()
 		p.cancelReconcileTimerLocked()
 		p.cancelCooldownResumeTimerLocked()
@@ -807,9 +808,7 @@ func (p *Plugin) enterReadOnlyConflictLocked(snap LiveSnapshot) {
 	wasNative := p.nativeActive
 	p.readOnlyConflict = true
 	p.lifecycleGen++
-	p.mountAnchorReady = false
-	p.mountProbeInFlight = false
-	p.mountProbeAttempts = 0
+	p.resetMountProbeStateLocked()
 	p.generation++
 	p.nativeActive = false
 	p.tuckBar.Open = false
@@ -942,12 +941,30 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		if !p.metrics.LastInputAt.IsZero() {
 			p.metrics.LastNativeAppliedMs = time.Since(p.metrics.LastInputAt).Milliseconds()
 		}
-		needAnchorProbe := ev.Enabled && p.nativeActive && !p.mountAnchorReady &&
-			!p.moveInFlight && !p.reconcileInFlight && !p.systemDragActive && !p.uiDragActive
+		triggerAppliedProbe := false
 		lifeGen := p.lifecycleGen
+		if ev.Enabled && p.nativeActive && !p.mountAnchorReady &&
+			!p.moveInFlight && !p.reconcileInFlight && !p.systemDragActive && !p.uiDragActive {
+			// Give each distinct controller generation (bounded per lifecycle) an independent
+			// mount-readiness probe opportunity even if the initial startup probe budget was
+			// already exhausted before native AppKit finished mounting (Round 2 P1-1).
+			isNewCtrlGen := (ev.Generation > 0 && ev.Generation > p.mountAppliedLastCtrlGen) ||
+				(ev.Generation == 0 && p.mountAppliedTriggers == 0)
+			if isNewCtrlGen && p.mountAppliedTriggers < maxAppliedMountTriggers {
+				if ev.Generation > p.mountAppliedLastCtrlGen {
+					p.mountAppliedLastCtrlGen = ev.Generation
+				}
+				p.mountAppliedTriggers++
+				if p.mountProbeInFlight {
+					p.mountAppliedPending = true
+				} else {
+					triggerAppliedProbe = true
+				}
+			}
+		}
 		p.mu.Unlock()
-		if needAnchorProbe {
-			p.ensureMountedAnchorReadyAsync(lifeGen, "applied")
+		if triggerAppliedProbe {
+			p.ensureMountedAnchorReadyWithBudgetAsync(lifeGen, "applied", maxAppliedMountProbeBudget, true)
 		}
 	case "toggle":
 		if expandMode == "tuck_bar" {
@@ -1003,6 +1020,8 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		p.sysDragLifecycleGen = dragLifeGen
 		p.sysDragNativeSeq = ev.DragSeq
 		p.sysDragTargetWID = ev.WindowID
+		p.sysDragCfgRevision = p.cfgRevision
+		p.sysDragSaving = false
 		p.hasSysDragBefore = false
 		p.sysDragBeforeSnap = LiveSnapshot{}
 		p.generation++
@@ -1037,6 +1056,7 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		hasBefore := p.hasSysDragBefore
 		dragSessID := p.sysDragSessionID
 		dragLifeGen := p.sysDragLifecycleGen
+		dragCfgRev := p.sysDragCfgRevision
 		startSeq := p.sysDragNativeSeq
 		targetWID := p.sysDragTargetWID
 		if targetWID == 0 && ev.WindowID != 0 {
@@ -1053,31 +1073,43 @@ func (p *Plugin) HandleNativeEvent(ev NativeEvent) {
 		nextGen := p.generation
 		settleInterval := p.settleInterval
 		listener := p.onStatusChange
-		p.mu.Unlock()
 
 		seqValid := startSeq == 0 || ev.DragSeq == 0 || ev.DragSeq == startSeq
 		canPersist := ev.DragMoved && targetWID != 0 && hasBefore && seqValid
+		if canPersist {
+			p.sysDragSaving = true
+		}
+		// Unconditionally arm a cancellable cooldown-expiry callback whenever a cooldown is
+		// entered so late AX resolutions or late-launching apps during cooldown are never stranded (Round 2 P1-2).
+		p.scheduleCooldownExpiryLocked(dragLifeGen, "post_sys_drag_cooldown")
+		p.mu.Unlock()
 
 		p.syncNativeController(nextGen, false)
 		p.spawnSafe("sys-drag-end-refresh", func() {
+			if canPersist {
+				defer func() {
+					p.mu.Lock()
+					if p.sysDragSessionID == dragSessID {
+						p.sysDragSaving = false
+					}
+					p.mu.Unlock()
+				}()
+			}
 			if settleInterval > 0 {
 				time.Sleep(settleInterval * 2)
 			}
 			if canPersist {
-				p.finalizeSystemDragPersistence(beforeSnap, targetWID, dragLifeGen, dragSessID, nextGen)
+				p.finalizeSystemDragPersistence(beforeSnap, targetWID, dragLifeGen, dragSessID, dragCfgRev)
 			} else {
 				p.RefreshGeometry(nextGen)
 			}
-			// Always schedule a cancellable cooldown-expiry resume so any pending startup/background
-			// reconciliation cancelled by sys_drag_start automatically resumes once cooldown expires (P1-3).
 			p.schedulePostCooldownResumeIfNeeded(dragLifeGen, "post_sys_drag_cooldown")
 		})
 		p.notifyStatus(listener)
 	case "layout_changed":
 		if ev.Source == "order_rebuilt" {
 			p.mu.Lock()
-			p.mountAnchorReady = false
-			p.mountProbeAttempts = 0
+			p.resetMountProbeStateLocked()
 			lifeGen := p.lifecycleGen
 			p.mu.Unlock()
 			p.ensureMountedAnchorReadyAsync(lifeGen, "order_rebuilt")
@@ -1125,7 +1157,7 @@ func (p *Plugin) hasUnresolvedPlaceholderItemLocked() bool {
 	return false
 }
 
-func (p *Plugin) finalizeSystemDragPersistence(beforeSnap LiveSnapshot, targetWID uint32, dragLifeGen, dragSessID, expectedGen uint64) {
+func (p *Plugin) finalizeSystemDragPersistence(beforeSnap LiveSnapshot, targetWID uint32, dragLifeGen, dragSessID, dragCfgRev uint64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1154,6 +1186,9 @@ func (p *Plugin) finalizeSystemDragPersistence(beforeSnap LiveSnapshot, targetWI
 		return
 	}
 
+	// Isolate drag persistence transaction from unrelated background p.generation bumps
+	// (such as app_launch probes) while still strictly validating lifecycle, drag session,
+	// active drag state, and config revision (Round 2 P1-3).
 	p.mu.Lock()
 	validSession := !p.closed &&
 		p.state == plugin.StateActive &&
@@ -1162,20 +1197,19 @@ func (p *Plugin) finalizeSystemDragPersistence(beforeSnap LiveSnapshot, targetWI
 		!p.systemDragActive &&
 		p.lifecycleGen == dragLifeGen &&
 		p.sysDragSessionID == dragSessID &&
-		p.generation == expectedGen
+		p.cfgRevision == dragCfgRev
+	applyGen := p.generation
 	p.mu.Unlock()
 	if !validSession {
 		return
 	}
 
-	if !p.applyGeometrySnapshot(freshSnap, expectedGen, false, 0) {
-		return
-	}
+	p.applyGeometrySnapshot(freshSnap, applyGen, true, 0)
 
 	p.mu.Lock()
 	if p.closed || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict ||
 		p.systemDragActive || p.lifecycleGen != dragLifeGen || p.sysDragSessionID != dragSessID ||
-		p.generation != expectedGen || !p.hasGeometry {
+		p.cfgRevision != dragCfgRev || !p.hasGeometry {
 		p.mu.Unlock()
 		return
 	}
@@ -1200,6 +1234,7 @@ func (p *Plugin) finalizeSystemDragPersistence(beforeSnap LiveSnapshot, targetWI
 		return
 	}
 	p.cfg = nextCfg.Clone()
+	p.cfgRevision++
 	for _, ch := range changes {
 		p.reconcileItems[ch.ItemKey] = reconcileItemState{
 			targetSection: ch.ToSection,
@@ -1232,11 +1267,28 @@ func (p *Plugin) finalizeSystemDragPersistence(beforeSnap LiveSnapshot, targetWI
 	p.notifyStatus(statusListener)
 }
 
+func (p *Plugin) resetMountProbeStateLocked() {
+	p.mountAnchorReady = false
+	p.mountProbeInFlight = false
+	p.mountProbeAttempts = 0
+	p.mountAppliedLastCtrlGen = 0
+	p.mountAppliedTriggers = 0
+	p.mountAppliedPending = false
+}
+
 func (p *Plugin) ensureMountedAnchorReadyAsync(lifeGen uint64, reason string) {
+	p.ensureMountedAnchorReadyWithBudgetAsync(lifeGen, reason, maxMountProbeAttempts, false)
+}
+
+func (p *Plugin) ensureMountedAnchorReadyWithBudgetAsync(lifeGen uint64, reason string, budget int, independentBudget bool) {
 	p.mu.Lock()
 	if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled ||
 		!p.enableNativeItems || !p.nativeActive || p.readOnlyConflict ||
-		p.mountAnchorReady || p.mountProbeInFlight || p.mountProbeAttempts >= maxMountProbeAttempts {
+		p.mountAnchorReady || p.mountProbeInFlight {
+		p.mu.Unlock()
+		return
+	}
+	if !independentBudget && p.mountProbeAttempts >= maxMountProbeAttempts {
 		p.mu.Unlock()
 		return
 	}
@@ -1248,23 +1300,35 @@ func (p *Plugin) ensureMountedAnchorReadyAsync(lifeGen uint64, reason string) {
 		defer func() {
 			p.mu.Lock()
 			p.mountProbeInFlight = false
+			runPendingApplied := p.mountAppliedPending && !p.mountAnchorReady &&
+				!p.closed && p.lifecycleGen == lifeGen && p.state == plugin.StateActive &&
+				p.cfg.Enabled && p.nativeActive && !p.readOnlyConflict
+			p.mountAppliedPending = false
 			p.mu.Unlock()
+			if runPendingApplied {
+				p.ensureMountedAnchorReadyWithBudgetAsync(lifeGen, "applied_pending", maxAppliedMountProbeBudget, true)
+			}
 		}()
 
-		for {
+		for localAttempt := 0; localAttempt < budget; localAttempt++ {
 			p.mu.Lock()
 			if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled ||
-				!p.nativeActive || p.readOnlyConflict || p.mountAnchorReady || p.mountProbeAttempts >= maxMountProbeAttempts {
+				!p.nativeActive || p.readOnlyConflict || p.mountAnchorReady {
 				p.mu.Unlock()
 				return
 			}
-			attempt := p.mountProbeAttempts
-			p.mountProbeAttempts++
+			if !independentBudget {
+				if p.mountProbeAttempts >= maxMountProbeAttempts {
+					p.mu.Unlock()
+					return
+				}
+				p.mountProbeAttempts++
+			}
 			curGen := p.generation
 			p.mu.Unlock()
 
-			if attempt > 0 {
-				step := settleInterval * time.Duration(min(attempt*2, 8))
+			if localAttempt > 0 {
+				step := settleInterval * time.Duration(min(localAttempt*2, 8))
 				if step <= 0 {
 					step = 15 * time.Millisecond
 				}
@@ -1315,23 +1379,21 @@ func (p *Plugin) cancelCooldownResumeTimerLocked() {
 	}
 }
 
-func (p *Plugin) schedulePostCooldownResumeIfNeeded(lifeGen uint64, reason string) {
-	p.mu.Lock()
-	if p.closed || p.lifecycleGen != lifeGen || !p.hasPendingReconcileWorkIgnoreCooldownLocked() {
-		p.mu.Unlock()
+// scheduleCooldownExpiryLocked arms a single cancellable timer that fires when userMoveCooldownUntil
+// expires, unconditionally re-evaluating reconcile readiness from the latest config & geometry/AX state.
+func (p *Plugin) scheduleCooldownExpiryLocked(lifeGen uint64, reason string) {
+	if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+		return
+	}
+	if p.userMoveCooldownUntil.IsZero() {
 		return
 	}
 	rem := time.Until(p.userMoveCooldownUntil)
-	if rem < 0 {
-		rem = 0
+	if rem <= 0 {
+		return
 	}
 	p.cancelCooldownResumeTimerLocked()
 	timerGen := p.cooldownResumeGen
-	if rem == 0 {
-		p.mu.Unlock()
-		p.maybeScheduleReconcile(reason)
-		return
-	}
 	p.cooldownResumeTimer = time.AfterFunc(rem+10*time.Millisecond, func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1350,7 +1412,26 @@ func (p *Plugin) schedulePostCooldownResumeIfNeeded(lifeGen uint64, reason strin
 			p.maybeScheduleReconcile(reason)
 		}
 	})
+}
+
+func (p *Plugin) schedulePostCooldownResumeIfNeeded(lifeGen uint64, reason string) {
+	p.mu.Lock()
+	if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
+		p.mu.Unlock()
+		return
+	}
+	if !p.userMoveCooldownUntil.IsZero() && time.Now().Before(p.userMoveCooldownUntil) {
+		if p.cooldownResumeTimer == nil {
+			p.scheduleCooldownExpiryLocked(lifeGen, reason)
+		}
+		p.mu.Unlock()
+		return
+	}
+	shouldRunNow := p.hasPendingReconcileWorkIgnoreCooldownLocked()
 	p.mu.Unlock()
+	if shouldRunNow {
+		p.maybeScheduleReconcile(reason)
+	}
 }
 
 func (p *Plugin) cancelAppLaunchTimerLocked() {
@@ -1362,6 +1443,10 @@ func (p *Plugin) cancelAppLaunchTimerLocked() {
 }
 
 func (p *Plugin) scheduleAppLaunchFollowup(lifeGen uint64, stepIdx int) {
+	p.scheduleAppLaunchFollowupWithDelay(lifeGen, stepIdx, -1)
+}
+
+func (p *Plugin) scheduleAppLaunchFollowupWithDelay(lifeGen uint64, stepIdx int, overrideDelay time.Duration) {
 	p.mu.Lock()
 	if p.closed || p.lifecycleGen != lifeGen || p.state != plugin.StateActive || !p.cfg.Enabled || p.readOnlyConflict {
 		p.mu.Unlock()
@@ -1372,6 +1457,10 @@ func (p *Plugin) scheduleAppLaunchFollowup(lifeGen uint64, stepIdx int) {
 		return
 	}
 	delay := p.appLaunchProbeDelays[stepIdx]
+	if overrideDelay >= 0 {
+		delay = overrideDelay
+	}
+	settleInterval := p.settleInterval
 	p.cancelAppLaunchTimerLocked()
 	timerGen := p.appLaunchGen
 	p.appLaunchTimer = time.AfterFunc(delay, func() {
@@ -1385,6 +1474,18 @@ func (p *Plugin) scheduleAppLaunchFollowup(lifeGen uint64, stepIdx int) {
 			p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
 		if !valid {
 			p.mu.Unlock()
+			return
+		}
+		// Defer background app_launch follow-up while a direct Cmd+Drag or its persistence
+		// transaction is active so it NEVER disturbs or cancels a user drag save (Round 2 P1-3).
+		if p.systemDragActive || p.sysDragSaving {
+			p.appLaunchTimer = nil
+			deferDelay := max(settleInterval*3, 40*time.Millisecond)
+			if deferDelay > 150*time.Millisecond {
+				deferDelay = 150 * time.Millisecond
+			}
+			p.mu.Unlock()
+			p.scheduleAppLaunchFollowupWithDelay(lifeGen, stepIdx, deferDelay)
 			return
 		}
 		p.appLaunchTimer = nil
@@ -1551,6 +1652,11 @@ func (p *Plugin) applyGeometrySnapshot(snap LiveSnapshot, gen uint64, allowStale
 
 	listener := p.onStatusChange
 	shouldReconcile := axJustGranted || (snap.AccessibilityTrusted && p.hasPendingReconcileWorkLocked())
+	if !shouldReconcile && snap.AccessibilityTrusted &&
+		!p.userMoveCooldownUntil.IsZero() && time.Now().Before(p.userMoveCooldownUntil) &&
+		p.hasPendingReconcileWorkIgnoreCooldownLocked() && p.cooldownResumeTimer == nil {
+		p.scheduleCooldownExpiryLocked(p.lifecycleGen, "cooldown_new_match_snapshot")
+	}
 	curGen := p.generation
 	p.mu.Unlock()
 
@@ -1712,6 +1818,11 @@ func (p *Plugin) resolveAXAsync(gen uint64) {
 		}
 		p.metrics.LastAXResolveMs = time.Since(t0).Milliseconds()
 		shouldReconcile := p.hasPendingReconcileWorkLocked()
+		if !shouldReconcile &&
+			!p.userMoveCooldownUntil.IsZero() && time.Now().Before(p.userMoveCooldownUntil) &&
+			p.hasPendingReconcileWorkIgnoreCooldownLocked() && p.cooldownResumeTimer == nil {
+			p.scheduleCooldownExpiryLocked(p.lifecycleGen, "cooldown_new_match_ax")
+		}
 		listener := p.onStatusChange
 		p.mu.Unlock()
 		if needIconRefresh {
@@ -2054,7 +2165,15 @@ func (p *Plugin) hasPendingReconcileWorkLocked() bool {
 
 func (p *Plugin) maybeScheduleReconcile(reason string) {
 	p.mu.Lock()
-	if p.reconcileInFlight || !p.hasPendingReconcileWorkLocked() {
+	if p.reconcileInFlight {
+		p.mu.Unlock()
+		return
+	}
+	if !p.hasPendingReconcileWorkLocked() {
+		if !p.userMoveCooldownUntil.IsZero() && time.Now().Before(p.userMoveCooldownUntil) &&
+			p.hasPendingReconcileWorkIgnoreCooldownLocked() && p.cooldownResumeTimer == nil {
+			p.scheduleCooldownExpiryLocked(p.lifecycleGen, reason+"_after_cooldown")
+		}
 		p.mu.Unlock()
 		return
 	}
@@ -2672,6 +2791,7 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		p.moveCancel = nil
 		if intent.Source != "reconcile" && cooldownDur > 0 {
 			p.userMoveCooldownUntil = time.Now().Add(cooldownDur)
+			p.scheduleCooldownExpiryLocked(p.lifecycleGen, "post_ui_move_cooldown")
 		}
 		stillActive := p.state == plugin.StateActive && p.cfg.Enabled && !p.readOnlyConflict
 		latestCfg := p.cfg.Clone()
@@ -2844,9 +2964,43 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		return fail("移动途中模块已停用，已安全中止", false)
 	}
 
+	// Fail-closed post-override refresh helper: after ANY geometry-mutating override
+	// (off-screen relief or secondary anchor materialization), stability wait timeout/error,
+	// re-probe error, invalid 3-zone divider order, or lost/ambiguous target MUST abort with
+	// ZERO physical input (never falling back to stale pre-override snapshot/coordinates, Round 2 P1-4).
+	refreshAfterOverride := func(stage string, expectAH bool) error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("移动途中模块已停用，已安全中止")
+		}
+		if _, waitErr := p.waitStableGeometry(ctx, true, expectAH); waitErr != nil {
+			return fmt.Errorf("%s后等待顶栏布局稳定失败（已拒绝发送物理移动）：%w", stage, waitErr)
+		}
+		reSnap, reErr := p.probeGeometryAndApply(moveGen, true)
+		if reErr != nil {
+			return fmt.Errorf("%s后回读顶栏几何失败（已拒绝发送物理移动）：%w", stage, reErr)
+		}
+		if reSnap.ConflictLevel == "confirmed" {
+			p.enterReadOnlyConflictLocked(reSnap)
+			return fmt.Errorf("检测到外部菜单栏管理器冲突，已中止移动并切入只读保护")
+		}
+		if ok, reason := ValidateDividerGeometry(reSnap); !ok {
+			return fmt.Errorf("%s后边界校验失败（%s），已拒绝发送物理移动", stage, reason)
+		}
+		reItem, reOK, reAmbig := ResolveTargetIdentity(reSnap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator)
+		if reAmbig {
+			return fmt.Errorf("%s后存在重名顶栏项，无法唯一锁定目标（已拒绝发送物理移动）", stage)
+		}
+		if !reOK {
+			return fmt.Errorf("%s后未能重定位「%s」（已拒绝发送物理移动）", stage, it.Owner)
+		}
+		snap = reSnap
+		liveItem = reItem
+		return nil
+	}
+
 	// Off-screen recovery chain: when the separator, spacer, or target icon is currently off-screen
 	// (e.g. crowded notch-right menu bar), temporarily strip Tuck's own tray title text and narrow
-	// Tuck's control items, then re-probe geometry to recover space before moving.
+	// Tuck's control items, then strictly verify stable post-override geometry before moving.
 	needOffScreenRelief := !snap.SeparatorOnScreen || !liveItem.OnScreen ||
 		(snap.SpacerFound && !snap.SpacerOnScreen && intent.TargetSection == SectionHidden)
 	if needOffScreenRelief {
@@ -2862,13 +3016,8 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 			relieved = true
 		}
 		if relieved {
-			if _, waitErr := p.waitStableGeometry(ctx, true, needAHExpand); waitErr == nil {
-				if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil && reSnap.SeparatorFound {
-					snap = reSnap
-					if reItem, reOK, reAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator); reOK && !reAmbig {
-						liveItem = reItem
-					}
-				}
+			if err := refreshAfterOverride("离屏压缩", needAHExpand); err != nil {
+				return fail(err.Error(), false)
 			}
 		}
 	}
@@ -2886,15 +3035,13 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 		if wpErr == nil && (winPlan.NeedsSpacerAnchor || winPlan.NeedsAHSpacerAnchor) && hasOvrBackend {
 			ovrBackend.SetMoveOverride(true, !snap.SeparatorOnScreen || moveOverrideActive, winPlan.NeedsSpacerAnchor, winPlan.NeedsAHSpacerAnchor)
 			moveOverrideActive = true
-			if _, waitErr := p.waitStableGeometry(ctx, true, needAHExpand || winPlan.NeedsAHSpacerAnchor); waitErr == nil {
-				if reSnap, reErr := p.probeGeometryAndApply(moveGen, true); reErr == nil && reSnap.SeparatorFound {
-					snap = reSnap
-					if reItem, reOK, reAmbig := ResolveTargetIdentity(snap.Items, it.StableKey(), it.WindowID, it.BundleID, it.Title, it.Disambiguator); reOK && !reAmbig {
-						liveItem = reItem
-					}
-					winPlan, wpErr = ComputeWindowMovePlan(liveItem, intent, snap)
-				}
+			if err := refreshAfterOverride("物化控制锚点", needAHExpand || winPlan.NeedsAHSpacerAnchor); err != nil {
+				return fail(err.Error(), false)
 			}
+			winPlan, wpErr = ComputeWindowMovePlan(liveItem, intent, snap)
+		}
+		if ok, reason := ValidateDividerGeometry(snap); !ok {
+			return fail(reason+"，已拒绝发送物理移动", false)
 		}
 		if wpErr == nil && winPlan.TargetWindowID != 0 && !winPlan.NeedsSpacerAnchor && !winPlan.NeedsAHSpacerAnchor {
 			winMoveErr = winBackend.MoveWindowAnchored(winPlan.SrcWindowID, winPlan.OwnerPID, winPlan.TargetWindowID, winPlan.PlaceLeft)
@@ -2913,8 +3060,11 @@ func (p *Plugin) ExecuteMoveIntent(intent MoveIntent) (string, error) {
 	}
 
 	// Safe version/environment fallback: when window-anchored move is unavailable or rejected by
-	// this macOS build/process, fall back to physical on-screen Cmd+Drag ONLY if reachable.
+	// this macOS build/process, fall back to physical on-screen Cmd+Drag ONLY if reachable and valid.
 	if !executedMove {
+		if ok, reason := ValidateDividerGeometry(snap); !ok {
+			return fail(reason+"，已拒绝发送物理移动", false)
+		}
 		plan, planErr := ComputeMoveIntentPlan(liveItem, intent, snap, false)
 		if planErr != nil {
 			if winMoveErr != nil {
@@ -3083,6 +3233,7 @@ func (p *Plugin) recordVerifiedMove(it LiveMenuItem, intent MoveIntent, snap Liv
 			}
 		}
 		p.cfg = MoveLiveItemInConfig(p.cfg, it, itemConfigKey(it), intent.TargetSection, anchor, insertBefore)
+		p.cfgRevision++
 	}
 	if sk := it.StableKey(); sk != "" {
 		p.reconcileItems[sk] = reconcileItemState{

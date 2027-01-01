@@ -30,6 +30,7 @@ type smartMoveBackend struct {
 	moveCalls     int
 	dragCalls     int
 	overrideCalls int
+	probeCalls    int
 	probeErr      error
 	eventCh       chan menubar.NativeEvent
 	wakeCh        chan struct{}
@@ -70,6 +71,7 @@ func (b *smartMoveBackend) SetController(st menubar.ControllerState) error {
 func (b *smartMoveBackend) ProbeGeometry() (menubar.LiveSnapshot, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.probeCalls++
 	if b.probeErr != nil {
 		return menubar.LiveSnapshot{}, b.probeErr
 	}
@@ -1301,4 +1303,436 @@ func TestP2_2_LocalizedControlCenterAndWholeGroupAXRecompute(t *testing.T) {
 		t.Fatalf("P2-2: indistinguishable duplicate group must skip Cmd+Drag persistence, got changes=%+v hidden=%v skipped=%v",
 			changes, nextCfg.HiddenItems, skipped)
 	}
+}
+
+// =========================================================================
+// Round 2 Blind Review Regression Tests (4 P1s with Non-Zero Timings)
+// =========================================================================
+
+// Round 2 P1-1: Even when the first valid "applied" (enabled=true) arrives AFTER the initial
+// 8-attempt mount probe budget is completely exhausted, the independent per-controller-generation
+// applied probe opportunity still discovers the anchor, refreshes AX, and restores all 16 items.
+func TestRound2P1_1_AppliedAfterInitialMountProbeExhaustedStillRestores(t *testing.T) {
+	items := make([]menubar.LiveMenuItem, 0, 16)
+	hiddenKeys := make([]string, 0, 16)
+	for i := 0; i < 16; i++ {
+		key := fmt.Sprintf("com.r2.item%02d::Item-0::#0", i)
+		hiddenKeys = append(hiddenKeys, key)
+		items = append(items, menubar.LiveMenuItem{
+			ID:          fmt.Sprintf("r2_%02d", i),
+			IdentityKey: key,
+			WindowID:    uint32(8100 + i),
+			OwnerPID:    100,
+			BundleID:    fmt.Sprintf("com.r2.item%02d", i),
+			Owner:       fmt.Sprintf("R2App%02d", i),
+			X:           1050 + i*26, // all initially right of separator
+			Y:           0,
+			Width:       24,
+			Height:      33,
+			OnScreen:    true,
+		})
+	}
+
+	snap := menubar.LiveSnapshot{
+		DisplayID:            1,
+		ScreenCaptureAccess:  true,
+		AccessibilityTrusted: true,
+		SeparatorFound:       false, // slow AppKit mount
+		ScreenWidth:          1728,
+		Items:                items,
+	}
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	p.SetDeferNativeStart(true)
+	// settleInterval=5ms => 8 initial mount probes exhaust in ~220ms.
+	p.SetTimingForTests(5*time.Millisecond, 30*time.Millisecond, time.Millisecond, time.Millisecond)
+	defer func() { _ = p.Close() }()
+
+	var cfgWrites atomic.Int32
+	p.SetConfigSyncListener(func(config.MenuBarConfig) { cfgWrites.Add(1) })
+
+	mc := config.DefaultMenuBarConfig()
+	mc.HiddenItems = slices.Clone(hiddenKeys)
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+	p.StartNativeController()
+
+	// Wait until the entire initial 8-attempt mount probe budget has exhausted.
+	deadlineExhaust := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineExhaust) {
+		fb.mu.Lock()
+		probes := fb.probeCalls
+		fb.mu.Unlock()
+		if probes >= 10 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if p.Status().SeparatorFound {
+		t.Fatal("expected SeparatorFound=false before delayed native applied event")
+	}
+
+	// Mount finally completes AFTER the initial probe window has already expired!
+	fb.mu.Lock()
+	fb.snap.SeparatorFound = true
+	fb.snap.SeparatorWindowID = 9001
+	fb.snap.SeparatorX = 1000
+	fb.snap.SeparatorWidth = 26
+	fb.snap.SeparatorHeight = 33
+	fb.snap.SeparatorOnScreen = true
+	fb.snap.SpacerFound = true
+	fb.snap.SpacerWindowID = 9002
+	fb.snap.SpacerX = 984
+	fb.snap.SpacerWidth = 16
+	fb.snap.SpacerOrderValid = true
+	fb.mu.Unlock()
+
+	fb.eventCh <- menubar.NativeEvent{Type: "applied", Enabled: true, Generation: 1}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := p.Status()
+		if st.SeparatorFound && len(st.HiddenLiveItems()) == 16 && st.PendingReconcileCount == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st := p.Status()
+	if !st.SeparatorFound || len(st.HiddenLiveItems()) != 16 || st.PendingReconcileCount != 0 {
+		t.Fatalf("Round 2 P1-1: late applied after mount probe exhaustion failed to restore all 16 items: sep=%v hidden=%d pending=%d diag=%v",
+			st.SeparatorFound, len(st.HiddenLiveItems()), st.PendingReconcileCount, st.ReconcileDiagnostics)
+	}
+	if cfgWrites.Load() != 0 {
+		t.Fatalf("Round 2 P1-1: auto-restore must not write config, got %d writes", cfgWrites.Load())
+	}
+
+	// Subsequent applied events after mountAnchorReady=true must NOT re-trigger probe loops.
+	fb.mu.Lock()
+	probesBeforeDup := fb.probeCalls
+	fb.mu.Unlock()
+	fb.eventCh <- menubar.NativeEvent{Type: "applied", Enabled: true, Generation: 1}
+	fb.eventCh <- menubar.NativeEvent{Type: "applied", Enabled: true, Generation: 2}
+	time.Sleep(60 * time.Millisecond)
+	fb.mu.Lock()
+	probesAfterDup := fb.probeCalls
+	fb.mu.Unlock()
+	if probesAfterDup != probesBeforeDup {
+		t.Fatalf("Round 2 P1-1: applied after anchor ready must not trigger extra probes, before=%d after=%d",
+			probesBeforeDup, probesAfterDup)
+	}
+}
+
+// Round 2 P1-2: Icons whose AX identities resolve OR apps that launch for the first time DURING
+// post-drag cooldown must NOT be stranded; cooldown expiry must re-evaluate and restore them all.
+func TestRound2P1_2_AXAndLateAppInCooldownStillRestoreAfterCooldownExpiry(t *testing.T) {
+	t.Run("AllAXResolvedDuringCooldown", func(t *testing.T) {
+		items := make([]menubar.LiveMenuItem, 0, 16)
+		hiddenKeys := make([]string, 0, 16)
+		axResolved := make(map[uint32]menubar.AXIdentity, 16)
+		for i := 0; i < 16; i++ {
+			wid := uint32(8200 + i)
+			bundle := fmt.Sprintf("com.r2ax.app%02d", i)
+			hiddenKeys = append(hiddenKeys, bundle+"::Item-0::#0")
+			items = append(items, menubar.LiveMenuItem{
+				ID:            fmt.Sprintf("Control Center::Item-0::w%d", wid),
+				IdentityKey:   fmt.Sprintf("Control Center::Item-0::#%d", i),
+				Disambiguator: fmt.Sprintf("#%d", i),
+				WindowID:      wid,
+				OwnerPID:      100,
+				Owner:         "Control Center",
+				Title:         "Item-0",
+				X:             1050 + i*26,
+				Y:             0,
+				Width:         24,
+				Height:        33,
+				OnScreen:      true,
+			})
+			axResolved[wid] = menubar.AXIdentity{PID: int32(500 + i), AppName: fmt.Sprintf("AXApp%02d", i), BundleID: bundle}
+		}
+
+		snap := menubar.LiveSnapshot{
+			DisplayID: 1, ScreenCaptureAccess: true, AccessibilityTrusted: true,
+			SeparatorFound: true, SeparatorWindowID: 9001, SeparatorX: 1000, SeparatorWidth: 26, SeparatorHeight: 33, SeparatorOnScreen: true,
+			SpacerFound: true, SpacerWindowID: 9002, SpacerX: 984, SpacerWidth: 16, SpacerOrderValid: true,
+			ScreenWidth: 1728, Items: items,
+		}
+		fb := newSmartMoveBackend(snap)
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+		p.SetTimingForTests(time.Millisecond, 25*time.Millisecond, time.Millisecond, time.Millisecond)
+		p.SetIdleTimingForTests(50*time.Millisecond, 40*time.Millisecond, 20*time.Millisecond, 0, 10*time.Millisecond)
+		p.SetUserMoveCooldownForTests(160 * time.Millisecond)
+		p.SetAppLaunchProbeDelaysForTests([]time.Duration{25 * time.Millisecond, 50 * time.Millisecond})
+		defer func() { _ = p.Close() }()
+
+		mc := config.DefaultMenuBarConfig()
+		mc.HiddenItems = slices.Clone(hiddenKeys)
+		raw, _ := json.Marshal(mc)
+		_ = p.ApplyConfig(raw)
+		_ = p.Activate()
+
+		// Enter cooldown while ALL 16 items are still unresolved placeholders (0 pending intents!).
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 0})
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 0, DragMoved: false})
+
+		// 30ms into cooldown, app_launch arrives and AX resolves all 16 items.
+		time.Sleep(30 * time.Millisecond)
+		fb.mu.Lock()
+		fb.axMap = axResolved
+		fb.mu.Unlock()
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "layout_changed", Source: "app_launch"})
+
+		// Still inside 160ms cooldown: 0 moves allowed yet.
+		time.Sleep(40 * time.Millisecond)
+		fb.mu.Lock()
+		movesInCooldown := fb.moveCalls
+		fb.mu.Unlock()
+		if movesInCooldown != 0 {
+			t.Fatalf("Round 2 P1-2: expected 0 moves during cooldown, got %d", movesInCooldown)
+		}
+
+		// After cooldown expires, all 16 newly-matched items MUST automatically restore!
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			st := p.Status()
+			if len(st.HiddenLiveItems()) == 16 && st.PendingReconcileCount == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		st := p.Status()
+		if len(st.HiddenLiveItems()) != 16 || st.PendingReconcileCount != 0 {
+			t.Fatalf("Round 2 P1-2: items AX-resolved during cooldown were stranded: hidden=%d pending=%d unmatched=%d diag=%v",
+				len(st.HiddenLiveItems()), st.PendingReconcileCount, len(st.UnmatchedConfigItems), st.ReconcileDiagnostics)
+		}
+	})
+
+	t.Run("LateAppAppearsDuringCooldown", func(t *testing.T) {
+		snap := menubar.LiveSnapshot{
+			DisplayID: 1, ScreenCaptureAccess: true, AccessibilityTrusted: true,
+			SeparatorFound: true, SeparatorWindowID: 9001, SeparatorX: 1000, SeparatorWidth: 26, SeparatorHeight: 33, SeparatorOnScreen: true,
+			SpacerFound: true, SpacerWindowID: 9002, SpacerX: 984, SpacerWidth: 16, SpacerOrderValid: true,
+			ScreenWidth: 1512, Items: []menubar.LiveMenuItem{},
+		}
+		fb := newSmartMoveBackend(snap)
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+		p.SetTimingForTests(time.Millisecond, 25*time.Millisecond, time.Millisecond, time.Millisecond)
+		p.SetIdleTimingForTests(50*time.Millisecond, 30*time.Millisecond, 20*time.Millisecond, 0, 10*time.Millisecond)
+		p.SetUserMoveCooldownForTests(140 * time.Millisecond)
+		p.SetAppLaunchProbeDelaysForTests([]time.Duration{20 * time.Millisecond})
+		defer func() { _ = p.Close() }()
+
+		mc := config.DefaultMenuBarConfig()
+		mc.HiddenItems = []string{"com.r2.late::Item-0::#0"}
+		raw, _ := json.Marshal(mc)
+		_ = p.ApplyConfig(raw)
+		_ = p.Activate()
+
+		// Enter cooldown while app is not yet running (0 pending intents).
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 0})
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 0, DragMoved: false})
+
+		// 25ms into cooldown, late app launches and registers its icon.
+		time.Sleep(25 * time.Millisecond)
+		fb.mu.Lock()
+		fb.snap.Items = []menubar.LiveMenuItem{
+			{ID: "late", IdentityKey: "com.r2.late::Item-0::#0", WindowID: 8301, OwnerPID: 100, BundleID: "com.r2.late", Owner: "LateApp", X: 1080, Y: 0, Width: 28, Height: 33, OnScreen: true},
+		}
+		fb.mu.Unlock()
+		p.HandleNativeEvent(menubar.NativeEvent{Type: "layout_changed", Source: "app_launch"})
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			st := p.Status()
+			if len(st.HiddenLiveItems()) == 1 && st.PendingReconcileCount == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		st := p.Status()
+		if len(st.HiddenLiveItems()) != 1 || st.PendingReconcileCount != 0 {
+			t.Fatalf("Round 2 P1-2: late app appearing during cooldown was stranded: hidden=%d pending=%d diag=%v",
+				len(st.HiddenLiveItems()), st.PendingReconcileCount, st.ReconcileDiagnostics)
+		}
+	})
+}
+
+// Round 2 P1-3: A background app_launch follow-up firing during a direct Cmd+Drag save window
+// MUST NOT bump/invalidate the drag persistence transaction or let post-cooldown reconcile pull
+// the user's moved icon back to its old section.
+func TestRound2P1_3_AppLaunchFollowupDuringDragSaveNeverCancelsValidDrag(t *testing.T) {
+	snap := menubar.LiveSnapshot{
+		DisplayID: 1, ScreenCaptureAccess: true, AccessibilityTrusted: true,
+		SeparatorFound: true, SeparatorWindowID: 9001, SeparatorX: 1000, SeparatorWidth: 26, SeparatorHeight: 33, SeparatorOnScreen: true,
+		SpacerFound: true, SpacerWindowID: 9002, SpacerX: 984, SpacerWidth: 16, SpacerOrderValid: true,
+		ScreenWidth: 1512,
+		Items: []menubar.LiveMenuItem{
+			{ID: "appA", IdentityKey: "com.r2.appA::Item-0::#0", WindowID: 8401, OwnerPID: 100, BundleID: "com.r2.appA", Owner: "AppA", X: 1080, Y: 0, Width: 28, Height: 33, OnScreen: true},
+		},
+	}
+	fb := newSmartMoveBackend(snap)
+	p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+	// Non-zero settle (15ms => 30ms post-release save window), non-zero debounce & cooldown.
+	p.SetTimingForTests(15*time.Millisecond, 120*time.Millisecond, time.Millisecond, time.Millisecond)
+	p.SetIdleTimingForTests(50*time.Millisecond, 40*time.Millisecond, 20*time.Millisecond, 0, 10*time.Millisecond)
+	p.SetUserMoveCooldownForTests(120 * time.Millisecond)
+	// Schedule app_launch follow-up to collide right in the middle of the sys_drag_end save window!
+	p.SetAppLaunchProbeDelaysForTests([]time.Duration{45 * time.Millisecond, 90 * time.Millisecond})
+	defer func() { _ = p.Close() }()
+
+	var cfgWrites atomic.Int32
+	persistedCh := make(chan config.MenuBarConfig, 4)
+	p.SetConfigSyncListener(func(c config.MenuBarConfig) {
+		cfgWrites.Add(1)
+		select {
+		case persistedCh <- c.Clone():
+		default:
+		}
+	})
+
+	mc := config.DefaultMenuBarConfig()
+	mc.AlwaysVisible = []string{"com.r2.appA::Item-0::#0"}
+	raw, _ := json.Marshal(mc)
+	_ = p.ApplyConfig(raw)
+	_ = p.Activate()
+
+	// Fire app_launch first so its 45ms follow-up timer lands right inside sys_drag_end save.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "layout_changed", Source: "app_launch"})
+	time.Sleep(10 * time.Millisecond)
+
+	// User Cmd-drags AppA (8401) from Visible -> Hidden.
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_start", Source: "cmd_drag", DragSeq: 1, WindowID: 8401})
+	time.Sleep(20 * time.Millisecond)
+	fb.mu.Lock()
+	fb.snap.Items[0].X = 910 // moved into Hidden
+	fb.mu.Unlock()
+	p.HandleNativeEvent(menubar.NativeEvent{Type: "sys_drag_end", Source: "cmd_drag", DragSeq: 1, WindowID: 8401, DragMoved: true})
+
+	select {
+	case gotCfg := <-persistedCh:
+		if !slices.Contains(gotCfg.HiddenItems, "com.r2.appA::Item-0::#0") ||
+			slices.Contains(gotCfg.AlwaysVisible, "com.r2.appA::Item-0::#0") {
+			t.Fatalf("Round 2 P1-3: expected AppA persisted into HiddenItems, got %+v", gotCfg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Round 2 P1-3: app_launch follow-up cancelled valid Cmd+Drag save (writes=%d diag=%v)",
+			cfgWrites.Load(), p.Status().ReconcileDiagnostics)
+	}
+
+	// Wait past cooldown + debounce and confirm reconcile performs 0 reverse moves!
+	time.Sleep(220 * time.Millisecond)
+	fb.mu.Lock()
+	reverseMoves := fb.moveCalls
+	fb.mu.Unlock()
+	if reverseMoves != 0 {
+		t.Fatalf("Round 2 P1-3: expected 0 reverse reconcile moves after valid drag save, got %d", reverseMoves)
+	}
+	if len(p.Status().HiddenLiveItems()) != 1 || p.Status().PendingReconcileCount != 0 {
+		t.Fatalf("Round 2 P1-3: AppA should stay in Hidden with 0 pending, got hidden=%d pending=%d",
+			len(p.Status().HiddenLiveItems()), p.Status().PendingReconcileCount)
+	}
+}
+
+// Round 2 P1-4: After ANY geometry-mutating SetMoveOverride (off-screen relief OR secondary
+// anchor materialization), stability wait timeout / third-section inversion / probe error MUST
+// abort fail-closed with ZERO physical move input (never falling back to stale pre-override snapshot).
+func TestRound2P1_4_OverrideWaitFailureFailsClosedWithZeroPhysicalInput(t *testing.T) {
+	t.Run("OffscreenReliefInvertsThirdSection", func(t *testing.T) {
+		snap := menubar.LiveSnapshot{
+			DisplayID: 1, ScreenCaptureAccess: true, AccessibilityTrusted: true,
+			SeparatorFound: true, SeparatorWindowID: 9001, SeparatorX: 1000, SeparatorWidth: 26, SeparatorHeight: 33, SeparatorOnScreen: true,
+			SpacerFound: true, SpacerWindowID: 9002, SpacerX: 984, SpacerWidth: 16, SpacerOnScreen: false, SpacerOrderValid: true, // off-screen spacer triggers off-screen relief!
+			AlwaysHiddenSepFound: true, AlwaysHiddenSepWindowID: 9003, AlwaysHiddenSepX: 820, AlwaysHiddenSepWidth: 14,
+			AlwaysHiddenSpacerFound: true, AlwaysHiddenSpacerWindowID: 9004, AlwaysHiddenSpacerX: 800, AlwaysHiddenSpacerWidth: 16,
+			ScreenWidth: 1512,
+			Items: []menubar.LiveMenuItem{
+				{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 8501, OwnerPID: 100, BundleID: "com.docker.docker", Owner: "Docker", X: 1100, Y: 0, Width: 30, Height: 33, OnScreen: true},
+			},
+		}
+		fb := newSmartMoveBackend(snap)
+		fb.onOverride = func(active, compactSep, anchorSpacer, anchorAHSpacer bool, s *menubar.LiveSnapshot) {
+			if active && compactSep {
+				// Simulate width change inverting 3rd-section anchor right of main separator!
+				s.AlwaysHiddenSpacerX = 1040
+			}
+		}
+
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+		p.SetTimingForTests(time.Millisecond, 15*time.Millisecond, time.Millisecond, time.Millisecond)
+		defer func() { _ = p.Close() }()
+
+		mc := config.DefaultMenuBarConfig()
+		mc.AlwaysHiddenEnabled = true
+		raw, _ := json.Marshal(mc)
+		_ = p.ApplyConfig(raw)
+		_ = p.Activate()
+
+		_, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+			ItemKey:       "com.docker.docker::Item-0::#0",
+			WindowID:      8501,
+			TargetSection: menubar.SectionHidden,
+			Source:        "drag",
+		})
+		if err == nil {
+			t.Fatal("Round 2 P1-4: expected ExecuteMoveIntent to fail closed after off-screen override inverted 3rd anchor")
+		}
+		fb.mu.Lock()
+		moves, drags, curX := fb.moveCalls, fb.dragCalls, fb.snap.Items[0].X
+		fb.mu.Unlock()
+		if moves != 0 || drags != 0 || curX != 1100 {
+			t.Fatalf("Round 2 P1-4: MUST emit ZERO physical input after off-screen override wait failure, got moveCalls=%d dragCalls=%d curX=%d",
+				moves, drags, curX)
+		}
+	})
+
+	t.Run("SecondaryAnchorMaterializeInvertsThirdSection", func(t *testing.T) {
+		snap := menubar.LiveSnapshot{
+			DisplayID: 1, ScreenCaptureAccess: true, AccessibilityTrusted: true,
+			SeparatorFound: true, SeparatorWindowID: 9001, SeparatorX: 1000, SeparatorWidth: 26, SeparatorHeight: 33, SeparatorOnScreen: true,
+			SpacerFound: true, SpacerWindowID: 0, SpacerX: 984, SpacerWidth: 0, SpacerOnScreen: true, SpacerOrderValid: true, // triggers NeedsSpacerAnchor materialization
+			AlwaysHiddenSepFound: true, AlwaysHiddenSepWindowID: 9003, AlwaysHiddenSepX: 820, AlwaysHiddenSepWidth: 14,
+			AlwaysHiddenSpacerFound: true, AlwaysHiddenSpacerWindowID: 9004, AlwaysHiddenSpacerX: 800, AlwaysHiddenSpacerWidth: 16,
+			ScreenWidth: 1512,
+			Items: []menubar.LiveMenuItem{
+				{ID: "docker", IdentityKey: "com.docker.docker::Item-0::#0", WindowID: 8502, OwnerPID: 100, BundleID: "com.docker.docker", Owner: "Docker", X: 1100, Y: 0, Width: 30, Height: 33, OnScreen: true},
+			},
+		}
+		fb := newSmartMoveBackend(snap)
+		fb.onOverride = func(active, compactSep, anchorSpacer, anchorAHSpacer bool, s *menubar.LiveSnapshot) {
+			if active && anchorSpacer {
+				s.SpacerWindowID = 9002
+				s.SpacerWidth = 12
+				// Materializing anchor causes 3rd-section spacer to invert right of main separator!
+				s.AlwaysHiddenSpacerX = 1040
+			}
+		}
+
+		p := menubar.NewWithBackend(plugin.HostCallbacks{}, true, fb)
+		p.SetTimingForTests(time.Millisecond, 15*time.Millisecond, time.Millisecond, time.Millisecond)
+		defer func() { _ = p.Close() }()
+
+		mc := config.DefaultMenuBarConfig()
+		mc.AlwaysHiddenEnabled = true
+		raw, _ := json.Marshal(mc)
+		_ = p.ApplyConfig(raw)
+		_ = p.Activate()
+
+		_, err := p.ExecuteMoveIntent(menubar.MoveIntent{
+			ItemKey:       "com.docker.docker::Item-0::#0",
+			WindowID:      8502,
+			TargetSection: menubar.SectionHidden,
+			Source:        "drag",
+		})
+		if err == nil {
+			t.Fatal("Round 2 P1-4: expected ExecuteMoveIntent to fail closed after anchor materialization inverted 3rd anchor")
+		}
+		fb.mu.Lock()
+		moves, drags, curX := fb.moveCalls, fb.dragCalls, fb.snap.Items[0].X
+		fb.mu.Unlock()
+		if moves != 0 || drags != 0 || curX != 1100 {
+			t.Fatalf("Round 2 P1-4: MUST emit ZERO physical input after anchor materialization wait failure, got moveCalls=%d dragCalls=%d curX=%d",
+				moves, drags, curX)
+		}
+	})
 }
